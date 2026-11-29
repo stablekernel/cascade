@@ -1486,3 +1486,143 @@ func TestHotfixGenerator_BuildThreadsOperatorInputs(t *testing.T) {
 			"the failing input must be named in the error")
 	})
 }
+
+// TestHotfixGenerator_BuildFansOutOnMatrix guards the matrix half of the hotfix
+// build wiring (#683): a manifest build declaring matrix: must fan the hotfix
+// build job out across its dimensions the way orchestrate's build job does --
+// the same strategy block (sorted dimensions, max-parallel, fail-fast) and the
+// same dimension threading into the with: block, ordered after the standard
+// inputs like orchestrate's standardWithInputLines -- and a matrix-keyed
+// operator input must resolve per leg instead of being dropped. A build
+// without matrix: keeps today's shape: no strategy block, and matrix-keyed
+// operator inputs still left out (there is no matrix to resolve them, so
+// threading one would pass a reference GitHub resolves to an empty string).
+func TestHotfixGenerator_BuildFansOutOnMatrix(t *testing.T) {
+	matrixBuild := func() *config.TrunkConfig {
+		cfg := threeEnvHotfixConfig()
+		cfg.Builds[0].Matrix = &config.MatrixConfig{
+			Dimensions: map[string][]string{
+				"os": {"linux", "darwin"},
+			},
+			MaxParallel: 2,
+			FailFast:    boolPtr(false),
+		}
+		return cfg
+	}
+
+	t.Run("strategy_block_matches_orchestrate", func(t *testing.T) {
+		// The same matrix build generates through both surfaces; the strategy
+		// block must be identical, proving the hotfix lane fans out on the
+		// build's matrix exactly as orchestrate does rather than running the
+		// build once on the merged hotfix (#683).
+		dir := writeHotfixBuildStub(t, "environment", "sha", "os")
+		cfg := matrixBuild()
+
+		hotfix, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+		hotfixJob := extractJobSection(t, hotfix, "build-app:")
+		require.NotEmpty(t, hotfixJob, "hotfix build job section should be present")
+
+		orchestrateCfg := &config.TrunkConfig{
+			TrunkBranch:  cfg.TrunkBranch,
+			Environments: cfg.Environments,
+			Builds:       cfg.Builds,
+		}
+		orchestrate, err := NewGenerator(orchestrateCfg, dir).Generate()
+		require.NoError(t, err)
+		orchestrateJob := extractJobSection(t, orchestrate, "build-app:")
+		require.NotEmpty(t, orchestrateJob, "orchestrate build job section should be present")
+
+		strategyBlock := "    strategy:\n      matrix:\n        os: [\"linux\", \"darwin\"]\n      max-parallel: 2\n      fail-fast: false\n"
+		assert.Contains(t, hotfixJob, strategyBlock,
+			"a hotfix build job must carry the build's strategy block")
+		assert.Contains(t, orchestrateJob, strategyBlock,
+			"the orchestrate build job carries the same strategy block (oracle for the hotfix emission)")
+	})
+
+	t.Run("declared_dimension_threads_after_standard_inputs", func(t *testing.T) {
+		// A dimension the callback declares arrives as ${{ matrix.<key> }},
+		// after the standard inputs, mirroring orchestrate's
+		// standardWithInputLines ordering (environment, sha, then dimensions).
+		// A callback declaring the dimension as required fails the
+		// reusable-workflow dispatch without it, so the threading is load
+		// bearing, not cosmetic.
+		dir := writeHotfixBuildStub(t, "environment", "sha", "os")
+		cfg := matrixBuild()
+
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		buildJob := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildJob, "build job section should be present")
+		assert.Contains(t, buildJob,
+			"    with:\n      environment: ${{ needs.context.outputs.target_env }}\n      sha: ${{ github.event.pull_request.merge_commit_sha }}\n      os: ${{ matrix.os }}\n",
+			"a declared matrix dimension must thread after the standard inputs, like orchestrate's with: ordering")
+	})
+
+	t.Run("undeclared_dimension_not_threaded", func(t *testing.T) {
+		// GitHub Actions rejects a reusable-workflow call passing an input the
+		// callee does not declare, so a dimension the callback leaves undeclared
+		// is silently skipped -- the same gate orchestrate's
+		// standardWithInputLines applies.
+		dir := writeHotfixBuildStub(t, "environment", "sha")
+		cfg := matrixBuild()
+
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		buildJob := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildJob, "build job section should be present")
+		assert.Contains(t, buildJob, "        os: [\"linux\", \"darwin\"]",
+			"the strategy block is still emitted; only the with: threading is gated")
+		assert.NotContains(t, buildJob, "${{ matrix.os }}",
+			"a dimension the callee does not declare must not be threaded; GitHub Actions rejects undeclared inputs")
+	})
+
+	t.Run("matrix_keyed_operator_inputs_resolve_per_leg", func(t *testing.T) {
+		// With a matrix declared, a matrix-keyed operator input resolves per
+		// leg on real GitHub, exactly as it does in orchestrate's build job for
+		// the same manifest, so it threads under the shared renderOperatorInputs
+		// rules instead of being dropped: a whole ${{ matrix.os }} value, an
+		// embedded one like img-${{ matrix.os }}, and one referenced deeper
+		// inside an expression all render like orchestrate's. A literal that
+		// merely contains the text (ci/matrix.yaml) threads as before.
+		dir := writeHotfixBuildStub(t, "environment", "sha", "os", "image", "runner", "config")
+		cfg := matrixBuild()
+		cfg.Builds[0].Inputs = map[string]interface{}{
+			"image":  "img-${{ matrix.os }}",
+			"runner": "${{ format('{0}', matrix.os) }}",
+			"config": "ci/matrix.yaml",
+		}
+
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		buildJob := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildJob, "build job section should be present")
+		assert.Contains(t, buildJob, "      image: 'img-${{ matrix.os }}'",
+			"an embedded matrix-keyed operator input must thread now that the job fans out")
+		// yamlSingleQuote doubles the inner quotes, the same rendering
+		// orchestrate's writeWithInputs produces for the same value.
+		assert.Contains(t, buildJob, "      runner: '${{ format(''{0}'', matrix.os) }}'",
+			"a matrix reference deeper inside an expression must thread too")
+		assert.Contains(t, buildJob, "      config: 'ci/matrix.yaml'",
+			"a literal merely containing the text matrix. keeps threading")
+	})
+
+	t.Run("matrixless_build_gets_no_strategy_block", func(t *testing.T) {
+		// A build without matrix: keeps today's single hotfix build job: no
+		// strategy block is emitted, so the emitted shape for matrix-less
+		// builds is unchanged.
+		dir := writeHotfixBuildStub(t, "environment", "sha")
+		cfg := threeEnvHotfixConfig()
+
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		buildJob := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildJob, "build job section should be present")
+		assert.NotContains(t, buildJob, "strategy:",
+			"a build without matrix: must not gain a strategy block")
+	})
+}

@@ -19,6 +19,21 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** A manifest build's `matrix:` now fans the hotfix workflow's
+  build job out on the same strategy orchestrate's build job uses, instead of
+  the hotfix build running once on the merged hotfix. The hotfix build job
+  emits the build's `strategy:` block (sorted dimensions, `max-parallel`,
+  `fail-fast`, through the same `writeStrategyBlock` orchestrate uses) and
+  threads each declared matrix dimension into the callback's `with:` block as
+  `${{ matrix.<key> }}`, ordered after the standard inputs like orchestrate's
+  emission, so a matrix build produces one artifact per leg and a
+  matrix-keyed build input resolves per leg. A matrix-keyed operator input
+  (`inputs:` whose value references `${{ matrix.* }}`) now threads when the
+  build declares a matrix, exactly as orchestrate threads it for the same
+  manifest; a build that declares no matrix still leaves such inputs out,
+  since there is no matrix context to resolve them. Emitted workflows are
+  unchanged for builds without `matrix:` (#683).
+
 - **generate:** Callbacks that require an operator input the manifest
   passes under that callback's `inputs:` no longer fail generation.
   `validateRequiredInputs` now counts the manifest-wired inputs the

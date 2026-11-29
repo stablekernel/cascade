@@ -305,9 +305,16 @@ jobs:
     name: Build image
     needs: context
     if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'cascade-hotfix')
+    strategy:
+      matrix:
+        arch: ["amd64", "arm64"]
+        os: ["linux", "darwin", "windows"]
     permissions:
       attestations: write
     uses: ./.github/workflows/image-build.yaml
+    with:
+      arch: ${{ matrix.arch }}
+      os: ${{ matrix.os }}
 
   build-bundle:
     name: Build bundle

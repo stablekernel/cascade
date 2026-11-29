@@ -652,15 +652,19 @@ func (g *Generator) validateRequiredInputs() error {
 				// requires an input satisfied only by a matrix-keyed value
 				// still fails below with the unchanged message, rather than the
 				// manifest-input counting above quietly widening which manifests
-				// generate. The hotfix workflow's build job runs once, matrix-less,
-				// and leaves matrix-keyed inputs out (hotfixBuildOperatorInputLines),
-				// so counting one as providable would admit a manifest whose hotfix
+				// generate. The exclusion still holds post-#683 for the shape it
+				// was written against: a build that declares no matrix has no
+				// matrix context at run time, and the hotfix lane leaves the
+				// input out for that build (hotfixBuildOperatorInputLines), so
+				// counting one as providable would admit a manifest whose hotfix
 				// build dispatch then fails at run time for a required input its
-				// with: block never carries. The exclusion applies the hotfix lane's
+				// with: block never carries. A build that declares a matrix now
+				// fans out on both surfaces and threads the value, so counting
+				// its matrix-keyed values is no longer unsafe -- #684 tracks
+				// teaching this validator to tell the two apart. The exclusion
+				// applies the hotfix lane's
 				// referencesMatrixContext test, so a plain literal that merely
 				// contains the text (ci/matrix.yaml, matrix.build) still counts.
-				// #683 tracks letting an orchestrate matrix leg satisfy a required
-				// input.
 				if v, ok := manifestInputs[name]; ok {
 					if s, ok := v.(string); ok && referencesMatrixContext(s) {
 						continue
@@ -1248,7 +1252,7 @@ func (g *Generator) writeCallbackJob(sb *strings.Builder, info CallbackInfo, wor
 
 	// strategy: emitted only for build callbacks that declare matrix:
 	if info.Matrix != nil && len(info.Matrix.Dimensions) > 0 {
-		g.writeStrategyBlock(sb, info.Matrix)
+		writeStrategyBlock(sb, info.Matrix)
 	}
 
 	// environment: GitHub Actions forbids a job-level environment: key on a
@@ -1296,10 +1300,11 @@ func (g *Generator) writeCallbackJob(sb *strings.Builder, info CallbackInfo, wor
 	return nil
 }
 
-// writeStrategyBlock emits the GHA strategy: block for a build matrix.
-// max-parallel is omitted when 0 (GHA default). fail-fast is emitted only
-// when explicitly set (non-nil pointer).
-func (g *Generator) writeStrategyBlock(sb *strings.Builder, m *config.MatrixConfig) {
+// writeStrategyBlock emits the GHA strategy: block for a build matrix, shared
+// by the orchestrate and hotfix generators so a build fans out identically on
+// either surface. max-parallel is omitted when 0 (GHA default). fail-fast is
+// emitted only when explicitly set (non-nil pointer).
+func writeStrategyBlock(sb *strings.Builder, m *config.MatrixConfig) {
 	sb.WriteString("    strategy:\n")
 	sb.WriteString("      matrix:\n")
 
@@ -1719,7 +1724,7 @@ func (g *Generator) writeRetryJob(sb *strings.Builder, info CallbackInfo, workfl
 	// the retry job runs in a matrix-less context and GHA treats the expressions
 	// as unresolved empty strings.
 	if info.Matrix != nil && len(info.Matrix.Dimensions) > 0 {
-		g.writeStrategyBlock(sb, info.Matrix)
+		writeStrategyBlock(sb, info.Matrix)
 	}
 
 	// The retry shim re-invokes the same reusable workflow, so it needs the same

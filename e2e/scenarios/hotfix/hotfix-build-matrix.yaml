@@ -1,0 +1,103 @@
+name: "Hotfix Build Matrix Fan-Out"
+description: |
+  A manifest build that declares matrix: must fan the generated
+  cascade-hotfix.yaml build job out on the same matrix orchestrate's build job
+  uses (#683): the same strategy block (each axis as a mapping key with its
+  value list) and the same dimension threading into the with: block, so a
+  hotfix build produces one artifact per leg instead of one merged run, and a
+  matrix-keyed operator input resolves per leg instead of being dropped.
+
+  On main the hotfix build job runs once, matrix-less, and leaves both the
+  dimension input and the matrix-keyed operator input out of its with: block,
+  so every assertion below is red there.
+
+  Generation-only. The runtime fan-out behavior (one hotfix build leg per
+  matrix value) is not reliably observable in act, the same ceiling the
+  orchestrate-side matrix cell (67-build-matrix.yaml) records for the same
+  emission; this cell asserts the generated strategy block and the matrix
+  input threading and is labeled as a ceiling rather than runtime coverage.
+  The orchestrate lane's strategy block for the same build is asserted by
+  67-build-matrix.yaml; this scenario drives only the hotfix lane.
+
+config:
+  trunk_branch: main
+  environments: [dev, prod]
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+      matrix:
+        dimensions:
+          os: ["linux", "darwin"]
+      inputs:
+        image: "img-${{ matrix.os }}"
+  deploys:
+    - name: deploy-dev
+      workflow: deploy.yaml
+      triggers: ["src/**"]
+    - name: deploy-prod
+      workflow: deploy.yaml
+      triggers: ["src/**"]
+
+# The build callback declares the os dimension input (required: false, so
+# generation does not depend on required-input validation of matrix-keyed
+# inputs, which #684 tracks) and the matrix-keyed operator input's name. On
+# main the hotfix build job neither fans out nor threads either input; on the
+# fix both render, which is what the workflow_files assertions pin.
+setup_workflows:
+  ".github/workflows/build.yaml": |
+    name: build
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: false
+            type: string
+          os:
+            required: false
+            type: string
+          image:
+            required: false
+            type: string
+    jobs:
+      build:
+        runs-on: ubuntu-latest
+        steps:
+          - run: echo "build os=${{ inputs.os }} image=${{ inputs.image }}"
+  ".github/workflows/deploy.yaml": |
+    name: deploy
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: false
+            type: string
+    jobs:
+      deploy:
+        runs-on: ubuntu-latest
+        steps:
+          - run: echo "deploy ${{ inputs.environment }}"
+
+steps:
+  - name: "Seed a minimal source tree; assert the hotfix build fans out on the matrix"
+    action: commit
+    commit:
+      message: "seed source"
+      files:
+        src/main.go: |
+          package main
+
+          func main() {}
+    expect:
+      workflow_files:
+        - path: ".github/workflows/cascade-hotfix.yaml"
+          contains:
+            # The build job carries the build's strategy block, the same block
+            # orchestrate emits for the same build.
+            - 'os: ["linux", "darwin"]'
+            # The declared dimension threads into the with: block.
+            - "os: ${{ matrix.os }}"
+            # A matrix-keyed operator input resolves per leg now that the job
+            # fans out, instead of being dropped as it was when the job ran
+            # once, matrix-less.
+            - "image: 'img-${{ matrix.os }}'"

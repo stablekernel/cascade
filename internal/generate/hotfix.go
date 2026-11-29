@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/stablekernel/cascade/internal/config"
@@ -721,6 +722,15 @@ func (g *HotfixGenerator) writeBuildJobs(sb *strings.Builder) error {
 		fmt.Fprintf(sb, "    name: Build %s\n", b.Name)
 		sb.WriteString("    needs: context\n")
 		fmt.Fprintf(sb, "    if: %s\n", mergedHotfixGuard())
+		// Fan the hotfix build out on the build's declared matrix, emitting the
+		// same strategy block orchestrate emits for the same build (#683):
+		// without it a matrix build runs once on the merged hotfix, producing
+		// one artifact instead of one per leg, and a matrix-keyed input has no
+		// value to resolve. The block is shared (writeStrategyBlock), so the
+		// two surfaces cannot drift on dimensions, max-parallel, or fail-fast.
+		if b.Matrix != nil && len(b.Matrix.Dimensions) > 0 {
+			writeStrategyBlock(sb, b.Matrix)
+		}
 		if b.Workflow != "" {
 			writeCallbackPermissions(sb, "    ", b.Permissions)
 			fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(b.Workflow))
@@ -742,6 +752,25 @@ func (g *HotfixGenerator) writeBuildJobs(sb *strings.Builder) error {
 			}
 			if declared["target_env"] {
 				withLines = append(withLines, "      target_env: ${{ needs.context.outputs.target_env }}")
+			}
+			// Thread each declared matrix dimension's current leg value, the
+			// same lines standardWithInputLines emits for orchestrate's build
+			// job: gated on the callee declaring a matching input (GitHub
+			// Actions rejects an undeclared input), sorted for deterministic
+			// output, and ordered after the standard inputs where orchestrate
+			// emits them. A callback that declares a dimension as required
+			// fails the reusable-workflow dispatch without it.
+			if b.Matrix != nil && len(b.Matrix.Dimensions) > 0 {
+				dimKeys := make([]string, 0, len(b.Matrix.Dimensions))
+				for k := range b.Matrix.Dimensions {
+					dimKeys = append(dimKeys, k)
+				}
+				sort.Strings(dimKeys)
+				for _, k := range dimKeys {
+					if declared[k] {
+						withLines = append(withLines, fmt.Sprintf("      %s: ${{ matrix.%s }}", k, k))
+					}
+				}
 			}
 			// Operator-authored inputs from the manifest (inputs:), threaded under
 			// the same rules as orchestrate's writeWithInputs: only inputs the
@@ -793,14 +822,19 @@ func (g *HotfixGenerator) writeBuildJobs(sb *strings.Builder) error {
 //
 // Per-environment inputs (env_inputs:) are not threaded, matching
 // orchestrate's own build callbacks, which do not emit env_inputs either.
-// Matrix-keyed inputs and `needs.*` references other than `needs.context.*`
-// are left out too, per the rule below.
+// Matrix-keyed inputs are left out only when the build declares no matrix,
+// and `needs.*` references other than `needs.context.*` are always left out,
+// per the rule below.
 func hotfixBuildOperatorInputLines(b *config.BuildConfig, declared map[string]bool, skip map[string]struct{}, state map[string]*config.EnvState) ([]string, error) {
-	// The hotfix build job runs once with no matrix strategy, so a
-	// matrix-keyed input is left out, as main leaves it out, rather than
+	// A matrix-keyed input resolves per leg only when the build declares a
+	// matrix, which writeBuildJobs now fans the hotfix build job out on (the
+	// same strategy block orchestrate emits, #683); with one declared the
+	// input threads under the shared rules, exactly as orchestrate threads it
+	// for the same manifest. With no matrix declared there is no matrix
+	// context at run time, so a matrix-keyed input is left out rather than
 	// passed as a reference GitHub resolves to an empty string. A `needs.*`
-	// reference other than `needs.context.*` is left out too: the hotfix
-	// build job's only need is `context`, so a reference like
+	// reference other than `needs.context.*` is left out either way: the
+	// hotfix build job's only need is `context`, so a reference like
 	// `needs.setup.outputs.head_sha` would render into the with: block as a
 	// job the job cannot resolve -- actionlint rejects it there, and on main
 	// the input was not passed at all, so the callee's default applied.
@@ -808,9 +842,10 @@ func hotfixBuildOperatorInputLines(b *config.BuildConfig, declared map[string]bo
 	// expression counts, under both filters; a literal that merely contains
 	// the text (`ci/matrix.yaml`, `matrix.build`, `needs.setup`) still
 	// threads.
+	noMatrix := b.Matrix == nil || len(b.Matrix.Dimensions) == 0
 	threadable := make(map[string]interface{}, len(b.Inputs))
 	for name, value := range b.Inputs {
-		if s, ok := value.(string); ok && (referencesMatrixContext(s) || referencesNeedsContextExcept(s, "context")) {
+		if s, ok := value.(string); ok && ((noMatrix && referencesMatrixContext(s)) || referencesNeedsContextExcept(s, "context")) {
 			continue
 		}
 		threadable[name] = value
