@@ -139,11 +139,15 @@ func TestGenerator_ValidateRequiredInputs_CountsManifestInputs(t *testing.T) {
 }
 
 // TestGenerator_ValidateRequiredInputs_RejectsMatrixKeyedManifestInputs guards
-// the matrix-keyed exclusion in the manifest-input counting: a required input
-// whose manifest value references the matrix context still fails generation
-// with the unchanged message (main's behavior, kept; #683 tracks lifting it),
-// while a plain literal that merely contains the text "matrix" counts as
-// providable exactly like any other manifest-passed input.
+// the matrix-less half of the conditional matrix-keyed exclusion in the
+// manifest-input counting: a build that declares no matrix has no matrix
+// context at run time, and the hotfix lane leaves such a value out of its
+// with: block, so a required input whose manifest value references the matrix
+// context still fails generation with the unchanged message, while a plain
+// literal that merely contains the text "matrix" counts as providable exactly
+// like any other manifest-passed input. (The with-matrix half, where both
+// surfaces fan out and the value counts, is pinned by
+// TestGenerator_ValidateRequiredInputs_MatrixKeyedManifestInputCountsWithMatrix.)
 func TestGenerator_ValidateRequiredInputs_RejectsMatrixKeyedManifestInputs(t *testing.T) {
 	t.Run("required_matrix_keyed_manifest_input_fails_with_same_message", func(t *testing.T) {
 		// The manifest passes the required image keyed on the matrix context;
@@ -289,4 +293,257 @@ func TestHotfixGenerator_RequiredManifestBuildInputGenerates(t *testing.T) {
 	require.NotEmpty(t, buildJob, "hotfix build job section should be present")
 	assert.Contains(t, buildJob, "      release_channel: 'canary'",
 		"the hotfix build job must thread the manifest-passed input to the callback")
+}
+
+// writeDeployStubRequiredInputs writes a deploy callback stub whose
+// workflow_call inputs carry the caller-chosen required flags, the deploy
+// counterpart of writeBuildStubRequiredInputs.
+func writeDeployStubRequiredInputs(t *testing.T, required map[string]bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
+	names := make([]string, 0, len(required))
+	for name := range required {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var inputs strings.Builder
+	for _, name := range names {
+		if required[name] {
+			fmt.Fprintf(&inputs, "      %s:\n        required: true\n        type: string\n", name)
+		} else {
+			fmt.Fprintf(&inputs, "      %s:\n        required: false\n        type: string\n", name)
+		}
+	}
+	stub := fmt.Sprintf(`name: Deploy
+on:
+  workflow_call:
+    inputs:
+%s
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'
+`, inputs.String())
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", "deploy.yaml"), []byte(stub), 0o644))
+	return dir
+}
+
+// TestGenerator_ValidateRequiredInputs_CountsMatrixDimensions guards the
+// dimension half of the validation/emission agreement (#684): a callback that
+// marks a declared matrix dimension required: true must pass generation,
+// because writeWithInputs threads that dimension as ${{ matrix.<key> }} -- and
+// since the hotfix build job fans out on the same matrix (#683), the same
+// manifest's hotfix build job threads it too, so admitting the manifest can
+// no longer break the hotfix dispatch. A required input naming a dimension the
+// build does not declare still fails with the unchanged message.
+func TestGenerator_ValidateRequiredInputs_CountsMatrixDimensions(t *testing.T) {
+	t.Run("required_declared_dimension_passes_and_threads", func(t *testing.T) {
+		dir := writeBuildStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"os":          true,
+		})
+		cfg := requiredInputManifestConfig(nil)
+		cfg.Builds[0].Matrix = &config.MatrixConfig{
+			Dimensions: map[string][]string{"os": {"linux", "darwin"}},
+		}
+
+		content, err := NewGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a required input naming a declared matrix dimension is satisfied by the dimension threading and must not fail generation")
+
+		buildJob := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildJob, "build job section should be present")
+		assert.Contains(t, buildJob, "      os: ${{ matrix.os }}",
+			"the dimension must actually be threaded to the callback")
+
+		// The hotfix lane must generate for the same manifest and thread the
+		// dimension too (#683): counting the dimension as providable is safe
+		// only because both surfaces carry it.
+		hotfix, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"the hotfix lane must generate for the same manifest the orchestrate generator accepts")
+		hotfixJob := extractJobSection(t, hotfix, "build-app:")
+		require.NotEmpty(t, hotfixJob, "hotfix build job section should be present")
+		assert.Contains(t, hotfixJob, "      os: ${{ matrix.os }}",
+			"the hotfix build job must thread the dimension per leg")
+	})
+
+	t.Run("required_dimension_undeclared_in_matrix_fails_with_same_message", func(t *testing.T) {
+		// The callback requires arch, but the build's matrix declares only os;
+		// nothing threads arch, so validation must fail exactly as before.
+		dir := writeBuildStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"arch":        true,
+		})
+		cfg := requiredInputManifestConfig(nil)
+		cfg.Builds[0].Matrix = &config.MatrixConfig{
+			Dimensions: map[string][]string{"os": {"linux", "darwin"}},
+		}
+
+		_, err := NewGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"a required input naming no declared dimension, standard input, or manifest input must still fail")
+		assert.Equal(t,
+			"required input validation failed:\n  - Build (app) requires input 'arch' but it cannot be provided (not a standard input and no dependency outputs it)",
+			err.Error(),
+			"the dimension counting must not widen validation beyond declared dimensions")
+	})
+}
+
+// TestGenerator_ValidateRequiredInputs_CountsDryRunPassthrough guards the
+// dry_run half of the validation/emission agreement (#684): a deploy callback
+// that opts into dry-run emulation (supports_dry_run: true) and declares
+// dry_run as required must pass generation, because standardWithInputLines
+// threads the dry_run passthrough -- and dry_run is a reserved dispatch-input
+// name, so no manifest wiring can satisfy it any other way. A callback that
+// has not opted in still fails with the unchanged message, because the
+// passthrough is not emitted for it.
+func TestGenerator_ValidateRequiredInputs_CountsDryRunPassthrough(t *testing.T) {
+	t.Run("required_dry_run_on_opted_in_deploy_passes_and_threads", func(t *testing.T) {
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"dry_run":     true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:           "app",
+					Workflow:       ".github/workflows/deploy.yaml",
+					Triggers:       []string{"src/**"},
+					SupportsDryRun: true,
+				},
+			},
+		}
+
+		content, err := NewGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a required dry_run on a callback that opted into dry-run emulation is satisfied by the passthrough and must not fail generation")
+
+		deployJob := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deployJob, "deploy job section should be present")
+		assert.Contains(t, deployJob, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"the dry_run passthrough must actually be threaded to the callback")
+	})
+
+	t.Run("required_dry_run_without_opt_in_fails_with_same_message", func(t *testing.T) {
+		// The callback requires dry_run but the deploy has not opted into
+		// dry-run emulation, so nothing threads dry_run; validation must fail
+		// exactly as before.
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"dry_run":     true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "app",
+					Workflow: ".github/workflows/deploy.yaml",
+					Triggers: []string{"src/**"},
+				},
+			},
+		}
+
+		_, err := NewGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"a required dry_run on a callback that has not opted into dry-run emulation must still fail")
+		assert.Equal(t,
+			"required input validation failed:\n  - Deploy (app) requires input 'dry_run' but it cannot be provided (not a standard input and no dependency outputs it)",
+			err.Error(),
+			"the dry_run counting must not widen validation beyond the passthrough's opt-in")
+	})
+}
+
+// TestGenerator_ValidateRequiredInputs_ZeroEnvironmentsRejectsRequiredEnvironment
+// guards the false-acceptance half of the validation/emission agreement
+// (#684): with zero environments (a release-only manifest) the emitted call
+// carries no environment line, so a callback that declares environment as
+// required would fail the reusable-workflow dispatch on real GitHub -- today
+// generation accepts it. Validation must reject it with the unchanged message
+// instead. A callback that does not require environment still generates: the
+// absent line is then the callee's own default to fall back on.
+func TestGenerator_ValidateRequiredInputs_ZeroEnvironmentsRejectsRequiredEnvironment(t *testing.T) {
+	zeroEnvBuildsOnly := func() *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch: "main",
+			Builds: []config.BuildConfig{
+				{Name: "app", Workflow: ".github/workflows/build.yaml"},
+			},
+		}
+	}
+
+	t.Run("required_environment_fails_with_same_message", func(t *testing.T) {
+		dir := writeBuildStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+		})
+
+		_, err := NewGenerator(zeroEnvBuildsOnly(), dir).Generate()
+		require.Error(t, err,
+			"a builds-only zero-environment manifest whose callback requires environment must fail generation: the emitted call carries no environment line")
+		assert.Equal(t,
+			"required input validation failed:\n  - Build (app) requires input 'environment' but it cannot be provided (not a standard input and no dependency outputs it)",
+			err.Error(),
+			"the zero-environment rejection must use the unchanged message")
+	})
+
+	t.Run("unrequired_environment_still_generates", func(t *testing.T) {
+		dir := writeBuildStubRequiredInputs(t, map[string]bool{
+			"environment": false,
+		})
+
+		content, err := NewGenerator(zeroEnvBuildsOnly(), dir).Generate()
+		require.NoError(t, err,
+			"a callback that does not require environment still generates with zero environments; the callee's default applies")
+
+		buildJob := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildJob, "build job section should be present")
+		assert.NotContains(t, buildJob, "environment:",
+			"no environment line is emitted with zero environments, matching the counting")
+	})
+}
+
+// TestGenerator_ValidateRequiredInputs_MatrixKeyedManifestInputCountsWithMatrix
+// guards the conditional matrix-keyed exclusion (#684): a manifest input whose
+// value references the matrix context counts as providable when the build
+// declares a matrix, because both surfaces fan out on that matrix and thread
+// the value per leg (the hotfix lane since #683); without a declared matrix
+// the hotfix lane leaves the value out (there is no matrix context to resolve
+// it), so it stays excluded exactly as before.
+func TestGenerator_ValidateRequiredInputs_MatrixKeyedManifestInputCountsWithMatrix(t *testing.T) {
+	t.Run("matrix_keyed_value_counts_when_build_declares_matrix", func(t *testing.T) {
+		dir := writeBuildStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"image":       true,
+		})
+		cfg := requiredInputManifestConfig(map[string]interface{}{
+			"image": "img-${{ matrix.os }}",
+		})
+		cfg.Builds[0].Matrix = &config.MatrixConfig{
+			Dimensions: map[string][]string{"os": {"linux", "darwin"}},
+		}
+
+		content, err := NewGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a required input satisfied by a matrix-keyed manifest value counts when the build declares the matrix both surfaces fan out on")
+
+		buildJob := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildJob, "build job section should be present")
+		assert.Contains(t, buildJob, "      image: 'img-${{ matrix.os }}'",
+			"the matrix-keyed manifest value must actually be threaded to the callback")
+
+		// The hotfix build job fans out on the same matrix (#683), so it must
+		// thread the value too: counting it is safe only because it does.
+		hotfix, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"the hotfix lane must generate for the same manifest the orchestrate generator accepts")
+		hotfixJob := extractJobSection(t, hotfix, "build-app:")
+		require.NotEmpty(t, hotfixJob, "hotfix build job section should be present")
+		assert.Contains(t, hotfixJob, "      image: 'img-${{ matrix.os }}'",
+			"the hotfix build job must thread the matrix-keyed value per leg")
+	})
 }
