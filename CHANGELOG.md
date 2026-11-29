@@ -19,6 +19,14 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **init:** The scaffolded build callback no longer declares the `environment`
+  input as required. `cascade init --no-env` scaffolds a release-only
+  manifest whose generated build call carries no `environment` line, so the
+  scaffold was shipping a shape whose reusable-workflow dispatch fails on
+  real GitHub (and which required-input validation rejects once it learns to
+  check the shape). The scaffold's build stub declares `environment` as
+  optional, which every topology generates and dispatches.
+
 - **generate:** A manifest build's `matrix:` now fans the hotfix workflow's
   build job out on the same strategy orchestrate's build job uses, instead of
   the hotfix build running once on the merged hotfix. The hotfix build job

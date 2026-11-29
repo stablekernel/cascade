@@ -201,14 +201,17 @@ func SelfCheck(files map[string]string) error {
 // buildStub is the reusable build workflow rendered for every scaffold. The
 // only templated value is <name>; GitHub Actions ${{ ... }} expressions are
 // kept literal by embedding the YAML as a raw string and substituting just the
-// project name.
+// project name. environment is required: false because cascade threads it
+// only when the manifest configures environments: a zero-environment
+// (release-only) scaffold emits no environment line, and a callback declaring
+// it required would fail the reusable-workflow dispatch there.
 const buildStub = `name: Build <name>
 on:
   workflow_call:
     inputs:
       environment:
         type: string
-        required: true
+        required: false
       sha:
         type: string
         required: true
