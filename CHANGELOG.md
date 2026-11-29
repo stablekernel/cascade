@@ -33,6 +33,17 @@ A `Migration` section is added to any release that bumps `schema_version`.
   manifest; a build that declares no matrix still leaves such inputs out,
   since there is no matrix context to resolve them. Emitted workflows are
   unchanged for builds without `matrix:` (#683).
+- **fleet:** The dispatch-suite action now fails fast, before dispatching,
+  when the target suite workflow is not active. GitHub silently drops a
+  workflow_dispatch against a disabled workflow (the dispatch call succeeds
+  but no run is created), so a lane against a workflow GitHub disabled for
+  inactivity -- or that someone disabled by hand -- spent its whole recovery
+  budget chasing a run that never existed and then died with the opaque
+  "Could not recover a ... run" error. The action now reads the workflow's
+  state first and fails at once with an error naming the repo and the
+  workflow and saying how to re-enable it (`gh workflow enable`). An active
+  workflow, and a state lookup that itself fails, dispatch exactly as
+  before; no token or permission change.
 
 - **generate:** Callbacks that require an operator input the manifest
   passes under that callback's `inputs:` no longer fail generation.

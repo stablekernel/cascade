@@ -2,6 +2,9 @@ name: 'Dispatch scenario suite'
 description: >-
   Dispatch a downstream cascade-example repo's scenario-suite.yaml on its own
   main, recover the run id it created, and watch that run to its conclusion.
+  Fails fast before dispatching when the target workflow is disabled, so the
+  lane names it and says how to re-enable it instead of chasing a run that
+  was never created.
 
 inputs:
   repo:
@@ -93,6 +96,34 @@ runs:
         RETRY_BACKOFF: ${{ inputs.retry-backoff }}
       run: |
         set -euo pipefail
+
+        # Fail fast when the target workflow is disabled (#687). GitHub
+        # silently drops a workflow_dispatch against a disabled workflow: the
+        # dispatch call itself succeeds, but no run is created, so the
+        # recovery poll below would spend its whole budget chasing a run that
+        # never existed and the lane would die with the opaque
+        # "Could not recover a ... run" error. GitHub disables a scheduled
+        # workflow after 60 days without repository activity
+        # (disabled_inactivity), and anyone with admin can disable one by
+        # hand (disabled_manually). Read the workflow's state first, so a
+        # disabled workflow fails at once with an error naming the repo and
+        # the workflow and saying how to re-enable it. The check runs once,
+        # before the retry loop: a disabled workflow is not a transient suite
+        # failure, so it must not consume the lane's retry budget. A lookup
+        # that itself fails is NOT fatal -- a transient Actions-API blip must
+        # not red a lane the previous code dispatched fine, and a genuinely
+        # missing workflow still fails loudly at the dispatch itself. Same
+        # token, same permissions: this read needs only the actions: read the
+        # fleet lanes already grant.
+        WORKFLOW_STATE=""
+        state_rc=0
+        WORKFLOW_STATE=$(gh api "repos/${TARGET_REPO}/actions/workflows/${TARGET_WORKFLOW}" --jq '.state' 2>&1) || state_rc=$?
+        if [ "$state_rc" -ne 0 ]; then
+          echo "::warning::Could not read the state of ${TARGET_WORKFLOW} in ${TARGET_REPO} (${WORKFLOW_STATE}); proceeding with dispatch"
+        elif [ -n "$WORKFLOW_STATE" ] && [ "$WORKFLOW_STATE" != "active" ]; then
+          echo "::error::${TARGET_WORKFLOW} in ${TARGET_REPO} is not active (state: ${WORKFLOW_STATE}); a dispatch to it would be silently dropped and no run would be created. Re-enable it first (gh workflow enable ${TARGET_WORKFLOW} --repo ${TARGET_REPO}) and re-run this lane."
+          exit 1
+        fi
 
         # Sleep for base seconds plus up to base seconds of random jitter. Many
         # suites are watched concurrently on a full fan-out, so polling in
