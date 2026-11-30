@@ -159,8 +159,8 @@ func TestReconcile(t *testing.T) {
 			// workflows (an unrelated sibling's runs do not red the gate).
 			name: "self-run excluded and out-of-scope workflow ignored",
 			runs: []Run{
-				completed(50, "Fleet Reconcile", "failure", "main"),     // self (in-flight in reality; failure here proves exclusion)
-				completed(51, "Some Unrelated CI", "failure", "main"),   // not in allowlist
+				completed(50, "Fleet Reconcile", "failure", "main"),   // self (in-flight in reality; failure here proves exclusion)
+				completed(51, "Some Unrelated CI", "failure", "main"), // not in allowlist
 				completed(52, "Orchestrate", "success", "main"),
 			},
 			ledger: []LedgerEntry{{RunID: 52, Expected: "success", Reason: "orchestrate"}},

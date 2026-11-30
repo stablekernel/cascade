@@ -250,6 +250,19 @@ A `Migration` section is added to any release that bumps `schema_version`.
   the manifest reference and what `lint` enforces: a manifest that omits
   `trunk_branch` fails rather than falling back to `main`.
 
+### Maintenance
+
+- **ci:** main was not gofmt-clean: `gofmt -l .` flagged 22 files under the
+  go.mod-pinned toolchain, and no CI job could catch it, because
+  golangci-lint's default linter set does not include gofmt. A contributor
+  whose editor formats on save produced diffs mixed with unrelated
+  reformatting. The 22 files are now formatted (whitespace-only, plus two doc
+  comments reworded: they spelled an empty-string YAML literal as `''`, and
+  gofmt's doc-comment printer unconditionally converts a doubled apostrophe
+  into a typographic quote, which would have misquoted the expressions those
+  comments document), and the Lint job in validate.yaml and pr.yaml now fails
+  when `gofmt -l .` lists anything, so the tree stays formatted.
+
 ## [0.16.4] - 2026-07-17
 
 ### Fixed

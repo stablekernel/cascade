@@ -63,7 +63,7 @@ func TestPromoteGenerator_ReleaseBuildDispatch(t *testing.T) {
 			cfg := &config.TrunkConfig{
 				TrunkBranch:  "main",
 				Environments: config.EnvNames("dev", "prod"),
-				ReleaseBuild:      tt.release,
+				ReleaseBuild: tt.release,
 			}
 
 			content := generatePromote(t, cfg)

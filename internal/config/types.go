@@ -122,7 +122,7 @@ const (
 type TrunkConfig struct {
 	SchemaVersion int      `yaml:"schema_version,omitempty" json:"schema_version,omitempty"` // Manifest schema generation (default: CurrentSchemaVersion when omitted)
 	TrunkBranch   string   `yaml:"trunk_branch" json:"trunk_branch"`
-	Triggers      []string `yaml:"triggers,omitempty" json:"triggers,omitempty"`           // Global triggers for orchestration workflow paths filter
+	Triggers      []string `yaml:"triggers,omitempty" json:"triggers,omitempty"` // Global triggers for orchestration workflow paths filter
 	// ReleaseTrigger selects how the generated orchestrate workflow fires.
 	// "" or "push" (default) keeps the push-on-trunk + workflow_dispatch
 	// triggers. "dispatch" drops the push: trigger so orchestrate runs only on
@@ -136,7 +136,7 @@ type TrunkConfig struct {
 	// per-environment settings live on the entry (the former environment_config
 	// map). Empty = no-environment setup (library/CLI projects).
 	Environments []EnvironmentEntry `yaml:"environments,omitempty" json:"environments,omitempty"`
-	CLIVersion    string   `yaml:"cli_version,omitempty" json:"cli_version,omitempty"`     // cascade CLI version (e.g., v1.0.0)
+	CLIVersion   string             `yaml:"cli_version,omitempty" json:"cli_version,omitempty"` // cascade CLI version (e.g., v1.0.0)
 	// CLIVersionSHA is the 40-hex commit SHA that cli_version resolves to. When
 	// set and pin_mode is sha, generated setup-cli self-action refs are pinned to
 	// this commit with cli_version carried as a trailing comment; otherwise the
@@ -152,9 +152,9 @@ type TrunkConfig struct {
 	// a feat!: or BREAKING CHANGE: commit still blocks the pre-release to release
 	// and release to prod crossings. Set true to let those crossings proceed
 	// without the per-run override. Additive and opt-in.
-	AllowBreakingChanges bool `yaml:"allow_breaking_changes,omitempty" json:"allow_breaking_changes,omitempty"`
-	ReleaseToken  string   `yaml:"release_token,omitempty" json:"release_token,omitempty"` // GitHub secret name for release operations (default: "GITHUB_TOKEN")
-	StateToken    string   `yaml:"state_token,omitempty" json:"state_token,omitempty"`     // Token expression for writing manifest state to the trunk branch (default: "GITHUB_TOKEN")
+	AllowBreakingChanges bool   `yaml:"allow_breaking_changes,omitempty" json:"allow_breaking_changes,omitempty"`
+	ReleaseToken         string `yaml:"release_token,omitempty" json:"release_token,omitempty"` // GitHub secret name for release operations (default: "GITHUB_TOKEN")
+	StateToken           string `yaml:"state_token,omitempty" json:"state_token,omitempty"`     // Token expression for writing manifest state to the trunk branch (default: "GITHUB_TOKEN")
 	// ReleaseTokenApp optionally backs the release-token seam with a GitHub App
 	// identity instead of a static secret. When set, the generator mints a
 	// short-lived installation token at run time and the release steps consume it.
@@ -173,7 +173,7 @@ type TrunkConfig struct {
 	Publish       *PublishConfig       `yaml:"publish,omitempty" json:"publish,omitempty"`   // Optional: retag artifacts after a release is published
 	External      []ExternalRepoConfig `yaml:"external,omitempty" json:"external,omitempty"` // External repos this primary coordinates
 	Notify        *NotifyConfig        `yaml:"notify,omitempty" json:"notify,omitempty"`     // Satellite: notify primary after dev deploy
-	ReleaseBuild       *ReleaseBuildConfig       `yaml:"release_build,omitempty" json:"release_build,omitempty"`
+	ReleaseBuild  *ReleaseBuildConfig  `yaml:"release_build,omitempty" json:"release_build,omitempty"`
 	Changelog     *ChangelogConfig     `yaml:"changelog,omitempty" json:"changelog,omitempty"`
 	Concurrency   *ConcurrencyConfig   `yaml:"concurrency,omitempty" json:"concurrency,omitempty"` // Optional: top-level concurrency: block on the orchestrate workflow
 
@@ -191,10 +191,10 @@ type TrunkConfig struct {
 	// set with repository_dispatch, an external signal can fire the rollback (#181).
 	Rollback *RollbackConfig `yaml:"rollback,omitempty" json:"rollback,omitempty"`
 	// Deployments configures opt-in GitHub Deployments API integration.
-	Deployments       *DeploymentsConfig           `yaml:"deployments,omitempty" json:"deployments,omitempty"`
-	PinMode           string                       `yaml:"pin_mode,omitempty" json:"pin_mode,omitempty"` // tag | sha (default tag)
-	ActionPins        map[string]string            `yaml:"action_pins,omitempty" json:"action_pins,omitempty"`
-	Telemetry         *TelemetryConfig             `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
+	Deployments *DeploymentsConfig `yaml:"deployments,omitempty" json:"deployments,omitempty"`
+	PinMode     string             `yaml:"pin_mode,omitempty" json:"pin_mode,omitempty"` // tag | sha (default tag)
+	ActionPins  map[string]string  `yaml:"action_pins,omitempty" json:"action_pins,omitempty"`
+	Telemetry   *TelemetryConfig   `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
 	// Components reserves the shape for independently versioned components sharing
 	// one manifest (#176). v1 contract: parse + structural validation only; no
 	// generator, state, or runtime behavior is attached. Absent by default.
@@ -611,10 +611,10 @@ func (c *TrunkConfig) HasGPGSigning() bool {
 
 // ValidateConfig defines a validation workflow
 type ValidateConfig struct {
-	Workflow       string                            `yaml:"workflow,omitempty" json:"workflow,omitempty"`
-	Run            string                            `yaml:"run,omitempty" json:"run,omitempty"`           // rejected: inline run is no longer supported; use workflow:
-	Shell          string                            `yaml:"shell,omitempty" json:"shell,omitempty"`       // rejected: inline shell is no longer supported; use workflow:
-	Triggers       []string                          `yaml:"triggers,omitempty" json:"triggers,omitempty"` // File patterns that should trigger validation
+	Workflow string   `yaml:"workflow,omitempty" json:"workflow,omitempty"`
+	Run      string   `yaml:"run,omitempty" json:"run,omitempty"`           // rejected: inline run is no longer supported; use workflow:
+	Shell    string   `yaml:"shell,omitempty" json:"shell,omitempty"`       // rejected: inline shell is no longer supported; use workflow:
+	Triggers []string `yaml:"triggers,omitempty" json:"triggers,omitempty"` // File patterns that should trigger validation
 	// SupportsDryRun and Retries are pointers so an explicit per-component
 	// opt-out survives the inheritance deep merge (see PRPreviewConfig): a bare
 	// bool/int set to its zero value against an inherited non-zero would marshal
@@ -1109,7 +1109,7 @@ func (c *TrunkConfig) GetAllDirectPromotionOptions() []PromotionOption {
 	}
 
 	var options []PromotionOption
-	prodEnv := c.ReleaseEnvironment()      // role: release, else last entry
+	prodEnv := c.ReleaseEnvironment()          // role: release, else last entry
 	prereleaseEnv := c.PrereleaseEnvironment() // role: prerelease, else second from top
 
 	// Generate from each environment (except prod)
@@ -1428,36 +1428,36 @@ type ComponentConfig struct {
 	// components so their tag namespaces never collide. Sibling sub-fields
 	// (prerelease_token, separator, dryrun_token) deep-merge onto the shared
 	// top-level tag_grammar, so a component setting only prefix inherits the rest.
-	TagGrammar           *TagGrammarConfig            `yaml:"tag_grammar,omitempty" json:"tag_grammar,omitempty"`
-	Environments         []EnvironmentEntry           `yaml:"environments,omitempty" json:"environments,omitempty"`
-	ReleaseTrigger       string                       `yaml:"release_trigger,omitempty" json:"release_trigger,omitempty"`
-	AllowBreakingChanges *bool                        `yaml:"allow_breaking_changes,omitempty" json:"allow_breaking_changes,omitempty"`
-	Validate             *ValidateConfig              `yaml:"validate,omitempty" json:"validate,omitempty"`
-	Builds               []BuildConfig                `yaml:"builds,omitempty" json:"builds,omitempty"`
-	Deploys              []DeployConfig               `yaml:"deploys,omitempty" json:"deploys,omitempty"`
-	Publish              *PublishConfig               `yaml:"publish,omitempty" json:"publish,omitempty"`
-	External             []ExternalRepoConfig         `yaml:"external,omitempty" json:"external,omitempty"`
-	Notify               *NotifyConfig                `yaml:"notify,omitempty" json:"notify,omitempty"`
-	ReleaseBuild              *ReleaseBuildConfig               `yaml:"release_build,omitempty" json:"release_build,omitempty"`
-	Changelog            *ChangelogConfig             `yaml:"changelog,omitempty" json:"changelog,omitempty"`
-	Concurrency          *ConcurrencyConfig           `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
-	RunsOn               *RunsOn                      `yaml:"runs_on,omitempty" json:"runs_on,omitempty"`
-	JobTimeoutMinutes    *int                         `yaml:"job_timeout_minutes,omitempty" json:"job_timeout_minutes,omitempty"`
-	DispatchInputs       map[string]DispatchInput     `yaml:"dispatch_inputs,omitempty" json:"dispatch_inputs,omitempty"`
-	ExtraTriggers        *ExtraTriggers               `yaml:"extra_triggers,omitempty" json:"extra_triggers,omitempty"`
-	PRPreview            *PRPreviewConfig             `yaml:"pr_preview,omitempty" json:"pr_preview,omitempty"`
-	ValidateCheck        *ValidateCheckConfig         `yaml:"validate_check,omitempty" json:"validate_check,omitempty"`
-	Rollback             *RollbackConfig              `yaml:"rollback,omitempty" json:"rollback,omitempty"`
-	Deployments          *DeploymentsConfig           `yaml:"deployments,omitempty" json:"deployments,omitempty"`
-	Triggers             []string                     `yaml:"triggers,omitempty" json:"triggers,omitempty"`
+	TagGrammar           *TagGrammarConfig        `yaml:"tag_grammar,omitempty" json:"tag_grammar,omitempty"`
+	Environments         []EnvironmentEntry       `yaml:"environments,omitempty" json:"environments,omitempty"`
+	ReleaseTrigger       string                   `yaml:"release_trigger,omitempty" json:"release_trigger,omitempty"`
+	AllowBreakingChanges *bool                    `yaml:"allow_breaking_changes,omitempty" json:"allow_breaking_changes,omitempty"`
+	Validate             *ValidateConfig          `yaml:"validate,omitempty" json:"validate,omitempty"`
+	Builds               []BuildConfig            `yaml:"builds,omitempty" json:"builds,omitempty"`
+	Deploys              []DeployConfig           `yaml:"deploys,omitempty" json:"deploys,omitempty"`
+	Publish              *PublishConfig           `yaml:"publish,omitempty" json:"publish,omitempty"`
+	External             []ExternalRepoConfig     `yaml:"external,omitempty" json:"external,omitempty"`
+	Notify               *NotifyConfig            `yaml:"notify,omitempty" json:"notify,omitempty"`
+	ReleaseBuild         *ReleaseBuildConfig      `yaml:"release_build,omitempty" json:"release_build,omitempty"`
+	Changelog            *ChangelogConfig         `yaml:"changelog,omitempty" json:"changelog,omitempty"`
+	Concurrency          *ConcurrencyConfig       `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
+	RunsOn               *RunsOn                  `yaml:"runs_on,omitempty" json:"runs_on,omitempty"`
+	JobTimeoutMinutes    *int                     `yaml:"job_timeout_minutes,omitempty" json:"job_timeout_minutes,omitempty"`
+	DispatchInputs       map[string]DispatchInput `yaml:"dispatch_inputs,omitempty" json:"dispatch_inputs,omitempty"`
+	ExtraTriggers        *ExtraTriggers           `yaml:"extra_triggers,omitempty" json:"extra_triggers,omitempty"`
+	PRPreview            *PRPreviewConfig         `yaml:"pr_preview,omitempty" json:"pr_preview,omitempty"`
+	ValidateCheck        *ValidateCheckConfig     `yaml:"validate_check,omitempty" json:"validate_check,omitempty"`
+	Rollback             *RollbackConfig          `yaml:"rollback,omitempty" json:"rollback,omitempty"`
+	Deployments          *DeploymentsConfig       `yaml:"deployments,omitempty" json:"deployments,omitempty"`
+	Triggers             []string                 `yaml:"triggers,omitempty" json:"triggers,omitempty"`
 	// ExtraPaths lists repo-relative globs beyond this component's own path that both
 	// fire its orchestrate workflow and count toward its version bump, so a change to
 	// a shared dependency this component consumes bumps it correctly. It is additive
 	// to the component's path and to any top-level shared_paths; it never replaces the
 	// path-scoped default. Empty by default.
-	ExtraPaths           []string                     `yaml:"extra_paths,omitempty" json:"extra_paths,omitempty"`
-	ReleaseToken         string                       `yaml:"release_token,omitempty" json:"release_token,omitempty"`
-	ReleaseTokenApp      *AppTokenSource              `yaml:"release_token_app,omitempty" json:"release_token_app,omitempty"`
+	ExtraPaths      []string        `yaml:"extra_paths,omitempty" json:"extra_paths,omitempty"`
+	ReleaseToken    string          `yaml:"release_token,omitempty" json:"release_token,omitempty"`
+	ReleaseTokenApp *AppTokenSource `yaml:"release_token_app,omitempty" json:"release_token_app,omitempty"`
 
 	// Extra captures any manifest key set on a component that is not a modeled
 	// per-component field, so a per-component override of a top-level-only

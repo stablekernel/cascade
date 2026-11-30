@@ -510,4 +510,3 @@ func TestRollbackPreflight_GHAOutput_EmitsTargetSource_DefaultPreviousRing(t *te
 		t.Errorf("can_proceed not true\n%s", got)
 	}
 }
-

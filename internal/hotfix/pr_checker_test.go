@@ -12,10 +12,10 @@ import (
 // prTestEntry is the JSON shape the httptest server returns for each PR entry,
 // mirroring the subset of GitHub/Gitea pull-request response the checker reads.
 type prTestEntry struct {
-	Number  int            `json:"number"`
-	HTMLURL string         `json:"html_url"`
-	Base    prTestBase     `json:"base"`
-	Labels  []prTestLabel  `json:"labels"`
+	Number  int           `json:"number"`
+	HTMLURL string        `json:"html_url"`
+	Base    prTestBase    `json:"base"`
+	Labels  []prTestLabel `json:"labels"`
 }
 
 type prTestBase struct {

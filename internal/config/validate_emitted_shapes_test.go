@@ -35,13 +35,13 @@ func componentShapesBase(mutate func(c *ComponentConfig)) *TrunkConfig {
 
 func TestValidate_ExtraTriggersCron_RejectsMalformedExpressions(t *testing.T) {
 	hostile := []string{
-		"0 2 * *",           // four fields
-		"0 2 * * * *",       // six fields
-		"0 2 * * $(id)",     // shell metacharacters
-		"0 2 * * *' ",       // apostrophe would close the emitted single quote
+		"0 2 * *",                        // four fields
+		"0 2 * * * *",                    // six fields
+		"0 2 * * $(id)",                  // shell metacharacters
+		"0 2 * * *' ",                    // apostrophe would close the emitted single quote
 		"0 2 * * *\n- cron: '* * * * *'", // newline injects a sibling entry
-		"",                  // empty
-		"; echo pwned",      // injection payload
+		"",                               // empty
+		"; echo pwned",                   // injection payload
 	}
 	for _, cron := range hostile {
 		t.Run(fmt.Sprintf("top-level %q", cron), func(t *testing.T) {
@@ -201,11 +201,11 @@ func TestValidate_GPGSecretNames_RejectNonSecretShapes(t *testing.T) {
 
 func TestValidate_EnvironmentURL_ShapeEnforced(t *testing.T) {
 	hostile := []string{
-		"ftp://example.com",          // not http(s)
-		"https://x.com/a'b",          // closes the emitted single quote
-		"https://x.com/a b",          // whitespace
-		"https://x.com/a\nb",         // newline
-		"javascript:alert(1)",        // not http(s)
+		"ftp://example.com",   // not http(s)
+		"https://x.com/a'b",   // closes the emitted single quote
+		"https://x.com/a b",   // whitespace
+		"https://x.com/a\nb",  // newline
+		"javascript:alert(1)", // not http(s)
 	}
 	for _, u := range hostile {
 		cfg := emittedShapesBase()

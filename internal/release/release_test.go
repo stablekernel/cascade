@@ -1154,13 +1154,13 @@ func TestParseRCTag(t *testing.T) {
 		{"release/2.0.0-rc.4", "release/2.0.0", 4, true}, // Slash-style prefix
 		{"1.0.0-rc.1", "1.0.0", 1, true},                 // Empty prefix
 		{"0.1.0-rc.0", "0.1.0", 0, true},                 // Empty prefix
-		{"v1.0.0", "", -1, false},               // No RC suffix
-		{"v1.0-rc.1", "", -1, false},            // Invalid semver
-		{"v1.0.0-1", "", -1, false},             // Legacy format (no rc. prefix)
-		{"v1.0.0-rc.2.hotfix.1", "", -1, false}, // Hotfix suffix is not a plain RC tag
-		{"v1.0.0-rc.x", "", -1, false},          // Non-numeric RC
-		{"invalid", "", -1, false},              // Not a version
-		{"", "", -1, false},                     // Empty
+		{"v1.0.0", "", -1, false},                        // No RC suffix
+		{"v1.0-rc.1", "", -1, false},                     // Invalid semver
+		{"v1.0.0-1", "", -1, false},                      // Legacy format (no rc. prefix)
+		{"v1.0.0-rc.2.hotfix.1", "", -1, false},          // Hotfix suffix is not a plain RC tag
+		{"v1.0.0-rc.x", "", -1, false},                   // Non-numeric RC
+		{"invalid", "", -1, false},                       // Not a version
+		{"", "", -1, false},                              // Empty
 	}
 
 	for _, tt := range tests {

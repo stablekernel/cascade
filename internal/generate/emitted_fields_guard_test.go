@@ -47,39 +47,39 @@ import (
 type fieldShape string
 
 const (
-	shapeJobIDName      fieldShape = "job-id-name"        // GHA job-ID grammar (names keying job IDs / outputs)
-	shapeCallbackPath   fieldShape = "callback-path"      // uses: workflow path grammar (local)
-	shapeExternalWfPath fieldShape = "external-wf-path"   // cross-repo uses: path(@ref) grammar
-	shapeCron           fieldShape = "cron"               // five-field GHA cron
-	shapeEventType      fieldShape = "event-type"         // unquoted YAML event-type list entry
-	shapeWorkflowName   fieldShape = "workflow-name"      // single-line free prose, single-quote-escaped at emit
-	shapePathPattern    fieldShape = "path-pattern"       // paths-filter glob, single-quote-escaped at emit
-	shapeTagPrefix      fieldShape = "tag-prefix"         // tag grammar charset + no leading hyphen (argv)
-	shapeTagToken       fieldShape = "tag-token"          // tag grammar charset (token components)
-	shapeGHASecretName  fieldShape = "gha-secret-name"    // ${{ secrets.<name> }} splice / raw secrets: key
-	shapeSecretRef      fieldShape = "secret-ref"         // secret reference (name or wrapped expression)
-	shapeTokenExpr      fieldShape = "token-expr"         // token expression into unquoted YAML scalar
-	shapeShellDQ        fieldShape = "shell-dq"           // double-quoted shell splice
-	shapeJSSingleQuote  fieldShape = "js-single-quote"    // single-quoted github-script literal
-	shapeEnvironmentURL fieldShape = "environment-url"    // http(s) URL into single-quoted shell assignment
-	shapeGitRef         fieldShape = "git-ref"            // branch/ref name (YAML flow seq + JS + shell + argv)
-	shapeRepoSlug       fieldShape = "repo-slug"          // owner/repo splice
-	shapeManifestKey    fieldShape = "manifest-key"       // raw YAML scalar + shell splice
-	shapeManifestPath   fieldShape = "manifest-path"      // shell-dq path splice
-	shapeActionPin      fieldShape = "action-pin"         // uses: ref splice
-	shapeActionFolder   fieldShape = "action-folder"      // filesystem path component + uses: path
-	shapeArtifactName   fieldShape = "artifact-name"      // artifact name in emitted shell
-	shapeArtifactPath   fieldShape = "artifact-path"      // unquoted glob in emitted shell / with: path
-	shapeDispatchOption fieldShape = "dispatch-option"    // unquoted YAML sequence item
-	shapeDispatchValue  fieldShape = "dispatch-value"     // single-line free scalar (yamlSingleQuote at emit)
-	shapeWithValue      fieldShape = "with-value"         // operator input value (yamlSingleQuote at emit)
-	shapeInputKey       fieldShape = "input-key"          // with: YAML key / promote JSON key
-	shapeMatrixKey      fieldShape = "matrix-key"         // strategy.matrix key + ${{ matrix.<k> }} deref
-	shapeCommitSHA      fieldShape = "commit-sha"         // 40-hex SHA into setup-cli ref
-	shapeCLIVersion     fieldShape = "cli-version"        // setup-cli@<ref> splice
-	shapeYAMLPlain      fieldShape = "yaml-plain"         // unquoted YAML scalar (expressions verbatim)
-	shapeReleaseTagRef  fieldShape = "release-tag-ref"    // callback.output -> ${{ needs.<job>.outputs.<out> }}
-	shapeComponentPath  fieldShape = "component-path"     // component subtree path -> paths-filter globs
+	shapeJobIDName      fieldShape = "job-id-name"      // GHA job-ID grammar (names keying job IDs / outputs)
+	shapeCallbackPath   fieldShape = "callback-path"    // uses: workflow path grammar (local)
+	shapeExternalWfPath fieldShape = "external-wf-path" // cross-repo uses: path(@ref) grammar
+	shapeCron           fieldShape = "cron"             // five-field GHA cron
+	shapeEventType      fieldShape = "event-type"       // unquoted YAML event-type list entry
+	shapeWorkflowName   fieldShape = "workflow-name"    // single-line free prose, single-quote-escaped at emit
+	shapePathPattern    fieldShape = "path-pattern"     // paths-filter glob, single-quote-escaped at emit
+	shapeTagPrefix      fieldShape = "tag-prefix"       // tag grammar charset + no leading hyphen (argv)
+	shapeTagToken       fieldShape = "tag-token"        // tag grammar charset (token components)
+	shapeGHASecretName  fieldShape = "gha-secret-name"  // ${{ secrets.<name> }} splice / raw secrets: key
+	shapeSecretRef      fieldShape = "secret-ref"       // secret reference (name or wrapped expression)
+	shapeTokenExpr      fieldShape = "token-expr"       // token expression into unquoted YAML scalar
+	shapeShellDQ        fieldShape = "shell-dq"         // double-quoted shell splice
+	shapeJSSingleQuote  fieldShape = "js-single-quote"  // single-quoted github-script literal
+	shapeEnvironmentURL fieldShape = "environment-url"  // http(s) URL into single-quoted shell assignment
+	shapeGitRef         fieldShape = "git-ref"          // branch/ref name (YAML flow seq + JS + shell + argv)
+	shapeRepoSlug       fieldShape = "repo-slug"        // owner/repo splice
+	shapeManifestKey    fieldShape = "manifest-key"     // raw YAML scalar + shell splice
+	shapeManifestPath   fieldShape = "manifest-path"    // shell-dq path splice
+	shapeActionPin      fieldShape = "action-pin"       // uses: ref splice
+	shapeActionFolder   fieldShape = "action-folder"    // filesystem path component + uses: path
+	shapeArtifactName   fieldShape = "artifact-name"    // artifact name in emitted shell
+	shapeArtifactPath   fieldShape = "artifact-path"    // unquoted glob in emitted shell / with: path
+	shapeDispatchOption fieldShape = "dispatch-option"  // unquoted YAML sequence item
+	shapeDispatchValue  fieldShape = "dispatch-value"   // single-line free scalar (yamlSingleQuote at emit)
+	shapeWithValue      fieldShape = "with-value"       // operator input value (yamlSingleQuote at emit)
+	shapeInputKey       fieldShape = "input-key"        // with: YAML key / promote JSON key
+	shapeMatrixKey      fieldShape = "matrix-key"       // strategy.matrix key + ${{ matrix.<k> }} deref
+	shapeCommitSHA      fieldShape = "commit-sha"       // 40-hex SHA into setup-cli ref
+	shapeCLIVersion     fieldShape = "cli-version"      // setup-cli@<ref> splice
+	shapeYAMLPlain      fieldShape = "yaml-plain"       // unquoted YAML scalar (expressions verbatim)
+	shapeReleaseTagRef  fieldShape = "release-tag-ref"  // callback.output -> ${{ needs.<job>.outputs.<out> }}
+	shapeComponentPath  fieldShape = "component-path"   // component subtree path -> paths-filter globs
 )
 
 // walkStringFields enumerates every string-carrying manifest field path under
@@ -242,7 +242,7 @@ type untaggedGuardNested struct {
 // this behavior, this test flags that the census rule can be revisited.
 func TestYAMLV3_UntaggedExportedFieldDecodes(t *testing.T) {
 	type probe struct {
-		Tagged   string                 `yaml:"tagged"`
+		Tagged   string `yaml:"tagged"`
 		Untagged string
 		Ignored  string                 `yaml:"-"`
 		Extra    map[string]interface{} `yaml:",inline"`
@@ -621,8 +621,16 @@ var emittedFieldRegistry = map[string]registryEntry{
 		c.ExtraTriggers = &config.ExtraTriggers{WorkflowRun: &config.WorkflowRunTrigger{Workflows: []string{v}, Types: []string{"completed"}}}
 	}},
 
-	"git.user_name":  {shape: shapeShellDQ, set: setGit(func(g *config.GitConfig, v string) { g.Mode = config.GitModeCustom; g.UserName = v; g.UserEmail = "bot@example.com" })},
-	"git.user_email": {shape: shapeShellDQ, good: "o'brien@example.com", set: setGit(func(g *config.GitConfig, v string) { g.Mode = config.GitModeCustom; g.UserName = "Release Bot"; g.UserEmail = v })},
+	"git.user_name": {shape: shapeShellDQ, set: setGit(func(g *config.GitConfig, v string) {
+		g.Mode = config.GitModeCustom
+		g.UserName = v
+		g.UserEmail = "bot@example.com"
+	})},
+	"git.user_email": {shape: shapeShellDQ, good: "o'brien@example.com", set: setGit(func(g *config.GitConfig, v string) {
+		g.Mode = config.GitModeCustom
+		g.UserName = "Release Bot"
+		g.UserEmail = v
+	})},
 	"git.gpg_key_id": {shape: shapeGHASecretName, set: setGit(func(g *config.GitConfig, v string) {
 		g.GPGKeyID = v
 		g.GPGKeySecret = "GPG_PRIVATE_KEY"
@@ -715,50 +723,50 @@ var emittedFieldRegistry = map[string]registryEntry{
 var notEmittedAllowlist = map[string]string{
 	"action_pins[key]": "lookup key selecting a pinned action; unmatched keys are inert",
 
-	"builds[].concurrency.group":   "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"builds[].runs_on.group":       "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"builds[].runs_on.label":       "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"builds[].runs_on.labels[]":    "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"builds[].depends_on[]":        "validated reference to a declared callback (ResolveDependency); needs: uses the derived job ID",
+	"builds[].concurrency.group":     "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"builds[].runs_on.group":         "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"builds[].runs_on.label":         "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"builds[].runs_on.labels[]":      "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"builds[].depends_on[]":          "validated reference to a declared callback (ResolveDependency); needs: uses the derived job ID",
 	"builds[].optional_depends_on[]": "validated reference to a declared callback (ResolveDependency)",
-	"builds[].env_inputs[key]":     "validated reference to a declared environment",
-	"builds[].env_inputs.*":        "env-routed JSON matrices (json.Marshal cannot smuggle raw newlines)",
-	"builds[].matrix.dimensions.*": "emitted via Go %q into a flow sequence; escapes are YAML-double-quote compatible",
-	"builds[].on_failure":          "validated enum (validateCallbackPolicy)",
-	"builds[].run_policy":          "validated enum (validateCallbackPolicy)",
-	"builds[].permissions[key]":    "validated enum (knownPermissionScopes)",
-	"builds[].permissions.*":       "validated enum (validPermissionValues)",
-	"builds[].run":                 "rejected by validateWorkflowRunXOR (inline callbacks removed)",
-	"builds[].shell":               "rejected by validateWorkflowRunXOR (inline callbacks removed)",
-	"builds[].state_tags[]":        "parsed but not consumed by generation (state metadata seam)",
+	"builds[].env_inputs[key]":       "validated reference to a declared environment",
+	"builds[].env_inputs.*":          "env-routed JSON matrices (json.Marshal cannot smuggle raw newlines)",
+	"builds[].matrix.dimensions.*":   "emitted via Go %q into a flow sequence; escapes are YAML-double-quote compatible",
+	"builds[].on_failure":            "validated enum (validateCallbackPolicy)",
+	"builds[].run_policy":            "validated enum (validateCallbackPolicy)",
+	"builds[].permissions[key]":      "validated enum (knownPermissionScopes)",
+	"builds[].permissions.*":         "validated enum (validPermissionValues)",
+	"builds[].run":                   "rejected by validateWorkflowRunXOR (inline callbacks removed)",
+	"builds[].shell":                 "rejected by validateWorkflowRunXOR (inline callbacks removed)",
+	"builds[].state_tags[]":          "parsed but not consumed by generation (state metadata seam)",
 
-	"deploys[].concurrency.group":    "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"deploys[].runs_on.group":        "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"deploys[].runs_on.label":        "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"deploys[].runs_on.labels[]":     "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"deploys[].depends_on[]":         "validated reference to a declared callback (ResolveDependency)",
-	"deploys[].optional_depends_on[]": "validated reference to a declared callback (ResolveDependency)",
-	"deploys[].env_inputs[key]":      "validated reference to a declared environment",
-	"deploys[].env_inputs.*":         "env-routed JSON matrices (json.Marshal cannot smuggle raw newlines)",
-	"deploys[].on_failure":           "validated enum (validateCallbackPolicy)",
-	"deploys[].run_policy":           "validated enum (validateCallbackPolicy)",
-	"deploys[].permissions[key]":     "validated enum (knownPermissionScopes)",
-	"deploys[].permissions.*":        "validated enum (validPermissionValues)",
-	"deploys[].run":                  "rejected by validateWorkflowRunXOR (inline callbacks removed)",
-	"deploys[].shell":                "rejected by validateWorkflowRunXOR (inline callbacks removed)",
-	"deploys[].state_tags[]":         "parsed but not consumed by generation (state metadata seam)",
-	"deploys[].deploy_target.branch": "reserved: any deploy_target block is rejected by validateReservedFields",
-	"deploys[].deploy_target.field":  "reserved: any deploy_target block is rejected by validateReservedFields",
-	"deploys[].deploy_target.mode":   "reserved: any deploy_target block is rejected by validateReservedFields",
-	"deploys[].deploy_target.path":   "reserved: any deploy_target block is rejected by validateReservedFields",
-	"deploys[].deploy_target.repo":   "reserved: any deploy_target block is rejected by validateReservedFields",
-	"deploys[].deploy_target.value":  "reserved: any deploy_target block is rejected by validateReservedFields",
-	"deploys[].rollout.type":         "reserved: rejected by validateReservedFields (reservedRollout)",
-	"deploys[].rollout.canary.analysis":           "reserved: rejected by validateReservedFields (reservedRollout)",
-	"deploys[].rollout.canary.bake_time":          "reserved: rejected by validateReservedFields (reservedRollout)",
-	"deploys[].rollout.canary.promote_callback":   "reserved: rejected by validateReservedFields (reservedRollout)",
-	"deploys[].rollout.canary.rollback_callback":  "reserved: rejected by validateReservedFields (reservedRollout)",
-	"deploys[].rollout.blue_green.switch":         "reserved: rejected by validateReservedFields (reservedRollout)",
+	"deploys[].concurrency.group":                "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"deploys[].runs_on.group":                    "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"deploys[].runs_on.label":                    "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"deploys[].runs_on.labels[]":                 "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"deploys[].depends_on[]":                     "validated reference to a declared callback (ResolveDependency)",
+	"deploys[].optional_depends_on[]":            "validated reference to a declared callback (ResolveDependency)",
+	"deploys[].env_inputs[key]":                  "validated reference to a declared environment",
+	"deploys[].env_inputs.*":                     "env-routed JSON matrices (json.Marshal cannot smuggle raw newlines)",
+	"deploys[].on_failure":                       "validated enum (validateCallbackPolicy)",
+	"deploys[].run_policy":                       "validated enum (validateCallbackPolicy)",
+	"deploys[].permissions[key]":                 "validated enum (knownPermissionScopes)",
+	"deploys[].permissions.*":                    "validated enum (validPermissionValues)",
+	"deploys[].run":                              "rejected by validateWorkflowRunXOR (inline callbacks removed)",
+	"deploys[].shell":                            "rejected by validateWorkflowRunXOR (inline callbacks removed)",
+	"deploys[].state_tags[]":                     "parsed but not consumed by generation (state metadata seam)",
+	"deploys[].deploy_target.branch":             "reserved: any deploy_target block is rejected by validateReservedFields",
+	"deploys[].deploy_target.field":              "reserved: any deploy_target block is rejected by validateReservedFields",
+	"deploys[].deploy_target.mode":               "reserved: any deploy_target block is rejected by validateReservedFields",
+	"deploys[].deploy_target.path":               "reserved: any deploy_target block is rejected by validateReservedFields",
+	"deploys[].deploy_target.repo":               "reserved: any deploy_target block is rejected by validateReservedFields",
+	"deploys[].deploy_target.value":              "reserved: any deploy_target block is rejected by validateReservedFields",
+	"deploys[].rollout.type":                     "reserved: rejected by validateReservedFields (reservedRollout)",
+	"deploys[].rollout.canary.analysis":          "reserved: rejected by validateReservedFields (reservedRollout)",
+	"deploys[].rollout.canary.bake_time":         "reserved: rejected by validateReservedFields (reservedRollout)",
+	"deploys[].rollout.canary.promote_callback":  "reserved: rejected by validateReservedFields (reservedRollout)",
+	"deploys[].rollout.canary.rollback_callback": "reserved: rejected by validateReservedFields (reservedRollout)",
+	"deploys[].rollout.blue_green.switch":        "reserved: rejected by validateReservedFields (reservedRollout)",
 
 	"dispatch_inputs.*.description": "emitted via Go %q; escapes are YAML-double-quote compatible",
 	"dispatch_inputs.*.type":        "validated enum (dispatch input types)",
@@ -770,25 +778,25 @@ var notEmittedAllowlist = map[string]string{
 	"environments[].tag_patterns[]":       "runtime environments-provisioning API payload (JSON)",
 	"environments[].required_reviewers[]": "runtime environments-provisioning API payload (JSON); slug-validated",
 
-	"external[].repo": "runtime identity comparison and recorded state; the emitted uses: path comes from the deploy's workflow field",
-	"external[].deploys[].run":   "rejected by validateExternalDeployWorkflowOnly",
-	"external[].deploys[].shell": "rejected by validateExternalDeployWorkflowOnly",
-	"external[].deploys[].concurrency.group":    "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"external[].deploys[].runs_on.group":        "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"external[].deploys[].runs_on.label":        "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"external[].deploys[].runs_on.labels[]":     "rejected on reusable-workflow callbacks (validateJobControlFields)",
-	"external[].deploys[].optional_depends_on[]": "validated reference to a declared callback (ResolveDependency)",
-	"external[].deploys[].permissions[key]":     "validated enum (knownPermissionScopes)",
-	"external[].deploys[].permissions.*":        "validated enum (validPermissionValues)",
-	"external[].deploys[].deploy_target.branch": "reserved: any deploy_target block is rejected by validateReservedFields",
-	"external[].deploys[].deploy_target.field":  "reserved: any deploy_target block is rejected by validateReservedFields",
-	"external[].deploys[].deploy_target.mode":   "reserved: any deploy_target block is rejected by validateReservedFields",
-	"external[].deploys[].deploy_target.path":   "reserved: any deploy_target block is rejected by validateReservedFields",
-	"external[].deploys[].deploy_target.repo":   "reserved: any deploy_target block is rejected by validateReservedFields",
-	"external[].deploys[].deploy_target.value":  "reserved: any deploy_target block is rejected by validateReservedFields",
-	"external[].deploys[].rollout.type":                "reserved: rejected by validateReservedFields (reservedRollout)",
-	"external[].deploys[].rollout.canary.analysis":     "reserved: rejected by validateReservedFields (reservedRollout)",
-	"external[].deploys[].rollout.canary.bake_time":    "reserved: rejected by validateReservedFields (reservedRollout)",
+	"external[].repo":                                       "runtime identity comparison and recorded state; the emitted uses: path comes from the deploy's workflow field",
+	"external[].deploys[].run":                              "rejected by validateExternalDeployWorkflowOnly",
+	"external[].deploys[].shell":                            "rejected by validateExternalDeployWorkflowOnly",
+	"external[].deploys[].concurrency.group":                "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"external[].deploys[].runs_on.group":                    "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"external[].deploys[].runs_on.label":                    "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"external[].deploys[].runs_on.labels[]":                 "rejected on reusable-workflow callbacks (validateJobControlFields)",
+	"external[].deploys[].optional_depends_on[]":            "validated reference to a declared callback (ResolveDependency)",
+	"external[].deploys[].permissions[key]":                 "validated enum (knownPermissionScopes)",
+	"external[].deploys[].permissions.*":                    "validated enum (validPermissionValues)",
+	"external[].deploys[].deploy_target.branch":             "reserved: any deploy_target block is rejected by validateReservedFields",
+	"external[].deploys[].deploy_target.field":              "reserved: any deploy_target block is rejected by validateReservedFields",
+	"external[].deploys[].deploy_target.mode":               "reserved: any deploy_target block is rejected by validateReservedFields",
+	"external[].deploys[].deploy_target.path":               "reserved: any deploy_target block is rejected by validateReservedFields",
+	"external[].deploys[].deploy_target.repo":               "reserved: any deploy_target block is rejected by validateReservedFields",
+	"external[].deploys[].deploy_target.value":              "reserved: any deploy_target block is rejected by validateReservedFields",
+	"external[].deploys[].rollout.type":                     "reserved: rejected by validateReservedFields (reservedRollout)",
+	"external[].deploys[].rollout.canary.analysis":          "reserved: rejected by validateReservedFields (reservedRollout)",
+	"external[].deploys[].rollout.canary.bake_time":         "reserved: rejected by validateReservedFields (reservedRollout)",
 	"external[].deploys[].rollout.canary.promote_callback":  "reserved: rejected by validateReservedFields (reservedRollout)",
 	"external[].deploys[].rollout.canary.rollback_callback": "reserved: rejected by validateReservedFields (reservedRollout)",
 	"external[].deploys[].rollout.blue_green.switch":        "reserved: rejected by validateReservedFields (reservedRollout)",

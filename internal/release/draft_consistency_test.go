@@ -126,10 +126,10 @@ func TestManager_CreateThenPrerelease_UsesCreatedReleaseID_NoFindRacePrerelease(
 
 	// Step 2: promote to prerelease, passing the known release ID via KnownReleaseID
 	_, err = mgr.Manage(Options{
-		Action:          ActionPrerelease,
-		SHA:             sha,
-		Tag:             tag,
-		KnownReleaseID:  releaseID,
+		Action:         ActionPrerelease,
+		SHA:            sha,
+		Tag:            tag,
+		KnownReleaseID: releaseID,
 	})
 	require.NoError(t, err,
 		"prerelease promotion must succeed even when the by-tag endpoint returns 404 for a draft")

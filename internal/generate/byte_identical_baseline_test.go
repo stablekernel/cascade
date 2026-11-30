@@ -52,13 +52,13 @@ var byteIdenticalGoldenDir = filepath.Join("testdata", "byte_identical_baseline"
 // deploys, external, promote, release-publish, hotfix, and rollback surfaces
 // (hotfix and rollback auto-enable at two or more environments), then asserts:
 //
-//   1. every emitted file is byte-for-byte equal to a committed golden fixture,
-//      so any single-component byte change reds the gate;
-//   2. the emitted set carries no components-keyed artifact: no
-//      orchestrate-<name>.yaml fan-out file, exactly one repo-wide orchestrate.yaml,
-//      no component-namespaced workflow name, and no components: key in any body;
-//   3. the golden set matches the emitted set exactly, so adding or dropping an
-//      output file also reds the gate.
+//  1. every emitted file is byte-for-byte equal to a committed golden fixture,
+//     so any single-component byte change reds the gate;
+//  2. the emitted set carries no components-keyed artifact: no
+//     orchestrate-<name>.yaml fan-out file, exactly one repo-wide orchestrate.yaml,
+//     no component-namespaced workflow name, and no components: key in any body;
+//  3. the golden set matches the emitted set exactly, so adding or dropping an
+//     output file also reds the gate.
 func TestByteIdenticalBaseline_SingleComponent(t *testing.T) {
 	// Anchor the golden directory to the package directory before chdir moves the
 	// working directory into the temp repo, so goldens read from and write to the

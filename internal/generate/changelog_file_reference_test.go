@@ -24,7 +24,7 @@ import (
 // covered by custom_changelog_test.go, which keeps the content input.
 
 const (
-	changelogFileInput   = "changelog_file: ${{ runner.temp }}/cascade-changelog.md"
+	changelogFileInput    = "changelog_file: ${{ runner.temp }}/cascade-changelog.md"
 	changelogFileRedirect = `> "$RUNNER_TEMP/cascade-changelog.md"`
 	changelogContentInput = "changelog: ${{ steps.changelog.outputs.changelog }}"
 	changelogHeredocStart = "changelog<<"

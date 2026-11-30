@@ -52,9 +52,9 @@ type CallbackInfo struct {
 	// top-level permissions block, keeping the OIDC blast radius confined to this
 	// one caller job.
 	TimeoutMinutes int                       // Per-callback timeout-minutes; validated-against, never emitted (belongs inside the called workflow)
-	RunsOn      *config.RunsOn            // Per-callback runner selection (#12); validated-against, never emitted
-	Permissions map[string]string         // Per-callback job permissions, incl. id-token: write OIDC (#35, #15); emitted as job-level permissions:
-	Concurrency *config.ConcurrencyConfig // Per-callback concurrency override (#17); validated-against, never emitted
+	RunsOn         *config.RunsOn            // Per-callback runner selection (#12); validated-against, never emitted
+	Permissions    map[string]string         // Per-callback job permissions, incl. id-token: write OIDC (#35, #15); emitted as job-level permissions:
+	Concurrency    *config.ConcurrencyConfig // Per-callback concurrency override (#17); validated-against, never emitted
 
 	// PassthroughArtifact declares GHA artifact upload/download steps to inject
 	// around this job's callback invocation, enabling inter-job artifact passing

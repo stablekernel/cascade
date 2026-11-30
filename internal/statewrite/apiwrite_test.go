@@ -669,10 +669,10 @@ func TestCommitWithRetry_InvalidNonEmptyManifestStillErrors(t *testing.T) {
 
 	var slept int
 	err := CommitWithRetry(Options{
-		Client: fake,
-		Repo:   "owner/name",
-		Path:   ".github/manifest.yaml",
-		Ref:    "main",
+		Client:  fake,
+		Repo:    "owner/name",
+		Path:    ".github/manifest.yaml",
+		Ref:     "main",
 		Message: "chore: record state",
 		Mutate: func(current []byte) ([]byte, error) {
 			// A non-empty but invalid manifest: the parser rejects it. This models

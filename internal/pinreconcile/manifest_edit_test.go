@@ -38,7 +38,7 @@ func TestSetActionPinSurgical_PreservesCommentsAndOrder(t *testing.T) {
 	// comment stays part of the string instead of becoming a real YAML
 	// comment that a later re-parse would silently drop.
 	require.Contains(t, s, "actions/checkout: 'newsha # v6.0.0'")
-	require.Contains(t, s, "# keep this comment")                        // untouched comment survives
+	require.Contains(t, s, "# keep this comment")                      // untouched comment survives
 	require.Contains(t, s, "actions/upload-artifact: keepme # v4.0.0") // untouched key survives, order kept
 
 	var got decodedActionPins
