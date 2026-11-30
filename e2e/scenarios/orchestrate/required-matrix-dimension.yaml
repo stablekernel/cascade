@@ -1,0 +1,75 @@
+name: "Required Matrix Dimension Input"
+description: |
+  Verifies that required-input validation agrees with the emitted with: block
+  for a declared matrix dimension (#684): a build callback that declares a
+  matrix dimension as a REQUIRED workflow_call input generates, because
+  writeWithInputs threads that dimension as ${{ matrix.<key> }} -- and since
+  the hotfix build job fans out on the same matrix (#683), the cascade-hotfix
+  lane threads it too, so admitting the manifest cannot break the hotfix
+  dispatch.
+
+  On main this manifest fails generation outright -- "Build (app) requires
+  input 'os' but it cannot be provided" -- even though the emitted orchestrate
+  call passes os, which is the false rejection this cell pins closed: reverting
+  the validation change alone turns the staging step red again.
+
+  Generator-output verification scenario; the assertion runs on the staged
+  repo after StageRepoFromConfig generates workflows but before any
+  orchestrate runs.
+
+config:
+  trunk_branch: main
+  environments: [dev, prod]
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+      matrix:
+        dimensions:
+          os: ["linux", "darwin"]
+  deploys: []
+
+# The build callback declares the matrix dimension as required: true, so a
+# generated caller that drops it fails the reusable-workflow dispatch rather
+# than silently passing an empty value. environment is declared optional: with
+# two environments configured the callers thread it, but the cell's subject is
+# the dimension input, not the environment contract.
+setup_workflows:
+  ".github/workflows/build.yaml": |
+    name: build
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: false
+            type: string
+          os:
+            required: true
+            type: string
+    jobs:
+      build:
+        runs-on: ubuntu-latest
+        steps:
+          - run: echo "build os=${{ inputs.os }}"
+
+steps:
+  - name: "Initial commit; assert both lanes thread the required dimension"
+    action: commit
+    commit:
+      message: "feat: add matrix build callback"
+      files:
+        src/main.go: |
+          package main
+          func main() {}
+    expect:
+      workflow_files:
+        - path: ".github/workflows/orchestrate.yaml"
+          contains:
+            # The orchestrate build job threads the declared dimension.
+            - "os: ${{ matrix.os }}"
+        - path: ".github/workflows/cascade-hotfix.yaml"
+          contains:
+            # The hotfix build job fans out on the same matrix (#683) and
+            # threads the same dimension, which is what makes counting it as
+            # providable safe: both surfaces carry it.
+            - "os: ${{ matrix.os }}"

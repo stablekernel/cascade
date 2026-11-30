@@ -16,6 +16,7 @@ kinds:
     scenarios:
       - 02-two-env-repo.yaml
       - 03-three-env-repo.yaml
+      - orchestrate/required-matrix-dimension.yaml
 
   promote:
     summary: Environment-to-environment promotion workflow for multi-environment repositories.

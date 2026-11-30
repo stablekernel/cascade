@@ -130,6 +130,8 @@ ci:
 
 Commits create RC pre-releases automatically; a `promote` dispatch (default mode) publishes the final release.
 
+With no environments configured the generated build call carries no `environment` line, so build callbacks in a release-only repository must leave the `environment` input optional (see the [callback contract](/cascade/reference/callbacks/)); required-input validation rejects a callback that requires an input the emitted call cannot carry.
+
 ## Write your callbacks
 
 Write your callback workflows **before** you run `generate-workflow`: the generator reads each callback's `on: workflow_call` block to discover its declared outputs, so a callback that does not exist yet cannot be wired in. Follow the [callback contract](/cascade/reference/callbacks/) for the exact input and output shape.

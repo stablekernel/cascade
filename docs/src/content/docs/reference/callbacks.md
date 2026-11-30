@@ -42,9 +42,9 @@ Cascade always passes these to validate, build, and deploy callbacks:
 
 | Input | Type | Description |
 |-------|------|-------------|
-| `environment` | string | Target environment (for example `dev`, `test`, `prod`) |
-| `sha` | string | Commit SHA being processed |
-| `dry_run` | boolean | If `true`, skip mutating operations |
+| `environment` | string | Target environment (for example `dev`, `test`, `prod`). Passed only when the manifest configures `environments:`; a zero-environment (release-only) repository emits no `environment` line, so a callback there must not declare it required — required-input validation rejects that shape at generation. |
+| `sha` | string | Commit SHA being processed. Passed when the callback declares it. |
+| `dry_run` | boolean | If `true`, skip mutating operations. Passed only to callbacks that opt into dry-run emulation (`supports_dry_run` on a deploy, dry-run support on validate); a callback that requires `dry_run` must opt in, since the name is reserved and no manifest wiring can supply it another way. |
 
 Any other input your callback needs must come from one of:
 

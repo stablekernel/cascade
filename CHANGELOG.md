@@ -34,6 +34,41 @@ A `Migration` section is added to any release that bumps `schema_version`.
   since there is no matrix context to resolve them. Emitted workflows are
   unchanged for builds without `matrix:` (#683).
 
+- **generate:** Required-input validation now agrees with the emitted `with:`
+  block instead of a hard-coded standard-input list (#684). A callback that
+  marks a declared matrix dimension `required: true` generates, because both
+  surfaces thread it as `${{ matrix.<key> }}` (the hotfix lane since the
+  matrix fan-out above); a callback that opts into dry-run emulation and
+  requires `dry_run` generates, because the passthrough threads it and
+  `dry_run` is a reserved dispatch-input name no manifest wiring could
+  satisfy; and a manifest input whose value references `${{ matrix.* }}`
+  counts when the build declares a matrix (both surfaces fan out and resolve
+  it per leg) and still fails without one. Validation counts the exact lines
+  `standardWithInputLines` emits, so the validator can no longer disagree
+  with emission on which inputs are standard; a required input naming no
+  declared dimension, standard line, manifest input, or dependency output
+  still fails with the unchanged message.
+
+- **generate:** A zero-environment (release-only) manifest whose callback
+  requires the `environment` input now fails generation with the unchanged
+  "cannot be provided" message, instead of generating a reusable-workflow
+  call that carries no `environment` line and fails the dispatch on real
+  GitHub. This is a breaking validation change: manifests that generated
+  before are rejected now. The fleet example repositories were scanned for
+  the shape in this change and none carries it (the zero-environment
+  examples' build callbacks declare only an optional `sha`). A repository
+  that hits the new rejection should either declare environments or stop
+  requiring `environment` on the callback, matching what the emitted call
+  can actually provide.
+
+- **init:** The scaffolded build callback no longer declares the `environment`
+  input as required. `cascade init --no-env` scaffolds a release-only
+  manifest whose generated build call carries no `environment` line, so the
+  scaffold was shipping a shape whose reusable-workflow dispatch fails on
+  real GitHub (and which required-input validation rejects once it learns to
+  check the shape). The scaffold's build stub declares `environment` as
+  optional, which every topology generates and dispatches.
+
 - **generate:** Callbacks that require an operator input the manifest
   passes under that callback's `inputs:` no longer fail generation.
   `validateRequiredInputs` now counts the manifest-wired inputs the
@@ -44,10 +79,10 @@ A `Migration` section is added to any release that bumps `schema_version`.
   a standard input nor a dependency output. A required input that is
   neither standard, manifest-passed, nor dependency-output still fails with
   the same message, and emitted workflows are unchanged. A manifest input
-  whose value references the `matrix` context does not count: main rejects
-  a callback that requires an input satisfied only by a matrix-keyed value,
-  and that behavior is kept (#683 tracks letting an orchestrate matrix leg
-  satisfy one).
+  whose value references the `matrix` context does not count when the build
+  declares no matrix (there is no matrix context to resolve it, and the
+  hotfix lane leaves the value out); with a matrix declared it counts, per
+  the validation-agreement entry above.
 
 - **generate:** The hotfix workflow's build jobs now pass
   `environment: ${{ needs.context.outputs.target_env }}` to build callbacks
@@ -62,8 +97,10 @@ A `Migration` section is added to any release that bumps `schema_version`.
   references resolved at generation time from the manifest state exactly as
   orchestrate resolves them (an unresolved reference fails generation).
   `env_inputs:` remain unthreaded, matching orchestrate's own build callbacks,
-  and matrix-keyed inputs are left out of hotfix builds, which run once with
-  no matrix strategy. `needs.*` references other than `needs.context.*` are
+  and matrix-keyed inputs are left out of hotfix builds that declare no
+  matrix (no matrix context exists to resolve them; a build that declares
+  one fans out per the matrix fan-out entry above, and its matrix-keyed
+  inputs thread). `needs.*` references other than `needs.context.*` are
   left out too: the hotfix build job's only need is `context`, so such a
   reference renders as a job the build job cannot resolve (actionlint rejects
   it), where on main the input was not passed and the callee's default

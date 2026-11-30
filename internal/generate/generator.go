@@ -596,16 +596,6 @@ func (g *Generator) unwrappedExpressionWarnings() []string {
 // by the generator's standard wiring, by a dependency's outputs, or by a
 // manifest-wired operator input the generator actually threads to the callback.
 func (g *Generator) validateRequiredInputs() error {
-	// Standard inputs always provided by the generator
-	standardInputs := map[string]bool{
-		"environment": true,
-		"sha":         true,
-	}
-	// Operator dispatch_inputs are available to any callback that declares them.
-	for name := range g.config.DispatchInputs {
-		standardInputs[name] = true
-	}
-
 	var errors []string
 
 	// Iterate in declaration order so the validation error list is stable.
@@ -619,17 +609,24 @@ func (g *Generator) validateRequiredInputs() error {
 		// Collect all available inputs for this callback
 		availableInputs := make(map[string]string) // input name -> source description
 
-		// Standard inputs
-		for input := range standardInputs {
-			availableInputs[input] = "generator (standard)"
-		}
-
-		// Outputs from dependencies
-		deps := g.graph.GetDirectDependencies(node.JobID)
-		for _, depJobID := range deps {
-			depInfo := g.graph.Nodes[depJobID]
-			for _, out := range g.outputs[depInfo.JobID] {
-				availableInputs[out] = fmt.Sprintf("output from %s", depInfo.DisplayName)
+		// Standard inputs: counted from the exact with: lines writeWithInputs
+		// emits (standardWithInputLines), so the validator can never disagree
+		// with emission (#684). That covers, per callback: the environment
+		// contract input only when environments are configured (a
+		// zero-environment release-only manifest emits no environment line, so
+		// a callback requiring environment now fails generation instead of
+		// generating a call GitHub rejects at dispatch); sha, the dry_run
+		// passthrough, declared dispatch_inputs, and declared outputs of
+		// direct dependencies only when the callback declares them (a required
+		// input is necessarily declared, so the declared-gated lines cover
+		// exactly the required surface); and each declared matrix dimension,
+		// threaded as ${{ matrix.<key> }} -- safe to count because the hotfix
+		// build job fans out on the same matrix and threads the same dimension
+		// (#683), so admitting the manifest cannot break the hotfix dispatch.
+		standardLines := g.standardWithInputLines(node)
+		for _, line := range standardLines {
+			if name, ok := withLineInputName(line); ok {
+				availableInputs[name] = "generator (standard)"
 			}
 		}
 
@@ -643,30 +640,26 @@ func (g *Generator) validateRequiredInputs() error {
 		// render (an unresolvable state reference) counts for nothing here; the
 		// input is not emitted, and the existing error below still fails it with
 		// the unchanged message.
-		operatorLines, err := g.operatorInputLines(node, seen(g.standardWithInputLines(node)))
+		operatorLines, err := g.operatorInputLines(node, seen(standardLines))
 		if err == nil {
 			manifestInputs := g.callbackInputs(node)
+			// A manifest input whose value references the matrix context counts
+			// only when the build declares a matrix: with one declared, both
+			// surfaces fan out on the same dimensions and thread the value per
+			// leg (the hotfix lane since #683), exactly as orchestrate always
+			// has, so counting it admits nothing either surface drops. Without
+			// one, the hotfix lane leaves the value out (there is no matrix
+			// context at run time to resolve it, hotfixBuildOperatorInputLines),
+			// so counting it would admit a manifest whose hotfix build dispatch
+			// then fails at run time for a required input its with: block never
+			// carries, and it stays excluded exactly as before (#684). The
+			// exclusion applies the hotfix lane's referencesMatrixContext test,
+			// so a plain literal that merely contains the text
+			// (ci/matrix.yaml, matrix.build) still counts.
+			noMatrix := g.callbackBuildMatrix(node) == nil
 			for name := range seen(operatorLines) {
-				// A manifest input whose value references the matrix context
-				// does not count, preserving main's behavior: a callback that
-				// requires an input satisfied only by a matrix-keyed value
-				// still fails below with the unchanged message, rather than the
-				// manifest-input counting above quietly widening which manifests
-				// generate. The exclusion still holds post-#683 for the shape it
-				// was written against: a build that declares no matrix has no
-				// matrix context at run time, and the hotfix lane leaves the
-				// input out for that build (hotfixBuildOperatorInputLines), so
-				// counting one as providable would admit a manifest whose hotfix
-				// build dispatch then fails at run time for a required input its
-				// with: block never carries. A build that declares a matrix now
-				// fans out on both surfaces and threads the value, so counting
-				// its matrix-keyed values is no longer unsafe -- #684 tracks
-				// teaching this validator to tell the two apart. The exclusion
-				// applies the hotfix lane's
-				// referencesMatrixContext test, so a plain literal that merely
-				// contains the text (ci/matrix.yaml, matrix.build) still counts.
 				if v, ok := manifestInputs[name]; ok {
-					if s, ok := v.(string); ok && referencesMatrixContext(s) {
+					if s, ok := v.(string); ok && noMatrix && referencesMatrixContext(s) {
 						continue
 					}
 					// A `needs.<job>.*` reference other than `needs.context.*`
@@ -1494,6 +1487,20 @@ func (g *Generator) writeWithInputs(sb *strings.Builder, info CallbackInfo) erro
 	return nil
 }
 
+// withLineInputName extracts the input name from a with: line
+// standardWithInputLines emits (`      name: value`), so a caller can count
+// the providable inputs off the exact lines the generator writes. Only the
+// text before the first colon is the name; the value may itself contain
+// colons.
+func withLineInputName(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	name, _, ok := strings.Cut(trimmed, ":")
+	if !ok || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
 // standardWithInputLines builds the with: lines a callback receives before the
 // manifest-wired operator inputs: the environment contract input, sha when the
 // callee declares it, the dry_run passthrough for callbacks that opted in,
@@ -1600,6 +1607,23 @@ func seen(lines []string) map[string]struct{} {
 
 // callbackInputs returns the manifest-declared default inputs for a callback,
 // looked up by name and type.
+// callbackBuildMatrix returns the matrix a build callback's manifest build
+// declares, or nil when the callback is not a build or its build declares no
+// matrix. validateRequiredInputs uses it to decide whether a matrix-keyed
+// manifest input can resolve (both surfaces fan out on a declared matrix, so
+// the value threads per leg) or has no matrix context to resolve against.
+func (g *Generator) callbackBuildMatrix(info CallbackInfo) *config.MatrixConfig {
+	if info.Type != config.CallbackTypeBuild {
+		return nil
+	}
+	for i := range g.config.Builds {
+		if g.config.Builds[i].Name == info.Name {
+			return g.config.Builds[i].Matrix
+		}
+	}
+	return nil
+}
+
 func (g *Generator) callbackInputs(info CallbackInfo) map[string]interface{} {
 	switch info.Type {
 	case config.CallbackTypeDeploy:
