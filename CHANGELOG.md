@@ -244,6 +244,19 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Documentation
 
+- **reference:** The CLI reference's `verify` entry now lists `--cli-install` and
+  the reconcile-check and reconcile-companion workflows, and its `manage-release`
+  entry now lists `--config` and `--manifest-key`. Three documented surfaces had
+  drifted from the CLI: `verify --cli-install` (shipped with the binary-mode
+  drift-check threading) never reached the flag table, so a hand-run
+  `cascade verify` in a `binary` repository that followed the doc reported every
+  Setup CLI step as spurious drift; verify's covered-file enumeration predates
+  the reconcile companions, which `generate.Plan` emits and `verify` therefore
+  checks; and `manage-release --component`, which the table documents, errors
+  without `--config` ("--config is required with --component to resolve the
+  component tag grammar"), a flag the table never listed. Maintainer-only flags
+  (`--own-repo`, `--tag-only`) stay undocumented by design.
+
 - **reference:** The generated-workflows reference no longer describes the
   orchestrate push trigger as reading `config.trunk_branch` with a default of
   `main`. The field carries no default and is required, so the page now matches
