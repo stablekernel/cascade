@@ -49,6 +49,8 @@ on:
         type: string
       bundle:
         type: string
+      dry_run:
+        type: boolean
 `
 	files := map[string]string{
 		".github/workflows/image-build.yaml":  imageBuild,

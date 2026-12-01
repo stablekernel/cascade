@@ -206,6 +206,13 @@ type HotfixMergedStep struct {
 	// the flat env branch, byte-identical to today.
 	Component string `yaml:"component,omitempty"`
 	TargetEnv string `yaml:"target_env"`
+	// ExpectFailure marks a step whose hotfix run is expected to conclude in
+	// failure (for example a deliberately failing deploy callback whose failure
+	// must propagate to the run): the expected failure is the success path and a
+	// success conclusion is the error, so the step's expect.jobs / expect_log
+	// assertions still evaluate against the failed run. Mirrors
+	// PromoteStep/RollbackStep.ExpectFailure.
+	ExpectFailure bool `yaml:"expect_failure,omitempty"`
 }
 
 // StageDivergenceStep defines a stage_divergence action: it rewrites the

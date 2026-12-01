@@ -332,54 +332,44 @@ jobs:
     name: Deploy app
     needs: [context, build-image, build-bundle, build-docs]
     if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'cascade-hotfix')
-    environment: ${{ needs.context.outputs.target_env }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Run deploy app
-        env:
-          DEPLOY_ENV: ${{ needs.context.outputs.target_env }}
-          DEPLOY_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-        run: |
-          echo "deploy app via ./.github/workflows/deploy.yaml to $DEPLOY_ENV at $DEPLOY_SHA"
+    permissions:
+      id-token: write
+      packages: read
+    uses: ./.github/workflows/deploy.yaml
+    with:
+      environment: ${{ needs.context.outputs.target_env }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
+
   rollback-app:
     name: Rollback app
     needs: [context, deploy-app]
     if: always() && needs.context.outputs.rollback_sha != '' && needs.deploy-app.result == 'failure'
-    environment: ${{ needs.context.outputs.target_env }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Rollback deploy app
-        env:
-          ROLLBACK_ENV: ${{ needs.context.outputs.target_env }}
-          ROLLBACK_SHA: ${{ needs.context.outputs.rollback_sha }}
-        run: |
-          echo "rollback app in $ROLLBACK_ENV to $ROLLBACK_SHA"
+    permissions:
+      id-token: write
+      packages: read
+    uses: ./.github/workflows/deploy.yaml
+    with:
+      environment: ${{ needs.context.outputs.target_env }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
+
   deploy-sidecar:
     name: Deploy sidecar
     needs: [context, build-image, build-bundle, build-docs]
     if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'cascade-hotfix')
-    environment: ${{ needs.context.outputs.target_env }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Run deploy sidecar
-        env:
-          DEPLOY_ENV: ${{ needs.context.outputs.target_env }}
-          DEPLOY_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-        run: |
-          echo "deploy sidecar via ./.github/workflows/deploy.yaml to $DEPLOY_ENV at $DEPLOY_SHA"
+    uses: ./.github/workflows/deploy.yaml
+    with:
+      environment: ${{ needs.context.outputs.target_env }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
+
   rollback-sidecar:
     name: Rollback sidecar
     needs: [context, deploy-sidecar]
     if: always() && needs.context.outputs.rollback_sha != '' && needs.deploy-sidecar.result == 'failure'
-    environment: ${{ needs.context.outputs.target_env }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Rollback deploy sidecar
-        env:
-          ROLLBACK_ENV: ${{ needs.context.outputs.target_env }}
-          ROLLBACK_SHA: ${{ needs.context.outputs.rollback_sha }}
-        run: |
-          echo "rollback sidecar in $ROLLBACK_ENV to $ROLLBACK_SHA"
+    uses: ./.github/workflows/deploy.yaml
+    with:
+      environment: ${{ needs.context.outputs.target_env }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
+
   finalize:
     name: Finalize Hotfix
     needs: [context, deploy-app, deploy-sidecar]

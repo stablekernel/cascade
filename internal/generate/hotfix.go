@@ -738,7 +738,7 @@ func (g *HotfixGenerator) writeBuildJobs(sb *strings.Builder) error {
 			// the callee does not declare, so gate each with: input on the callback's
 			// declared workflow_call inputs (mirroring the orchestrate writeWithInputs
 			// path). A callee that declares none of these inputs gets no with: block.
-			declared := g.declaredCallbackInputs(b.Workflow, b.Inputs)
+			declared := g.declaredCallbackInputs(config.CallbackTypeBuild, b.Workflow, b.Inputs)
 			var withLines []string
 			// environment threads the resolved target environment, the same input
 			// orchestrate passes to the same callback; a callee that declares it as
@@ -854,17 +854,17 @@ func hotfixBuildOperatorInputLines(b *config.BuildConfig, declared map[string]bo
 }
 
 // declaredCallbackInputs returns the set of workflow_call inputs a hotfix build
-// callback's reusable workflow declares, so writeBuildJobs only threads inputs
-// the callee accepts. A local workflow is parsed from disk; a cross-repo
+// or deploy callback's reusable workflow declares, so the caller emits only
+// inputs the callee accepts. A local workflow is parsed from disk; a cross-repo
 // workflow (org/repo/.github/workflows/file.yaml@ref) cannot be read locally, so
 // it falls back to the standard callback contract (environment/sha/dry_run) plus
 // any operator-declared inputs, mirroring the orchestrate generator's
 // crossRepoInputs. An unreadable or unparsable local callee yields an empty set,
 // so no with: block is emitted rather than an input the callee might reject.
-func (g *HotfixGenerator) declaredCallbackInputs(workflow string, operatorInputs map[string]interface{}) map[string]bool {
+func (g *HotfixGenerator) declaredCallbackInputs(callbackType string, workflow string, operatorInputs map[string]interface{}) map[string]bool {
 	set := make(map[string]bool)
 	if config.IsExternalWorkflow(workflow) {
-		for _, name := range crossRepoInputs(config.CallbackTypeBuild, operatorInputs) {
+		for _, name := range crossRepoInputs(callbackType, operatorInputs) {
 			set[name] = true
 		}
 		return set
@@ -898,9 +898,15 @@ func (g *HotfixGenerator) buildJobNames() []string {
 }
 
 // writeDeployJobs emits one deploy job per configured deploy, each gated on the
-// merged-hotfix guard and bound to the target GitHub Environment for org
-// protection gating. Each deploy is paired with a rollback job mirroring the
-// promote workflow's rollback mechanics.
+// merged-hotfix guard and invoking the configured deploy callback on the merged
+// hotfix commit. Each deploy is paired with a rollback job mirroring the
+// promote workflow's rollback mechanics: the same callback re-invoked keyed on
+// the pre-hotfix (N-1) SHA.
+//
+// Every configured deploy is a reusable workflow: validation rejects inline
+// run:/shell: callbacks and requires workflow: on every deploy (#161), the same
+// invariant the promote and rollback generators rely on, so both lanes are
+// always uses: calls.
 func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder) {
 	buildNeeds := g.buildJobNames()
 	needsList := append([]string{"context"}, buildNeeds...)
@@ -911,28 +917,23 @@ func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder) {
 		fmt.Fprintf(sb, "    name: Deploy %s\n", d.Name)
 		fmt.Fprintf(sb, "    needs: %s\n", needsStr)
 		fmt.Fprintf(sb, "    if: %s\n", mergedHotfixGuard())
-		// Decision 7: bind to the target GitHub Environment so org protection
-		// rules (manual approval on prod, etc.) apply to the hotfix deploy. The
-		// environment: key is invalid on a reusable-workflow (uses:) job, so the
-		// hotfix deploy is a steps-based job that carries the gate and invokes the
-		// deploy via the CLI; the configured deploy workflow path is recorded for
-		// the operator in the step.
-		sb.WriteString("    environment: ${{ needs.context.outputs.target_env }}\n")
-		sb.WriteString("    runs-on: ubuntu-latest\n")
-		sb.WriteString("    steps:\n")
-		fmt.Fprintf(sb, "      - name: Run deploy %s\n", d.Name)
-		sb.WriteString("        env:\n")
-		sb.WriteString("          DEPLOY_ENV: ${{ needs.context.outputs.target_env }}\n")
-		sb.WriteString("          DEPLOY_SHA: ${{ github.event.pull_request.merge_commit_sha }}\n")
-		sb.WriteString("        run: |\n")
-		if d.Workflow != "" {
-			fmt.Fprintf(sb, "          echo \"deploy %s via %s to $DEPLOY_ENV at $DEPLOY_SHA\"\n", d.Name, normalizeWorkflowPath(d.Workflow))
-		} else {
-			fmt.Fprintf(sb, "          echo \"deploy %s to $DEPLOY_ENV at $DEPLOY_SHA\"\n", d.Name)
-		}
+		// The deploy is a reusable-workflow (uses:) call to the configured
+		// callback, the same shape the promote and rollback generators emit
+		// for it. GitHub Actions forbids a job-level environment: key on a
+		// uses: job, so the target environment is threaded as the
+		// callback-contract environment input and org protection rules
+		// (manual approval on prod, etc.) are enforced by the environment:
+		// key the callback declares on its own job - the same contract the
+		// promote and rollback deploy calls rely on.
+		writeCallbackPermissions(sb, "    ", d.Permissions)
+		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
+		g.writeHotfixDeployWith(sb, d, "      sha: ${{ github.event.pull_request.merge_commit_sha }}")
+		writeSecretsBlock(sb, d.Secrets)
 
 		// Rollback job: gated on a rollback sha being available and the deploy
-		// failing, mirroring the promote workflow's rollback shape.
+		// failing, mirroring the promote workflow's rollback shape. It
+		// re-invokes the same configured deploy callback keyed on the
+		// pre-hotfix (N-1) SHA the context job resolved from the manifest.
 		//
 		// Hotfix auto-rollback is always-on when an N-1 SHA exists (rollback_sha
 		// non-empty). Unlike promote, hotfix has no preflight job to carry an
@@ -943,15 +944,56 @@ func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder) {
 		fmt.Fprintf(sb, "    name: Rollback %s\n", d.Name)
 		fmt.Fprintf(sb, "    needs: [context, deploy-%s]\n", d.Name)
 		fmt.Fprintf(sb, "    if: always() && needs.context.outputs.rollback_sha != '' && needs.deploy-%s.result == 'failure'\n", d.Name)
-		sb.WriteString("    environment: ${{ needs.context.outputs.target_env }}\n")
-		sb.WriteString("    runs-on: ubuntu-latest\n")
-		sb.WriteString("    steps:\n")
-		fmt.Fprintf(sb, "      - name: Rollback deploy %s\n", d.Name)
-		sb.WriteString("        env:\n")
-		sb.WriteString("          ROLLBACK_ENV: ${{ needs.context.outputs.target_env }}\n")
-		sb.WriteString("          ROLLBACK_SHA: ${{ needs.context.outputs.rollback_sha }}\n")
-		sb.WriteString("        run: |\n")
-		fmt.Fprintf(sb, "          echo \"rollback %s in $ROLLBACK_ENV to $ROLLBACK_SHA\"\n", d.Name)
+		writeCallbackPermissions(sb, "    ", d.Permissions)
+		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
+		g.writeHotfixDeployWith(sb, d, "      sha: ${{ needs.context.outputs.rollback_sha }}")
+		writeSecretsBlock(sb, d.Secrets)
+	}
+}
+
+// writeHotfixDeployWith emits the with: block a hotfix deploy or rollback job
+// threads into the configured deploy callback: the callback-contract
+// environment, sha, and dry_run inputs, with the sha line the caller supplies
+// (the merged hotfix commit for a deploy, the pre-hotfix N-1 SHA for a
+// rollback).
+//
+// Each input is gated on the callee's declared workflow_call inputs, mirroring
+// the hotfix build path: GitHub Actions rejects a reusable-workflow call that
+// passes an input the callee does not declare, so a callee that declares none
+// of the contract inputs gets no with: block, and a callee that declares only
+// some of them receives those alone.
+//
+// dry_run uses the null-safe github.event.inputs accessor coerced to a real
+// boolean (the same expression orchestrate and promote emit): the deploy and
+// rollback lanes run on the merged resolution pull request, where
+// github.event.inputs is empty, so a boolean-declaring callee - including one
+// that marks it required: true - receives a real false rather than the empty
+// string that would fail the dispatch.
+//
+// Operator inputs (inputs:/env_inputs:) are deliberately not threaded:
+// env_inputs key on a target environment the hotfix resolves at run time from
+// the merged resolution PR's base ref, so no generation-time value exists to
+// emit, and plain inputs have no hotfix lane sourcing them - promote threads
+// them from its preflight outputs, and the hotfix workflow has no equivalent
+// of that preflight.
+func (g *HotfixGenerator) writeHotfixDeployWith(sb *strings.Builder, d config.DeployConfig, shaLine string) {
+	declared := g.declaredCallbackInputs(config.CallbackTypeDeploy, d.Workflow, d.Inputs)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, "      environment: ${{ needs.context.outputs.target_env }}")
+	}
+	if declared["sha"] {
+		withLines = append(withLines, shaLine)
+	}
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 

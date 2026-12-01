@@ -4,13 +4,20 @@ description: |
   its auto-rollback path. The context job must check out the repo, read the
   target env's pre-hotfix state SHA from the manifest via yq, and emit it as the
   rollback_sha output (no empty placeholder). Each deploy must be paired with a
-  rollback job gated on a non-empty rollback_sha and a failed deploy.
+  rollback job gated on a non-empty rollback_sha and a failed deploy, and the
+  rollback job must re-invoke the configured deploy workflow keyed on that SHA
+  (#678) rather than echoing the rollback it stands in for.
 
-  A full failed-deploy simulation would require driving the entire
-  cherry-pick -> PR -> merge -> deploy flow and forcing a conditional failure in
-  the inline deploy stub, which the act-based harness cannot reliably stage. This
-  scenario therefore verifies the generated wiring (the unit of behavior that the
-  earlier empty-placeholder bug broke).
+  This scenario verifies the generated wiring: the unit of behavior that the
+  earlier empty-placeholder bug broke. The failing-deploy half of the runtime -
+  the deploy callback invoked at the merge SHA, its failure failing the run
+  and holding state - is executed live by
+  hotfix-deploy-failure-holds-state.yaml. The rollback half cannot be: act
+  v0.2.99 aborts every later stage of a plan whose reusable callee failed,
+  and the rollback job is a later stage, so under act its gate is never
+  evaluated (see that scenario's description for the mechanism). The
+  rollback lane's proof is this wiring assertion, the internal/generate
+  tests that pin the emitted rollback call, and the live fleet.
 
   Generator-output verification only.
 
@@ -51,5 +58,9 @@ steps:
             - "rollback-deploy-test:"
             - "rollback-deploy-prod:"
             - "if: always() && needs.context.outputs.rollback_sha != '' && needs.deploy-deploy-prod.result == 'failure'"
+            # The rollback job re-invokes the configured deploy workflow keyed
+            # on the pre-hotfix SHA (#678), not a placeholder echo.
+            - "uses: ./.github/workflows/deploy.yaml"
+            - "sha: ${{ needs.context.outputs.rollback_sha }}"
           not_contains:
             - "echo \"rollback_sha=\""

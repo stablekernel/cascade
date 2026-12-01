@@ -19,6 +19,23 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
+  now invoke the configured deploy workflow instead of printing the deploy they
+  stand in for and succeeding (#678). Each deploy is a reusable-workflow call on
+  the merged hotfix commit; each rollback re-invokes the same callback keyed on
+  the pre-hotfix SHA the context job resolves from the manifest, on the existing
+  failed-deploy gate. Both thread the callback contract's `environment`, `sha`,
+  and `dry_run` inputs, each gated on the inputs the callee declares (the same
+  rule the hotfix build jobs follow, so a call never passes an input GitHub
+  would reject at parse). A green hotfix run therefore deploys the fix;
+  previously it cherry-picked, built, and finalized but shipped nothing unless
+  the operator ran the deploy workflow by hand. The deploy and rollback caller
+  jobs are `uses:` jobs, which cannot carry a job-level `environment:` key, so
+  the target environment is threaded as the `environment` input and protection
+  rules apply through the `environment:` key the callback declares on its own
+  job - the same contract the promote and rollback workflows' deploy calls rely
+  on.
+
 - **generate:** A manifest build's `matrix:` now fans the hotfix workflow's
   build job out on the same strategy orchestrate's build job uses, instead of
   the hotfix build running once on the merged hotfix. The hotfix build job

@@ -1,0 +1,206 @@
+name: "Hotfix Deploy Failure Fails the Run and Holds State"
+description: |
+  Proves the runtime half of the #678 hotfix deploy contract that act can
+  observe: a merged hotfix resolution pull request invokes the configured
+  deploy callback at the merge SHA, and a failing callback fails the whole
+  run - finalize is skipped and the env pointer never advances past the
+  pre-hotfix deployment. A replay of the same merged event fails the same
+  way, so the failure is deterministic on rerun.
+
+  The deploy stub is a reusable workflow seeded via setup_workflows so the
+  generator reads it before generating. The harness exports the merge-SHA
+  marker (mirroring the rollback action's CASCADE_E2E_ROLLBACK) on every
+  hotfix_merged run. During setup (orchestrate and the promote that
+  populates test state) no marker is set, so the stub succeeds and the
+  baseline lands. On a hotfix_merged run the stub fails at the merge SHA on
+  purpose and prints a marker that pins the sha the deploy lane threaded.
+
+  act v0.2.99 cannot stage the rollback lane, so this scenario asserts only
+  the trigger boundary, the same boundary
+  promote/promote-rollback-runtime.yaml settles for. When a
+  reusable-workflow (uses:) callee fails, handleFailure in act's
+  pkg/runner/runner.go returns an error, and that error aborts every later
+  stage of the parent plan. The rollback jobs (rollback-deploy-<name>) sit
+  in a later stage, gated on always() &&
+  needs.context.outputs.rollback_sha != '' &&
+  needs.deploy-<name>.result == 'failure' - exactly the failure signal this
+  scenario stages - so under act the gate is never even evaluated and no
+  rollback-lane log marker can ever appear. Do not re-add one. Proof that
+  the rollback lane re-invokes the deploy callback at the pre-hotfix (N-1)
+  sha lives where it can live: the wiring assertions in
+  hotfix-rollback-runtime.yaml, the internal/generate tests that pin the
+  emitted rollback call, and the live fleet.
+
+  The run-level failure is asserted via expect_failure. finalize (a plain
+  steps job, so directly keyable through expect.jobs) is asserted skipped,
+  the deploy lane is asserted through its log marker, and state is asserted
+  unchanged on both hotfix_merged steps: finalize never ran, so the env
+  pointer must still name the pre-hotfix deployment.
+
+config:
+  trunk_branch: main
+  environments: [dev, test, prod]
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+  deploys:
+    - name: deploy-dev
+      workflow: deploy.yaml
+      triggers: ["src/**"]
+    - name: deploy-test
+      workflow: deploy.yaml
+      triggers: ["src/**"]
+    - name: deploy-prod
+      workflow: deploy.yaml
+      triggers: ["src/**"]
+
+# Seed the failing deploy callback into the setup commit BEFORE generation,
+# so the generator reads this body (not the generic harness stub) when it
+# resolves deploy.yaml. The inner job is deployapp, so act keys it
+# distinctly from the build stub's inner job (app). It declares the callback
+# contract inputs (environment, sha, dry_run) the generated hotfix deploy and
+# rollback jobs thread, and does not use actions/checkout, which act cannot
+# resolve inside a reusable callback against the per-scenario gitea.
+setup_workflows:
+  .github/workflows/deploy.yaml: |
+    name: deploy
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: false
+            type: string
+          sha:
+            required: false
+            type: string
+          dry_run:
+            required: false
+            type: boolean
+    jobs:
+      deployapp:
+        runs-on: ubuntu-latest
+        steps:
+          - name: Dispatch on the sha this invocation received
+            env:
+              DEPLOY_ENV: ${{ inputs.environment }}
+              DEPLOY_SHA: ${{ inputs.sha }}
+            run: |
+              set -eu
+              echo "deploy-callback: env=$DEPLOY_ENV sha=$DEPLOY_SHA"
+              # The merge-sha marker is set only on hotfix_merged runs; the
+              # setup runs (orchestrate and the promote that populates test
+              # state) see no marker, so the baseline deploys succeed. On a
+              # hotfix_merged run the deploy lane receives the merge SHA:
+              # fail it on purpose so the failure propagates to the run. Any
+              # other sha is a wiring bug, so it fails loudly too.
+              if [ -z "${CASCADE_E2E_HOTFIX_MERGE_SHA:-}" ]; then
+                echo "deploy-callback: setup lane ok"
+                exit 0
+              fi
+              if [ "$DEPLOY_SHA" = "$CASCADE_E2E_HOTFIX_MERGE_SHA" ]; then
+                echo "hotfix-deploy-callback: deploy lane invoked at the hotfix merge sha; failing on purpose"
+                exit 1
+              fi
+              echo "hotfix-deploy-callback: unexpected sha (not the hotfix merge sha); failing"
+              exit 1
+
+steps:
+  - name: "Initial app commit"
+    action: commit
+    commit:
+      message: "feat: initial app"
+      files:
+        src/app.go: |
+          package main
+          func main() {}
+
+  - name: "Orchestrate trunk into dev (setup-lane deploys succeed)"
+    action: orchestrate
+    expect:
+      state:
+        dev:
+          sha: commit1
+
+  - name: "Promote to populate the test baseline (the pre-hotfix deployment)"
+    action: promote
+    promote:
+      mode: default
+    expect:
+      state:
+        test:
+          sha: commit1
+
+  - name: "Hotfix commit on trunk"
+    action: commit
+    commit:
+      message: "fix: apply critical patch"
+      files:
+        src/fix.go: |
+          package main
+          // patch applied
+
+  - name: "Plan hotfix for test"
+    action: hotfix_plan
+    hotfix_plan:
+      commit_ref: commit2
+      target_env: test
+      # Plan only: the harness's hotfix_apply step performs the real cherry-pick
+      # and PR via the gitea API. Running the workflow's apply job here would call
+      # the GitHub gh CLI, which is absent from the act runner image.
+      dry_run: true
+
+  - name: "Apply hotfix onto env/test"
+    action: hotfix_apply
+    hotfix_apply:
+      target_env: test
+      commit_ref: commit2
+
+  - name: "Merge the hotfix pull request"
+    action: merge_pr
+    merge_pr:
+      label: cascade-hotfix
+
+  # The deploy callback fails at the merge sha on purpose. The run must fail
+  # (the failure propagates: finalize is skipped and the env pointer does not
+  # advance), and the deploy lane's marker pins the sha it received.
+  - name: "Merged hotfix: deploy fails at the merge sha and fails the run"
+    action: hotfix_merged
+    hotfix_merged:
+      target_env: test
+      expect_failure: true
+    expect:
+      jobs:
+        context: success
+        # act keys the build callback by its inner job id (app); the build lane
+        # ran on the merge sha so the deploy lane's needs were satisfied.
+        build-app: success
+        # The deploy failure propagates through the DAG: finalize (a plain
+        # steps job, so directly keyable) must not run.
+        finalize: skipped
+      expect_log: "hotfix-deploy-callback: deploy lane invoked at the hotfix merge sha"
+      state:
+        # finalize never ran, so test must still name the pre-hotfix deployment
+        # rather than a sha the environment is not running.
+        test:
+          sha: commit1
+
+  # Replaying the same merged event proves the failure is deterministic on
+  # rerun: the deploy lane is invoked at the merge sha again (its marker
+  # prints), the run fails again (expect_failure), finalize is skipped again,
+  # and state is still held at the pre-hotfix deployment. The rollback lane
+  # cannot run under act (see the description); its proof lives in the
+  # hotfix-rollback-runtime.yaml wiring assertions, the internal/generate
+  # tests, and the live fleet.
+  - name: "Replay: the deploy fails at the merge sha again; state still held"
+    action: hotfix_merged
+    hotfix_merged:
+      target_env: test
+      expect_failure: true
+    expect:
+      jobs:
+        finalize: skipped
+      expect_log: "hotfix-deploy-callback: deploy lane invoked at the hotfix merge sha"
+      state:
+        test:
+          sha: commit1

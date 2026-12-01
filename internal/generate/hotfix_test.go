@@ -461,12 +461,30 @@ func TestHotfixGenerator_Q6ProtectionSuggestions(t *testing.T) {
 	assert.Contains(t, content, "protection_suggestions")
 }
 
+// TestHotfixGenerator_ProdGatingEnvironment guards the environment-protection
+// wiring on the merged-hotfix deploy path. The deploy and rollback jobs invoke
+// the configured callback as reusable-workflow (uses:) calls, and GitHub
+// Actions forbids a job-level environment: key on such a job (#137), so the
+// target environment is threaded as the callback-contract environment input
+// and the protection rules are enforced by the environment: key the callback
+// declares on its own job - the same contract the promote and rollback deploy
+// calls rely on.
 func TestHotfixGenerator_ProdGatingEnvironment(t *testing.T) {
-	gen := NewHotfixGenerator(threeEnvHotfixConfig(), "")
+	dir := writeHotfixDeployStub(t, "environment", "sha")
+	gen := NewHotfixGenerator(threeEnvHotfixConfig(), dir)
 	content, err := gen.Generate()
 	require.NoError(t, err)
-	// Deploy job must carry an environment: key for org protection gating.
-	assert.Contains(t, content, "environment:")
+
+	// The run-time-resolved target environment must reach the deploy and
+	// rollback calls as the environment input, so a callback that binds its own
+	// job to ${{ inputs.environment }} applies the env's protection rules.
+	for _, jobID := range []string{"deploy-service", "rollback-service"} {
+		block := jobBlock(t, content, jobID)
+		assert.Contains(t, block, "environment: ${{ needs.context.outputs.target_env }}",
+			"%s must thread the target environment to the callback", jobID)
+		assert.False(t, hasJobLevelEnvironment(block),
+			"%s is a uses: job and must not carry a job-level environment: key GitHub rejects:\n%s", jobID, block)
+	}
 }
 
 func TestHotfixGenerator_DryRunSafety(t *testing.T) {
@@ -612,6 +630,190 @@ func TestHotfixGenerator_RollbackJobGatedCorrectly(t *testing.T) {
 	assert.Contains(t, content,
 		"if: always() && needs.context.outputs.rollback_sha != '' && needs.deploy-service.result == 'failure'",
 		"rollback job must be gated on a non-empty rollback_sha and a failed deploy")
+}
+
+// TestHotfixGenerator_DeployAndRollbackInvokeConfiguredWorkflow guards #678:
+// the hotfix deploy and rollback jobs must invoke the configured deploy
+// workflow as reusable-workflow calls instead of echoing the deploy they stand
+// in for and succeeding. The deploy runs the callback on the merged hotfix
+// commit; the rollback re-invokes the same callback keyed on the pre-hotfix
+// (N-1) SHA the context job resolved from the manifest.
+func TestHotfixGenerator_DeployAndRollbackInvokeConfiguredWorkflow(t *testing.T) {
+	dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run")
+	gen := NewHotfixGenerator(threeEnvHotfixConfig(), dir)
+	content, err := gen.Generate()
+	require.NoError(t, err)
+
+	deploy := jobBlock(t, content, "deploy-service")
+	assert.Contains(t, deploy, "uses: ./.github/workflows/deploy.yaml",
+		"the deploy job must invoke the configured deploy workflow")
+	assert.Contains(t, deploy, "with:",
+		"the deploy job must thread the callback contract inputs")
+	assert.Contains(t, deploy, "environment: ${{ needs.context.outputs.target_env }}",
+		"the deploy job must thread the run-time-resolved target environment")
+	assert.Contains(t, deploy, "sha: ${{ github.event.pull_request.merge_commit_sha }}",
+		"the deploy job must thread the merged hotfix commit")
+
+	rollback := jobBlock(t, content, "rollback-service")
+	assert.Contains(t, rollback, "uses: ./.github/workflows/deploy.yaml",
+		"the rollback job must re-invoke the configured deploy workflow")
+	assert.Contains(t, rollback, "environment: ${{ needs.context.outputs.target_env }}",
+		"the rollback job must thread the run-time-resolved target environment")
+	assert.Contains(t, rollback, "sha: ${{ needs.context.outputs.rollback_sha }}",
+		"the rollback job must key the re-deploy on the pre-hotfix N-1 SHA")
+
+	// The placeholder scaffolding must be gone: a green hotfix run deploys.
+	assert.NotContains(t, content, `echo "deploy service`,
+		"the deploy job must not be a placeholder echo")
+	assert.NotContains(t, content, `echo "rollback service`,
+		"the rollback job must not be a placeholder echo")
+}
+
+// TestHotfixGenerator_DeployThreadsDryRun guards the dry_run half of the
+// callback contract on the hotfix deploy path (#678): a callee that declares
+// the dry_run input receives it, exactly as it receives environment and sha.
+// The deploy lane only runs on the merged resolution pull request, where
+// github.event.inputs is empty, so the null-safe == 'true' comparison forwards
+// a real boolean false - and a callee that declares dry_run required: true
+// still gets its input instead of failing the reusable-workflow dispatch.
+func TestHotfixGenerator_DeployThreadsDryRun(t *testing.T) {
+	dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run")
+	content, err := NewHotfixGenerator(threeEnvHotfixConfig(), dir).Generate()
+	require.NoError(t, err)
+
+	for _, jobID := range []string{"deploy-service", "rollback-service"} {
+		block := jobBlock(t, content, jobID)
+		assert.Contains(t, block, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"%s must thread the contract dry_run input to a callee that declares it", jobID)
+	}
+}
+
+// TestHotfixGenerator_DeployInputGating mirrors the hotfix build path's GM3
+// guard for deploys: GitHub Actions rejects a reusable-workflow call that
+// passes an input the callee does not declare, so each with: input is gated on
+// the callee's declared workflow_call inputs. A callee declaring no contract
+// input gets no with: block; a callee declaring only some of them receives
+// those alone.
+func TestHotfixGenerator_DeployInputGating(t *testing.T) {
+	t.Run("no declared inputs", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t)
+		content, err := NewHotfixGenerator(threeEnvHotfixConfig(), dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.NotContains(t, block, "with:",
+				"%s must not pass inputs a callee declaring none accepts:\n%s", jobID, block)
+		}
+	})
+
+	t.Run("environment only", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment")
+		content, err := NewHotfixGenerator(threeEnvHotfixConfig(), dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.Contains(t, block, "environment: ${{ needs.context.outputs.target_env }}",
+				"%s must thread the declared environment input", jobID)
+			assert.NotContains(t, block, "      sha:",
+				"%s must not pass the sha input a callee does not declare:\n%s", jobID, block)
+			assert.NotContains(t, block, "      dry_run:",
+				"%s must not pass the dry_run input a callee does not declare:\n%s", jobID, block)
+		}
+	})
+
+	t.Run("sha and dry_run only", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "sha", "dry_run")
+		content, err := NewHotfixGenerator(threeEnvHotfixConfig(), dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.Contains(t, block, "sha:",
+				"%s must thread the declared sha input", jobID)
+			assert.Contains(t, block, "dry_run:",
+				"%s must thread the declared dry_run input", jobID)
+			assert.NotContains(t, block, "      environment:",
+				"%s must not pass the environment input a callee does not declare:\n%s", jobID, block)
+		}
+	})
+
+	t.Run("cross-repo callback gets the contract inputs", func(t *testing.T) {
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		// A cross-repo callee cannot be parsed locally, so the caller falls
+		// back to the standard callback contract (environment/sha/dry_run).
+		content, err := NewHotfixGenerator(cfg, "").Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "uses: org/satellite/.github/workflows/deploy.yaml@v1")
+		assert.Contains(t, deploy, "environment: ${{ needs.context.outputs.target_env }}")
+		assert.Contains(t, deploy, "sha: ${{ github.event.pull_request.merge_commit_sha }}")
+		assert.Contains(t, deploy, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "uses: org/satellite/.github/workflows/deploy.yaml@v1")
+		assert.Contains(t, rollback, "sha: ${{ needs.context.outputs.rollback_sha }}")
+		assert.Contains(t, rollback, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	})
+}
+
+// TestHotfixGenerator_DeployCallbackSecretsAndPermissions verifies the hotfix
+// deploy and rollback caller jobs honor the same per-callback opt-ins the
+// orchestrate and promote callers emit: an explicit secrets config and a
+// permissions map land on both caller jobs scoped to that callback.
+func TestHotfixGenerator_DeployCallbackSecretsAndPermissions(t *testing.T) {
+	dir := writeHotfixDeployStub(t, "environment", "sha")
+	cfg := threeEnvHotfixConfig()
+	cfg.Deploys[0].Secrets = &config.SecretsConfig{Map: map[string]string{"DEPLOY_TOKEN": "GH_DEPLOY_TOKEN"}}
+	cfg.Deploys[0].Permissions = map[string]string{"id-token": "write"}
+	content, err := NewHotfixGenerator(cfg, dir).Generate()
+	require.NoError(t, err)
+
+	for _, jobID := range []string{"deploy-service", "rollback-service"} {
+		block := jobBlock(t, content, jobID)
+		assert.Contains(t, block, "permissions:\n      id-token: write",
+			"%s must carry the callback's permissions", jobID)
+		assert.Contains(t, block, "secrets:\n      DEPLOY_TOKEN: ${{ secrets.GH_DEPLOY_TOKEN }}",
+			"%s must carry the callback's explicit secrets map", jobID)
+	}
+}
+
+// TestHotfixGenerator_DeployInlineRunRejected pins the #678 acceptance
+// criterion "inline-run deploys keep a steps job that runs the configured
+// command" against the manifest schema that actually exists: inline run: and
+// shell: deploy callbacks were removed (#161) and validation rejects them
+// while requiring workflow:, so every deploy that reaches the hotfix
+// generator - through generate-workflow, Plan, or a resolved component - is a
+// reusable-workflow callback and the deploy/rollback lanes above are the only
+// emission paths. If validation ever stops rejecting run:, this test goes red
+// and the inline lane must be re-added before the echo placeholder can return.
+func TestHotfixGenerator_DeployInlineRunRejected(t *testing.T) {
+	cfg := threeEnvHotfixConfig()
+	cfg.Deploys[0].Workflow = ""
+	cfg.Deploys[0].Run = "./scripts/deploy.sh"
+
+	errs := config.Validate(cfg)
+	require.NotEmpty(t, errs, "a run:-configured deploy must be rejected")
+	joined := strings.Join(errs, "\n")
+	assert.Contains(t, joined, "inline run: callbacks are no longer supported",
+		"the inline-run rejection must fire for deploys")
+	assert.Contains(t, joined, "deploys[0]: workflow is required",
+		"the workflow-is-required rejection must fire for deploys")
+
+	// The component fan-out resolves each component's config and validates it
+	// with the same rules, so a component-level inline-run deploy cannot slip
+	// past the root check either.
+	compCfg := threeEnvHotfixConfig()
+	compCfg.Builds[0].Workflow = ""
+	compCfg.Builds[0].Run = "./scripts/build.sh"
+	errs = config.Validate(compCfg)
+	require.NotEmpty(t, errs, "a run:-configured build must be rejected")
+	joined = strings.Join(errs, "\n")
+	assert.Contains(t, joined, "inline run: callbacks are no longer supported",
+		"the inline-run rejection must fire for builds")
 }
 
 // hotfixFlagInvocation captures a single `cascade hotfix <subcommand> --flag`
@@ -844,6 +1046,10 @@ func TestHotfixGenerator_ActionlintNonContextNeedsInputDropped(t *testing.T) {
 	// the actionlint project root, so the real stub (not a generic one)
 	// validates the with: block under full strictness.
 	dir := writeHotfixBuildStub(t, "environment", "sha", "upstream", "region")
+	// The hotfix deploy and rollback jobs also call the configured deploy
+	// callback (#678); stage it declaring the contract inputs so actionlint
+	// resolves the deploy.yaml reference and validates its with: block too.
+	writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "dry_run")
 	cfg := threeEnvHotfixConfig()
 	cfg.Builds[0].Inputs = map[string]interface{}{
 		"upstream": "${{ needs.setup.outputs.head_sha }}",
@@ -871,8 +1077,9 @@ func TestHotfixGenerator_ActionlintNonContextNeedsInputDropped(t *testing.T) {
 
 // reusableWorkflowStub is a minimal valid workflow_call reusable workflow that
 // satisfies actionlint's resolution of local `uses: ./...` references. It
-// declares the inputs the hotfix generator passes to a reusable build workflow
-// (environment, sha, target_env) so actionlint can validate the call site's
+// declares the union of inputs the hotfix generator passes to its reusable
+// callbacks (build: environment/sha/target_env; deploy and rollback:
+// environment/sha/dry_run), so actionlint can validate every call site's
 // `with:` block against the called workflow's declared inputs under full
 // strictness.
 const reusableWorkflowStub = `name: Stub
@@ -888,6 +1095,9 @@ on:
       target_env:
         required: false
         type: string
+      dry_run:
+        required: false
+        type: boolean
 jobs:
   stub:
     runs-on: ubuntu-latest
@@ -1062,23 +1272,48 @@ func TestHotfixGenerator_FinalizeFetchesEnvBranches(t *testing.T) {
 func writeHotfixBuildStub(t *testing.T, inputNames ...string) string {
 	t.Helper()
 	dir := t.TempDir()
+	writeHotfixCallbackStub(t, dir, "build.yaml", inputNames...)
+	return dir
+}
+
+// writeHotfixCallbackStub writes a reusable callback workflow declaring the
+// given input names at .github/workflows/<name> under dir. The declared inputs
+// are exactly the with: surface the generator may thread, so each caller
+// controls what the callee accepts. dry_run renders as a boolean input, the
+// type the callback contract and the generator's null-safe == 'true' passthrough
+// produce.
+func writeHotfixCallbackStub(t *testing.T, dir, name string, inputNames ...string) {
+	t.Helper()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
 	var inputs strings.Builder
-	for _, name := range inputNames {
-		fmt.Fprintf(&inputs, "      %s:\n        required: false\n        type: string\n", name)
+	for _, in := range inputNames {
+		typ := "string"
+		if in == "dry_run" {
+			typ = "boolean"
+		}
+		fmt.Fprintf(&inputs, "      %s:\n        required: false\n        type: %s\n", in, typ)
 	}
-	stub := fmt.Sprintf(`name: Build
+	stub := fmt.Sprintf(`name: Callback
 on:
   workflow_call:
     inputs:
 %s
 jobs:
-  build:
+  callback:
     runs-on: ubuntu-latest
     steps:
       - run: 'true'
 `, inputs.String())
-	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", "build.yaml"), []byte(stub), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", name), []byte(stub), 0o644))
+}
+
+// writeHotfixDeployStub writes a reusable deploy-callback workflow declaring
+// the given input names into a temp repo layout, returning the base directory
+// the hotfix generator reads the callee from. Mirrors writeHotfixBuildStub.
+func writeHotfixDeployStub(t *testing.T, inputNames ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeHotfixCallbackStub(t, dir, "deploy.yaml", inputNames...)
 	return dir
 }
 
