@@ -9,9 +9,15 @@ description: |
   (#678) rather than echoing the rollback it stands in for.
 
   This scenario verifies the generated wiring: the unit of behavior that the
-  earlier empty-placeholder bug broke. The runtime behavior the wiring serves -
-  a failing hotfix deploy driving the rollback callback at the N-1 sha and
-  failing the run - is executed live by hotfix-deploy-failure-rollback.yaml.
+  earlier empty-placeholder bug broke. The failing-deploy half of the runtime -
+  the deploy callback invoked at the merge SHA, its failure failing the run
+  and holding state - is executed live by
+  hotfix-deploy-failure-holds-state.yaml. The rollback half cannot be: act
+  v0.2.99 aborts every later stage of a plan whose reusable callee failed,
+  and the rollback job is a later stage, so under act its gate is never
+  evaluated (see that scenario's description for the mechanism). The
+  rollback lane's proof is this wiring assertion, the internal/generate
+  tests that pin the emitted rollback call, and the live fleet.
 
   Generator-output verification only.
 

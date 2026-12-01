@@ -13,8 +13,13 @@ description: |
   Runtime protection-rule (environment approval) enforcement is a
   real-GitHub-only concern and is not exercised by the act-based harness; this
   scenario verifies only that the invocation, environment threading, and
-  placeholder-free deploy lanes are emitted. The runtime behavior the
-  invocation serves is executed live by hotfix-deploy-failure-rollback.yaml.
+  placeholder-free deploy lanes are emitted. The runtime behavior the deploy
+  invocation serves - the callback invoked at the merge SHA, its failure
+  failing the run and holding state - is executed live by
+  hotfix-deploy-failure-holds-state.yaml. The rollback lane's runtime cannot
+  be staged under act at all (see that scenario's description for the act
+  limit); its proof is this wiring assertion, the internal/generate tests,
+  and the live fleet.
 
   Generator-output verification only.
 
