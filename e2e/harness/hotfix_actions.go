@@ -537,16 +537,53 @@ func (r *Runner) executeHotfixMerged(ctx context.Context, step *HotfixMergedStep
 	}
 
 	r.t.Logf("  HotfixMerged: replaying merged PR #%d for %s (merge_sha=%s)", r.lastPRIndex, env, truncateSHA(mergeSHA))
+	// Export the two SHAs a hotfix deploy callback needs to tell its lanes
+	// apart, mirroring the rollback action's CASCADE_E2E_ROLLBACK marker. The
+	// hotfix deploy job invokes the callback at the resolution PR's merge SHA;
+	// the rollback job re-invokes the same callback at the N-1 SHA the context
+	// job resolved from the manifest (state.<env>.sha, which the harness context
+	// mirrors from the last state sync). act passes top-level --env into
+	// reusable callees, so a scenario's deploy stub can key on them: fail the
+	// merge-sha lane on purpose, succeed only at the N-1 SHA, and assert both
+	// lanes through their run markers (#678). The N-1 marker is empty when the
+	// recorded state has no SHA for the env, in which case the rollback gate
+	// stays closed and the stub sees no N-1 marker at all.
+	n1SHA := ""
+	if st := r.ctx.GetState(env); st != nil {
+		n1SHA = st.SHA
+	}
+	envVars := r.repoEnv()
+	envVars["CASCADE_E2E_HOTFIX_MERGE_SHA"] = mergeSHA
+	envVars["CASCADE_E2E_HOTFIX_N1_SHA"] = n1SHA
 	result, err := r.harness.act.RunWorkflowFromRepo(ctx, RunOpts{
 		WorkflowPath: hotfixWorkflowPath(step.Component),
 		Event:        "pull_request",
 		EventJSON:    string(eventJSON),
-		Env:          r.repoEnv(),
+		Env:          envVars,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to run hotfix merged workflow: %w", err)
 	}
 	r.lastWorkflowResult = result
+
+	// Handle expected failures (mirrors executeRollback's ExpectFailure path).
+	// The step's expect.jobs / expect_log assertions still run afterwards
+	// against the stored result, so a scenario can prove a failing deploy
+	// callback propagated to the run and drove the rollback lane.
+	if step.ExpectFailure {
+		if result.Conclusion == "failure" {
+			// Re-read state from Gitea so a state assertion on this step is
+			// falsifiable: finalize is skipped when a deploy failed, so the
+			// sync should observe the manifest exactly as the last successful
+			// step left it - and go red if anything in the failed run wrote.
+			if err := r.syncStateFromGitea(ctx, config); err != nil {
+				r.t.Logf("  Warning: failed to sync state from Gitea: %v", err)
+			}
+			r.t.Log("  HotfixMerged: workflow failed as expected")
+			return nil
+		}
+		return fmt.Errorf("expected hotfix merged run to fail but it concluded %s", result.Conclusion)
+	}
 
 	if result.Conclusion != "success" {
 		r.t.Logf("  HotfixMerged workflow logs:\n%s", result.Logs)

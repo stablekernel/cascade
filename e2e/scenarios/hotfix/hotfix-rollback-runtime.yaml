@@ -4,13 +4,14 @@ description: |
   its auto-rollback path. The context job must check out the repo, read the
   target env's pre-hotfix state SHA from the manifest via yq, and emit it as the
   rollback_sha output (no empty placeholder). Each deploy must be paired with a
-  rollback job gated on a non-empty rollback_sha and a failed deploy.
+  rollback job gated on a non-empty rollback_sha and a failed deploy, and the
+  rollback job must re-invoke the configured deploy workflow keyed on that SHA
+  (#678) rather than echoing the rollback it stands in for.
 
-  A full failed-deploy simulation would require driving the entire
-  cherry-pick -> PR -> merge -> deploy flow and forcing a conditional failure in
-  the inline deploy stub, which the act-based harness cannot reliably stage. This
-  scenario therefore verifies the generated wiring (the unit of behavior that the
-  earlier empty-placeholder bug broke).
+  This scenario verifies the generated wiring: the unit of behavior that the
+  earlier empty-placeholder bug broke. The runtime behavior the wiring serves -
+  a failing hotfix deploy driving the rollback callback at the N-1 sha and
+  failing the run - is executed live by hotfix-deploy-failure-rollback.yaml.
 
   Generator-output verification only.
 
@@ -51,5 +52,9 @@ steps:
             - "rollback-deploy-test:"
             - "rollback-deploy-prod:"
             - "if: always() && needs.context.outputs.rollback_sha != '' && needs.deploy-deploy-prod.result == 'failure'"
+            # The rollback job re-invokes the configured deploy workflow keyed
+            # on the pre-hotfix SHA (#678), not a placeholder echo.
+            - "uses: ./.github/workflows/deploy.yaml"
+            - "sha: ${{ needs.context.outputs.rollback_sha }}"
           not_contains:
             - "echo \"rollback_sha=\""

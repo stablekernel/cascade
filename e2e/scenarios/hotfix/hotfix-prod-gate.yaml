@@ -1,13 +1,20 @@
 name: "Hotfix Prod Gate"
 description: |
-  Verifies that the generated cascade-hotfix.yaml binds each hotfix deploy and
-  rollback job to the target environment via
-  "environment: ${{ needs.context.outputs.target_env }}", so that an
-  environment's configured protection rules apply to the hotfix deploy.
+  Verifies that the generated cascade-hotfix.yaml invokes the configured deploy
+  workflow on the merged hotfix commit and threads the run-time-resolved target
+  environment to it as the callback-contract "environment" input
+  ("environment: ${{ needs.context.outputs.target_env }}"), on both the deploy
+  and its paired rollback job. A reusable-workflow (uses:) caller job cannot
+  carry a job-level environment: key, so environment protection rules (manual
+  approval on prod, etc.) are enforced by the environment: key the callback
+  declares on its own job - the same contract the promote and rollback
+  workflows' deploy calls rely on.
 
   Runtime protection-rule (environment approval) enforcement is a
   real-GitHub-only concern and is not exercised by the act-based harness; this
-  scenario verifies only that the environment binding is emitted.
+  scenario verifies only that the invocation, environment threading, and
+  placeholder-free deploy lanes are emitted. The runtime behavior the
+  invocation serves is executed live by hotfix-deploy-failure-rollback.yaml.
 
   Generator-output verification only.
 
@@ -30,7 +37,7 @@ config:
       triggers: ["src/**"]
 
 steps:
-  - name: "Initial commit; assert hotfix deploy/rollback bind the target env"
+  - name: "Initial commit; assert hotfix deploy/rollback invoke and thread the target env"
     action: commit
     commit:
       message: "feat: add app"
@@ -42,8 +49,19 @@ steps:
       workflow_files:
         - path: ".github/workflows/cascade-hotfix.yaml"
           contains:
-            - "environment: ${{ needs.context.outputs.target_env }}"
+            # The deploy jobs invoke the configured deploy workflow (#678)...
             - "deploy-deploy-prod:"
-            - "rollback-deploy-prod:"
             - "deploy-deploy-test:"
             - "rollback-deploy-test:"
+            - "rollback-deploy-prod:"
+            - "uses: ./.github/workflows/deploy.yaml"
+            # ...threading the run-time-resolved target environment, the
+            # merged hotfix commit, and the null-safe dry_run passthrough to it.
+            - "environment: ${{ needs.context.outputs.target_env }}"
+            - "sha: ${{ github.event.pull_request.merge_commit_sha }}"
+            - "sha: ${{ needs.context.outputs.rollback_sha }}"
+            - "dry_run: ${{ github.event.inputs.dry_run == 'true' }}"
+          not_contains:
+            # The placeholder scaffolding is gone: a green hotfix run deploys.
+            - "echo \"deploy deploy-prod"
+            - "echo \"rollback deploy-prod"
