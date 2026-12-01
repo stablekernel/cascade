@@ -147,9 +147,9 @@ func TestCalculateBaseSHAs_Priorities(t *testing.T) {
 		},
 	}
 	base = o.calculateBaseSHAs(env)
-	assert.Equal(t, "appbuildsha", base["build_app"])    // 1. own build state
-	assert.Equal(t, "webdeploysha", base["build_lib"])   // 2. dependent deploy state
-	assert.Equal(t, "envsha", base["build_tool"])        // 3. env-level SHA
+	assert.Equal(t, "appbuildsha", base["build_app"])  // 1. own build state
+	assert.Equal(t, "webdeploysha", base["build_lib"]) // 2. dependent deploy state
+	assert.Equal(t, "envsha", base["build_tool"])      // 3. env-level SHA
 	assert.Equal(t, "infradeploysha", base["deploy_infra"])
 	assert.Equal(t, "webdeploysha", base["deploy_web"])
 

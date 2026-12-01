@@ -569,7 +569,7 @@ func TestHotfixGeneratorE2E(t *testing.T) {
 
 // TestHotfixGenerator_ContextEmitsNonEmptyRollbackSHA guards the rollback_sha
 // wiring regression: the context job formerly emitted an empty `rollback_sha=`,
-// so the rollback-<deploy> gate (which requires rollback_sha != '') never fired.
+// so the rollback-<deploy> gate (which requires a non-empty rollback_sha) never fired.
 // The context job must check out the repo and read the target env's pre-hotfix
 // state SHA from the manifest via yq, then emit it as the rollback_sha output.
 func TestHotfixGenerator_ContextEmitsNonEmptyRollbackSHA(t *testing.T) {

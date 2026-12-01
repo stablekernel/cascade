@@ -23,7 +23,7 @@ func TestEnvGates_Orchestrate_DeployJob_WithGHAEnvironment(t *testing.T) {
 	writeStubWorkflow(t, tmpDir, "deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "dev"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -103,7 +103,7 @@ func TestEnvGates_Orchestrate_BuildJob_NoEnvironmentKey(t *testing.T) {
 	))
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "staging", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "staging-gate"}},
 		},
@@ -141,7 +141,7 @@ func TestEnvGates_Promote_SingleDeployJob_WithGHAEnvironment(t *testing.T) {
 	writeStubWorkflow(t, tmpDir, "deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "dev"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -200,7 +200,7 @@ func TestEnvGates_Promote_ProdDeployJob_WithGHAEnvironment(t *testing.T) {
 	writeStubWorkflow(t, tmpDir, "deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "dev"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -266,7 +266,7 @@ func TestEnvGates_Promote_ProdDeployJob_OnlyFinalEnvGated(t *testing.T) {
 	writeStubWorkflow(t, tmpDir, "deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "dev"},
 			// Only the intermediate env has gha_environment; prod does not.

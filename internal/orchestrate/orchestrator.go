@@ -1066,4 +1066,3 @@ func indexOf(slice []string, item string) int {
 	}
 	return -1
 }
-

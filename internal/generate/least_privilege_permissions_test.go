@@ -121,7 +121,7 @@ func TestPromote_NativeDeployments_JobLevelDeploymentsWrite(t *testing.T) {
 	writeCallWorkflow(t, tmpDir, ".github/workflows/deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "production", EnvironmentConfig: config.EnvironmentConfig{EnvironmentURL: "https://app.example.com"}},
 		},

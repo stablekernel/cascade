@@ -93,7 +93,7 @@ func TestEnvGate_Orchestrate_ExternalDeploy_NoJobLevelEnvironment(t *testing.T) 
 	writeStubWorkflow(t, tmpDir, "deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "staging"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -120,7 +120,7 @@ func TestEnvGate_Orchestrate_ExternalDeploy_NoJobLevelEnvironment(t *testing.T) 
 // a job-level environment: key.
 func TestEnvGate_Promote_ExternalSingleDeploy_NoJobLevelEnvironment(t *testing.T) {
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "dev"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -150,7 +150,7 @@ func TestEnvGate_Promote_ExternalSingleDeploy_NoJobLevelEnvironment(t *testing.T
 // carry a job-level environment: key.
 func TestEnvGate_Promote_ExternalProdDeploy_NoJobLevelEnvironment(t *testing.T) {
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "dev"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -184,7 +184,7 @@ func TestEnvGate_Warning_ExternalDeployWithGHAEnvironment(t *testing.T) {
 	writeStubWorkflow(t, tmpDir, "deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "staging"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -214,7 +214,7 @@ func TestEnvGate_Warning_InlineDeployWithGHAEnvironment(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "staging"},
 			{Name: "prod", EnvironmentConfig: config.EnvironmentConfig{GHAEnvironment: "production"}},
@@ -248,7 +248,7 @@ func TestEnvGate_Actionlint_ExternalDeployWithGHAEnvironment(t *testing.T) {
 	writeStubWorkflow(t, tmpDir, "deploy.yaml")
 
 	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
+		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
 			{Name: "dev"},
 			{Name: "staging"},

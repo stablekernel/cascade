@@ -103,6 +103,20 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # gofmt is not in golangci-lint's default linter set, so formatting
+      # drift was invisible to CI and main accumulated 22 unformatted files.
+      # This gate runs the same gofmt the go.mod toolchain pins, over every
+      # module in the repository, so `gofmt -l .` staying empty is enforced
+      # rather than assumed.
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt found unformatted files; run: gofmt -w ."
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
