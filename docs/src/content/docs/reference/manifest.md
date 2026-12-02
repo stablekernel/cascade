@@ -490,7 +490,7 @@ ci:
 | `triggers` | emitted | list | No | Glob patterns that trigger this deploy. |
 | `depends_on` | emitted | list | No | Other callbacks to wait for. |
 | `optional_depends_on` | emitted (ordering) | list | No | Soft dependency, as for builds. |
-| `supports_dry_run` | emitted | bool | No | Whether the callback handles `dry_run`. |
+| `supports_dry_run` | emitted | bool | No | Whether the callback emulates dry runs. Orchestrate invokes a `supports_dry_run` callback (instead of skipping it) during a dry run and passes it the `dry_run` input; promote keeps the deploy job running during a dry-run promote and passes `dry_run` when the callback declares it (see the [callback contract](/cascade/reference/callbacks/)). |
 | `inputs` | emitted | map | No | Static inputs. |
 | `env_inputs` | emitted | map | No | Per-environment overrides. |
 | `permissions` | emitted | map | No | Job-level `permissions:` for the caller job. See [Permissions](#permissions). |

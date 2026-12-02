@@ -216,15 +216,49 @@ func TestPromote_DryRunPassthrough_FollowsDeclaredInputs(t *testing.T) {
 			"the matrix deploy path must thread the declared dry_run input")
 	})
 
+	t.Run("matrix deploy with undeclared dry_run passes nothing, even with supports_dry_run", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "region")
+		cfg := newCfg(".github/workflows/deploy.yaml", true)
+		cfg.Deploys[0].Inputs = map[string]interface{}{"region": "eu"}
+		content, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		section := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, section, "deploy-app section should be present")
+		assert.NotContains(t, section, "dry_run: ${{",
+			"the matrix deploy path must not pass the dry_run input a callee does not declare")
+	})
+
+	t.Run("manifest-wired dry_run wins over the passthrough, no duplicate key", func(t *testing.T) {
+		// An operator wiring dry_run under inputs: threads it from the matrix
+		// entry; the declared-inputs passthrough must stay silent so the
+		// with: block never carries a duplicate mapping key (the same guard
+		// environment and sha use).
+		dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run", "region")
+		cfg := newCfg(".github/workflows/deploy.yaml", false)
+		cfg.Deploys[0].Inputs = map[string]interface{}{
+			"region":  "eu",
+			"dry_run": "false",
+		}
+		job := generatedJobFromDir(t, cfg, dir, "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "deploy-app must pass inputs to the callback")
+		assert.Equal(t, "${{ matrix.dry_run }}", with["dry_run"],
+			"the manifest-wired dry_run threads from the matrix entry, and yaml.v3 rejects a duplicate key outright")
+	})
+
 	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
 		content, err := NewPromoteGenerator(
 			newCfg("org/satellite/.github/workflows/deploy.yaml@v1", false), "").Generate()
 		require.NoError(t, err)
 
-		section := extractJobSection(t, content, "deploy-app:")
-		require.NotEmpty(t, section, "deploy-app section should be present")
-		assert.Contains(t, section, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
-			"a cross-repo callee is assumed to declare the contract inputs")
+		for _, jobKey := range []string{"deploy-app:", "deploy-app-prod:"} {
+			section := extractJobSection(t, content, jobKey)
+			require.NotEmptyf(t, section, "%s section should be present", jobKey)
+			assert.Containsf(t, section, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+				"%s must thread the contract dry_run input a cross-repo callee is assumed to declare", jobKey)
+		}
 	})
 }
 

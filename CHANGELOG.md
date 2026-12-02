@@ -27,10 +27,9 @@ A `Migration` section is added to any release that bumps `schema_version`.
   input the callee does not declare, and the rollback jobs previously threaded
   both unconditionally; a local callee declaring no contract inputs now gets no
   `with:` block and one declaring only some of them receives those alone - the
-  same rule the promote deploy jobs, the hotfix lanes (#696), and the rollback
-  workflow follow. The shared declared-inputs helper the hotfix generator
-  introduced is now a package-level function both generators call, so no call
-  site carries its own copy.
+  same rule the hotfix deploy and rollback lanes follow (#696). The shared
+  declared-inputs helper the hotfix generator introduced is now a package-level
+  function both generators call, so no call site carries its own copy.
 
 - **generate:** The promote workflow's `dry_run` pass-through now follows the
   callee's declared `workflow_call` inputs rather than `supports_dry_run`, so a

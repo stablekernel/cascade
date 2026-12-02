@@ -190,9 +190,47 @@ func TestPromoteGenerator_RollbackJob_InputGating(t *testing.T) {
 		dir := writeHotfixDeployStub(t)
 		job := generatedJobFromDir(t, localDeployConfig(), dir, "rollback-app")
 
-		_, ok := job["with"].(map[string]interface{})
-		assert.False(t, ok,
+		// Assert the key is absent outright: a bare "with:" header with no
+		// entries would parse as nil and slip past a map type assertion.
+		assert.NotContains(t, job, "with",
 			"a callee declaring no inputs must not receive a with: block GitHub would reject at parse")
+	})
+
+	t.Run("unreadable local callee emits no with block", func(t *testing.T) {
+		// No deploy.yaml exists under the base directory, so the callee's
+		// inputs cannot be discovered and nothing is threaded.
+		job := generatedJobFromDir(t, localDeployConfig(), t.TempDir(), "rollback-app")
+
+		assert.NotContains(t, job, "with",
+			"an unreadable local callee must not receive a with: block GitHub would reject at parse")
+	})
+
+	t.Run("external-block deploy with a local workflow keeps the local gating", func(t *testing.T) {
+		// An external-block deploy may reference a workflow that lives in the
+		// primary repo (.github/...); that callee is readable locally, so its
+		// declared inputs gate the with: block rather than the cross-repo
+		// contract fallback.
+		dir := writeHotfixDeployStub(t, "environment")
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			External: []config.ExternalRepoConfig{{
+				Repo: "example/satellite-cdk",
+				Ref:  "main",
+				Deploys: []config.ExternalDeployConfig{
+					{Name: "cdk", Workflow: ".github/workflows/deploy.yaml"},
+				},
+			}},
+		}
+		job := generatedJobFromDir(t, cfg, dir, "rollback-cdk")
+
+		assert.Equal(t, "./.github/workflows/deploy.yaml", job["uses"],
+			"an external-block deploy with a local workflow path calls it as a local reusable workflow")
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "the local callee declares environment, so a with: block is emitted")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.NotContains(t, with, "sha",
+			"the local callee does not declare sha, so the with: block must not pass it")
 	})
 
 	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {

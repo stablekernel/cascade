@@ -248,7 +248,7 @@ func (g *PromoteGenerator) deployHasInput(deployName, inputName string) bool {
 // falls back to the standard callback contract (environment/sha/dry_run plus
 // operator-declared inputs) because its workflow cannot be read locally. The
 // promote rollback jobs and the dry_run pass-through gate on this set (#698),
-// so they follow the same declared-inputs rule as every other call site.
+// following the same declared-inputs rule as the hotfix lanes.
 func (g *PromoteGenerator) declaredDeployInputs(workflow string, operatorInputs map[string]interface{}) map[string]bool {
 	return declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, workflow, operatorInputs)
 }
@@ -846,8 +846,11 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 
 			// When the callback declares the dry_run input, forward the
 			// dispatch input so it can emulate internally. A cross-repo
-			// callee is assumed to declare it (the standard contract).
-			if declared["dry_run"] {
+			// callee is assumed to declare it (the standard contract). Skip
+			// when the manifest already wires dry_run as an explicit input,
+			// so the with: block never emits a duplicate mapping key (the
+			// matrix loop below threads it from the matrix entry).
+			if _, ok := d.Inputs["dry_run"]; !ok && declared["dry_run"] {
 				sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 			}
 
@@ -1113,11 +1116,11 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 // gated on the callee's declared workflow_call inputs, with the standard
 // cross-repo contract (environment/sha) as the fallback for a callee whose
 // workflow cannot be read locally - the same rule the hotfix deploy and
-// rollback lanes follow since #696 and the promote deploy jobs follow for their
-// own inputs (#698). GitHub rejects a reusable-workflow call that passes an
-// input the callee does not declare, so a callee declaring no contract inputs
-// gets no with: block rather than a call that fails at parse. extraLines carry
-// additional already-gated input lines (image_tag) appended after the pair.
+// rollback lanes follow since #696. GitHub rejects a reusable-workflow call
+// that passes an input the callee does not declare, so a callee declaring no
+// contract inputs gets no with: block rather than a call that fails at parse.
+// extraLines carry additional already-gated input lines (image_tag) appended
+// after the pair.
 func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}, extraLines []string) {
 	declared := g.declaredDeployInputs(workflow, operatorInputs)
 	var withLines []string
