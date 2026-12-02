@@ -201,6 +201,13 @@ func (g *HotfixGenerator) getManifestFilePath() string {
 
 // Generate renders the cascade-hotfix workflow.
 func (g *HotfixGenerator) Generate() (string, error) {
+	// Refuse up front a deploy whose callback requires an input no hotfix
+	// lane can supply (#697): the emitted reusable-workflow call would fail
+	// the dispatch at run time instead.
+	if err := g.validateDeployRequiredInputs(); err != nil {
+		return "", err
+	}
+
 	var sb strings.Builder
 
 	g.writeHeader(&sb)
@@ -312,15 +319,19 @@ func (g *HotfixGenerator) writeConcurrency(sb *strings.Builder) {
 }
 
 func (g *HotfixGenerator) writeJobs(sb *strings.Builder) error {
+	// The deploy plans are computed once so the context job's preflight
+	// emission and the deploy/rollback lanes cannot disagree about which
+	// inputs thread (#697).
+	plans := g.deployPlans()
 	sb.WriteString("jobs:\n")
 	g.writePlanJob(sb)
 	g.writeApplyJob(sb)
 	g.writeCheckJob(sb)
-	g.writeContextJob(sb)
+	g.writeContextJob(sb, plans)
 	if err := g.writeBuildJobs(sb); err != nil {
 		return err
 	}
-	g.writeDeployJobs(sb)
+	g.writeDeployJobs(sb, plans)
 	g.writeFinalizeJob(sb)
 	return nil
 }
@@ -636,17 +647,55 @@ func (g *HotfixGenerator) writeCheckJob(sb *strings.Builder) {
 // exposes these plus a rollback sha as outputs for the build, deploy, and
 // finalize stages. The plan job does not run on the pull_request (merged) path,
 // so its job outputs are unavailable here; the PR-body trailers are the carrier.
-func (g *HotfixGenerator) writeContextJob(sb *strings.Builder) {
+//
+// Since #697 the context job doubles as the deploy lane's preflight, the
+// hotfix counterpart of promote's preflight for inputs that key on the target
+// environment: it builds, per deploy whose operator inputs ride the matrix, a
+// one-entry matrix for the resolved target environment from promote's
+// generation-time DEFAULT_INPUTS/ENV_INPUTS payload, and it reads the N-1
+// image refs (rollback_image_tag / rollback_image_digest) from live manifest
+// state alongside the rollback SHA it already resolves.
+func (g *HotfixGenerator) writeContextJob(sb *strings.Builder, plans []*hotfixDeployPlan) {
 	sb.WriteString("  context:\n")
 	sb.WriteString("    name: Hotfix Context\n")
 	// The 'cascade-hotfix' literal must match hotfixLabel.
 	sb.WriteString("    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'cascade-hotfix')\n")
 	sb.WriteString("    runs-on: ubuntu-latest\n")
+
+	// The N-1 image refs are emitted only when some deploy's callback
+	// declares the matching input, so a manifest whose deploys consume no
+	// image refs keeps today's outputs block byte-identical. The names pair
+	// with a future target_image_tag preflight output for the deploy lane
+	// (#664); until then the deploy lane sources its image refs from the
+	// depends_on build jobs' outputs instead.
+	anyImageTag, anyImageDigest := false, false
+	for _, plan := range plans {
+		if plan.declared["image_tag"] {
+			anyImageTag = true
+		}
+		if plan.declared["image_digest"] {
+			anyImageDigest = true
+		}
+	}
+
 	sb.WriteString("    outputs:\n")
 	sb.WriteString("      target_env: ${{ steps.ctx.outputs.target_env }}\n")
 	sb.WriteString("      fix_sha: ${{ steps.ctx.outputs.fix_sha }}\n")
 	sb.WriteString("      base_sha: ${{ steps.ctx.outputs.base_sha }}\n")
 	sb.WriteString("      rollback_sha: ${{ steps.ctx.outputs.rollback_sha }}\n")
+	if anyImageTag {
+		sb.WriteString("      rollback_image_tag: ${{ steps.ctx.outputs.rollback_image_tag }}\n")
+	}
+	if anyImageDigest {
+		sb.WriteString("      rollback_image_digest: ${{ steps.ctx.outputs.rollback_image_digest }}\n")
+	}
+	for i, plan := range plans {
+		if !plan.needsMatrix {
+			continue
+		}
+		outputName := strings.ReplaceAll(g.config.Deploys[i].Name, "-", "_")
+		fmt.Fprintf(sb, "      deploy_%s_matrix: ${{ steps.ctx.outputs.deploy_%s_matrix }}\n", outputName, outputName)
+	}
 	sb.WriteString("    steps:\n")
 	// The context job reads the target env's pre-hotfix state SHA from the
 	// committed manifest, so the repo must be checked out first. fetch-depth: 0
@@ -659,6 +708,23 @@ func (g *HotfixGenerator) writeContextJob(sb *strings.Builder) {
 	sb.WriteString("        env:\n")
 	sb.WriteString("          BASE_REF: ${{ github.event.pull_request.base.ref }}\n")
 	sb.WriteString("          PR_BODY: ${{ github.event.pull_request.body }}\n")
+	// Route each matrix deploy's serialized input JSON through env:
+	// indirection (the injection-hardened pattern promote's Build Deploy
+	// Matrices step uses) so operator-authored values never appear inside a
+	// shell quote literal in the run script. ${{ state.* }} refs inside the
+	// payload were already resolved at generation time, as promote resolves
+	// them; passthrough expressions never enter the payload (they emit
+	// verbatim in the deploy job's with: block).
+	for i, plan := range plans {
+		if !plan.needsMatrix {
+			continue
+		}
+		d := &g.config.Deploys[i]
+		upper := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+		defaultJSON, envJSON := matrixInputsJSON(plan.matrixPayload(d), g.config.EnvironmentNames(), g.state)
+		fmt.Fprintf(sb, "          DEFAULT_INPUTS_%s: %s\n", upper, yamlSingleQuote(defaultJSON))
+		fmt.Fprintf(sb, "          ENV_INPUTS_%s: %s\n", upper, yamlSingleQuote(envJSON))
+	}
 	sb.WriteString("        run: |\n")
 	fmt.Fprintf(sb, "          TARGET_ENV=\"${BASE_REF#%s}\"\n", g.envBranchPrefix())
 	// Recover the full comma-joined set of trunk fix commits and the trunk base
@@ -686,12 +752,74 @@ func (g *HotfixGenerator) writeContextJob(sb *strings.Builder) {
 		sb.WriteString("          ROLLBACK_SHA=$(yq eval \".$MANIFEST_KEY.state.${TARGET_ENV}.sha // \\\"\\\"\" \"$MANIFEST_FILE\")\n")
 	}
 	sb.WriteString("          if [ \"$ROLLBACK_SHA\" = \"null\" ]; then ROLLBACK_SHA=\"\"; fi\n")
+	// The N-1 image refs read the same live manifest state the rollback SHA
+	// does (#697): the tag is the target env's recorded version (the tag the
+	// pre-hotfix deployment ran), the digest is the first non-empty build
+	// artifact_id in sorted build-name order (promote's first-non-empty rule:
+	// artifact_id is per-build but the deploy threads one env-level value).
+	// The same component scoping as the SHA read applies.
+	if anyImageTag {
+		if g.componentName != "" {
+			fmt.Fprintf(sb, "          ROLLBACK_IMAGE_TAG=$(yq eval \".$MANIFEST_KEY.state.components.%s.${TARGET_ENV}.version // \\\"\\\"\" \"$MANIFEST_FILE\")\n", g.componentName)
+		} else {
+			sb.WriteString("          ROLLBACK_IMAGE_TAG=$(yq eval \".$MANIFEST_KEY.state.${TARGET_ENV}.version // \\\"\\\"\" \"$MANIFEST_FILE\")\n")
+		}
+		sb.WriteString("          if [ \"$ROLLBACK_IMAGE_TAG\" = \"null\" ]; then ROLLBACK_IMAGE_TAG=\"\"; fi\n")
+	}
+	if anyImageDigest {
+		digestExpr := fmt.Sprintf("[.$MANIFEST_KEY.state.%s${TARGET_ENV}.builds | to_entries | sort_by(.key) | .[].value.artifact_id // \\\"\\\" | select(. != \\\"\\\")] | .[0] // \\\"\\\"", stateScopePrefix(g.componentName))
+		fmt.Fprintf(sb, "          ROLLBACK_IMAGE_DIGEST=$(yq eval \"%s\" \"$MANIFEST_FILE\")\n", digestExpr)
+		sb.WriteString("          if [ \"$ROLLBACK_IMAGE_DIGEST\" = \"null\" ]; then ROLLBACK_IMAGE_DIGEST=\"\"; fi\n")
+	}
+	// Build each matrix deploy's one-entry matrix for the resolved target
+	// environment: the default inputs merged with the target env's
+	// env_inputs override, the environment key appended last (promote's
+	// matrix-entry shape). Exactly one entry exists, so there is no
+	// promotions loop to walk.
+	for i, plan := range plans {
+		if !plan.needsMatrix {
+			continue
+		}
+		d := &g.config.Deploys[i]
+		outputName := strings.ReplaceAll(d.Name, "-", "_")
+		upper := strings.ToUpper(outputName)
+		fmt.Fprintf(sb, "          # Build the one-entry matrix for deploy: %s (resolved target env)\n", d.Name)
+		fmt.Fprintf(sb, "          DEFAULT_INPUTS=\"$DEFAULT_INPUTS_%s\"\n", upper)
+		fmt.Fprintf(sb, "          ENV_INPUTS=\"$ENV_INPUTS_%s\"\n", upper)
+		sb.WriteString("          ENV_OVERRIDE=$(echo \"$ENV_INPUTS\" | jq -c --arg env \"$TARGET_ENV\" '.[$env] // {}')\n")
+		sb.WriteString("          RESOLVED=$(echo \"$DEFAULT_INPUTS\" | jq -c --argjson override \"$ENV_OVERRIDE\" '. + $override')\n")
+		sb.WriteString("          RESOLVED=$(echo \"$RESOLVED\" | jq -c --arg env \"$TARGET_ENV\" '. + {environment: $env}')\n")
+		fmt.Fprintf(sb, "          MATRIX_%s=\"[$RESOLVED]\"\n", upper)
+	}
 	sb.WriteString("          {\n")
 	sb.WriteString("            echo \"target_env=${TARGET_ENV}\"\n")
 	sb.WriteString("            echo \"fix_sha=${FIX_SHA}\"\n")
 	sb.WriteString("            echo \"base_sha=${BASE_SHA}\"\n")
 	sb.WriteString("            echo \"rollback_sha=${ROLLBACK_SHA}\"\n")
+	if anyImageTag {
+		sb.WriteString("            echo \"rollback_image_tag=${ROLLBACK_IMAGE_TAG}\"\n")
+	}
+	if anyImageDigest {
+		sb.WriteString("            echo \"rollback_image_digest=${ROLLBACK_IMAGE_DIGEST}\"\n")
+	}
+	for i, plan := range plans {
+		if !plan.needsMatrix {
+			continue
+		}
+		outputName := strings.ReplaceAll(g.config.Deploys[i].Name, "-", "_")
+		fmt.Fprintf(sb, "            echo \"deploy_%s_matrix=${MATRIX_%s}\"\n", outputName, strings.ToUpper(outputName))
+	}
 	sb.WriteString("          } >> \"$GITHUB_OUTPUT\"\n")
+}
+
+// stateScopePrefix returns the yq path prefix that scopes a state read to this
+// generator's component subtree, including the trailing dot: "" for the flat
+// state.<env> form, "components.<name>." for a component-scoped workflow.
+func stateScopePrefix(componentName string) string {
+	if componentName != "" {
+		return fmt.Sprintf("components.%s.", componentName)
+	}
+	return ""
 }
 
 // mergedHotfixGuard is the if-condition gating the post-merge stages: the PR
@@ -889,6 +1017,312 @@ func declaredCallbackInputs(baseDir string, callbackType string, workflow string
 	return set
 }
 
+// hotfixDeployLane distinguishes the two hotfix lanes that invoke the
+// configured deploy callback: the deploy lane runs it on the merged hotfix
+// commit, the rollback lane re-invokes it keyed on the pre-hotfix (N-1) SHA.
+// They differ only in where the sha and image inputs come from.
+type hotfixDeployLane int
+
+const (
+	hotfixLaneDeploy hotfixDeployLane = iota
+	hotfixLaneRollback
+)
+
+// hotfixDeployPlan captures everything the hotfix deploy and rollback lanes
+// thread into the configured deploy callback beyond the
+// environment/sha/dry_run contract (#697): which operator inputs ride the
+// one-entry matrix the context job resolves for the run-time target
+// environment, which emit verbatim, and which depends_on build's declared
+// workflow_call outputs source the image inputs on the deploy lane.
+type hotfixDeployPlan struct {
+	// declared is the callee's declared workflow_call inputs, the same set
+	// declaredCallbackInputs returns; every with: line is gated on it.
+	declared map[string]bool
+	// matrixKeys are the sorted operator input keys (from inputs: and
+	// env_inputs:) threaded as ${{ matrix.<key> }}: literals and
+	// generation-time-resolved state values. Passthrough keys are excluded
+	// (they emit verbatim), and so are keys whose values reference the
+	// matrix context (nothing resolves them on the hotfix lane).
+	matrixKeys []string
+	// passthroughKeys are the sorted operator input keys whose values are
+	// pure passthrough expressions (promote's passthroughInputNames rule);
+	// they emit verbatim in with: and never enter the matrix JSON.
+	passthroughKeys []string
+	// needsMatrix is true when at least one matrix key is declared by the
+	// callee: only then does the deploy/rollback job fan out on the context
+	// job's matrix. A deploy whose operator inputs are all undeclared or
+	// passthrough keeps today's matrix-free shape.
+	needsMatrix bool
+	// imageTagBuild / imageDigestBuild name the build job ("build-<name>")
+	// whose callback declares the image_tag / artifact_id workflow_call
+	// output the deploy lane sources that input from, or "" when no
+	// depends_on build declares it. The rollback lane never uses these: it
+	// reads the N-1 refs from manifest state in the context job instead.
+	imageTagBuild    string
+	imageDigestBuild string
+}
+
+// operatorWired reports whether the manifest wires the given standard input
+// name under the deploy's inputs: or env_inputs: as a value that actually
+// threads (a matrix key or a passthrough). When it does, the operator value
+// threads through its own path and the standard contract line is suppressed
+// rather than duplicated - promote's manifest-wiring-wins rule. A key left
+// out entirely (a matrix-context-referencing value) suppresses nothing: the
+// input is ignored exactly as before #697.
+func (p *hotfixDeployPlan) operatorWired(key string) bool {
+	for _, k := range p.matrixKeys {
+		if k == key {
+			return true
+		}
+	}
+	for _, k := range p.passthroughKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// matrixPayload returns a shallow copy of the deploy whose inputs:/env_inputs:
+// maps carry only the matrix keys, so the serialized DEFAULT_INPUTS /
+// ENV_INPUTS JSON matches exactly the keys the deploy job threads: values left
+// out of the with: block (passthroughs are excluded by the shared payload
+// helpers; matrix-context references are filtered here) do not ride the
+// payload either. Keys the callee does not declare stay, matching promote's
+// payload: a matrix entry may hold unconsumed keys.
+func (p *hotfixDeployPlan) matrixPayload(d *config.DeployConfig) *config.DeployConfig {
+	keep := make(map[string]struct{}, len(p.matrixKeys))
+	for _, k := range p.matrixKeys {
+		keep[k] = struct{}{}
+	}
+	filtered := *d
+	if len(d.Inputs) > 0 {
+		inputs := make(map[string]interface{}, len(d.Inputs))
+		for k, v := range d.Inputs {
+			if _, ok := keep[k]; ok {
+				inputs[k] = v
+			}
+		}
+		filtered.Inputs = inputs
+	}
+	if len(d.EnvInputs) > 0 {
+		envInputs := make(map[string]map[string]interface{}, len(d.EnvInputs))
+		for env, m := range d.EnvInputs {
+			filteredEnv := make(map[string]interface{}, len(m))
+			for k, v := range m {
+				if _, ok := keep[k]; ok {
+					filteredEnv[k] = v
+				}
+			}
+			envInputs[env] = filteredEnv
+		}
+		filtered.EnvInputs = envInputs
+	}
+	return &filtered
+}
+
+// deployPlans computes the emission plan for every configured deploy once, so
+// the context job's preflight emission and the deploy/rollback lanes cannot
+// disagree about which inputs thread (#697).
+func (g *HotfixGenerator) deployPlans() []*hotfixDeployPlan {
+	plans := make([]*hotfixDeployPlan, 0, len(g.config.Deploys))
+	for i := range g.config.Deploys {
+		plans = append(plans, g.hotfixDeployPlan(&g.config.Deploys[i]))
+	}
+	return plans
+}
+
+// hotfixDeployPlan computes the emission plan for one configured deploy. The
+// operator-input classification mirrors the two deploy-input surfaces:
+//   - a key whose value (in inputs: or any env_inputs override) is a pure
+//     passthrough expression is a passthrough key - promote's
+//     passthroughInputNames rule - and emits one verbatim line;
+//   - a key with any value referencing the matrix context is left out: the
+//     hotfix deploy's matrix is a synthetic one-entry construct, so no leg
+//     resolves the placeholder (promote substitutes matrix.environment/sha/
+//     version per promotion; the hotfix lane has no promotion), and threading
+//     one would pass the literal expression text to the callback. This
+//     mirrors the hotfix build lane's no-matrix filter;
+//   - every other key from inputs: or env_inputs: rides the matrix.
+func (g *HotfixGenerator) hotfixDeployPlan(d *config.DeployConfig) *hotfixDeployPlan {
+	plan := &hotfixDeployPlan{
+		declared: declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs),
+	}
+	plan.passthroughKeys = passthroughInputNames(d)
+	passthroughSet := make(map[string]struct{}, len(plan.passthroughKeys))
+	for _, k := range plan.passthroughKeys {
+		passthroughSet[k] = struct{}{}
+	}
+
+	// Collect every declared value per key across the default inputs and all
+	// env_inputs overrides, so the matrix-context filter sees the whole key.
+	values := make(map[string][]interface{})
+	collect := func(k string, v interface{}) {
+		values[k] = append(values[k], v)
+	}
+	for k, v := range d.Inputs {
+		collect(k, v)
+	}
+	for _, envMap := range d.EnvInputs {
+		for k, v := range envMap {
+			collect(k, v)
+		}
+	}
+
+	for k := range values {
+		if _, ok := passthroughSet[k]; ok {
+			continue
+		}
+		anyMatrixRef := false
+		for _, v := range values[k] {
+			if s, ok := v.(string); ok && referencesMatrixContext(s) {
+				anyMatrixRef = true
+				break
+			}
+		}
+		if anyMatrixRef {
+			continue
+		}
+		plan.matrixKeys = append(plan.matrixKeys, k)
+	}
+	sort.Strings(plan.matrixKeys)
+	sort.Strings(plan.passthroughKeys)
+
+	for _, k := range plan.matrixKeys {
+		if plan.declared[k] {
+			plan.needsMatrix = true
+			break
+		}
+	}
+
+	plan.imageTagBuild = g.deployImageSourceBuild(d, "image_tag")
+	plan.imageDigestBuild = g.deployImageSourceBuild(d, "artifact_id")
+	return plan
+}
+
+// deployImageSourceBuild returns the build job id ("build-<name>") whose
+// callback declares the named workflow_call output, searching the deploy's
+// depends_on entries in manifest order (orchestrate's direct-dependency rule:
+// outputs thread from direct dependencies only), or "" when no depends_on
+// build declares it.
+func (g *HotfixGenerator) deployImageSourceBuild(d *config.DeployConfig, outputName string) string {
+	for _, dep := range d.DependsOn {
+		for i := range g.config.Builds {
+			if g.config.Builds[i].Name != dep {
+				continue
+			}
+			for _, out := range g.buildCallbackOutputs(&g.config.Builds[i]) {
+				if out == outputName {
+					return "build-" + dep
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// buildCallbackOutputs returns the workflow_call output names a build's
+// callback declares. A local workflow is parsed from disk; a cross-repo
+// workflow cannot be read locally, so the callback contract's assumed outputs
+// apply (builds declare artifact_id, mirroring orchestrate's crossRepoOutputs).
+// An unreadable or unparsable local callback yields an empty set, the same
+// leniency declaredCallbackInputs applies to inputs.
+func (g *HotfixGenerator) buildCallbackOutputs(b *config.BuildConfig) []string {
+	if config.IsExternalWorkflow(b.Workflow) {
+		return crossRepoOutputs(config.CallbackTypeBuild)
+	}
+	path := filepath.Join(g.baseDir, normalizeWorkflowPath(b.Workflow))
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	outputs, err := ParseWorkflowOutputs(data)
+	if err != nil {
+		return nil
+	}
+	return outputs
+}
+
+// validateDeployRequiredInputs ports promote's validateRequiredInputs to the
+// hotfix lane (#697): a deploy callback that declares a required input no
+// hotfix lane can supply fails generation with a message naming the deploy
+// and the input, instead of emitting a reusable-workflow dispatch GitHub
+// would reject. The available set is the union across the two lanes:
+//   - environment, sha, and dry_run come from the callback contract, which
+//     both lanes thread;
+//   - image_tag and image_digest are supplied by the rollback lane, which
+//     reads the N-1 refs from manifest state in the context job; the deploy
+//     lane threads them only when a depends_on build declares the source
+//     output, but one lane suffices;
+//   - every manifest-declared operator input that threads (a matrix key or a
+//     passthrough) is supplied by both lanes.
+//
+// A matrix-context-referencing input value is not suppliable (the synthetic
+// matrix resolves no placeholder), and a cross-repo callback cannot be parsed
+// locally so the check skips it, mirroring promote.
+func (g *HotfixGenerator) validateDeployRequiredInputs() error {
+	var errs []string
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
+		if config.IsExternalWorkflow(d.Workflow) {
+			continue
+		}
+		required, err := g.deployRequiredInputs(d)
+		if err != nil || len(required) == 0 {
+			// An unreadable or unparsable callee is as unknowable here as it
+			// is to declaredCallbackInputs; the check stays silent rather
+			// than failing generation for a workflow the input gating already
+			// tolerates.
+			continue
+		}
+		plan := g.hotfixDeployPlan(d)
+
+		// The available list leads with the contract inputs in their emitted
+		// order, then the manifest-declared inputs sorted, so the message
+		// reads like promote's.
+		names := []string{"environment", "sha", "dry_run", "image_tag", "image_digest"}
+		available := make(map[string]bool, len(names)+len(plan.matrixKeys)+len(plan.passthroughKeys))
+		for _, name := range names {
+			available[name] = true
+		}
+		extra := make([]string, 0, len(plan.matrixKeys)+len(plan.passthroughKeys))
+		extra = append(extra, plan.matrixKeys...)
+		extra = append(extra, plan.passthroughKeys...)
+		sort.Strings(extra)
+		for _, name := range extra {
+			if !available[name] {
+				names = append(names, name)
+				available[name] = true
+			}
+		}
+
+		for _, req := range required {
+			if !available[req] {
+				errs = append(errs, fmt.Sprintf(
+					"deploy-%s requires input '%s' but it cannot be provided in the hotfix workflow (available: %s)",
+					d.Name, req, strings.Join(names, ", ")))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("required input validation failed:\n  - %s", strings.Join(errs, "\n  - "))
+	}
+	return nil
+}
+
+// deployRequiredInputs returns the workflow_call inputs the deploy's callback
+// declares as required (required: true with no default), or an error when the
+// callback cannot be read or parsed. Callers treat an error as "unknowable"
+// and skip the check for that deploy.
+func (g *HotfixGenerator) deployRequiredInputs(d *config.DeployConfig) ([]string, error) {
+	path := filepath.Join(g.baseDir, normalizeWorkflowPath(d.Workflow))
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseWorkflowRequiredInputs(data)
+}
+
 // buildJobNames returns the build job identifiers emitted by writeBuildJobs so
 // deploy jobs can declare correct needs: references.
 func (g *HotfixGenerator) buildJobNames() []string {
@@ -912,16 +1346,25 @@ func (g *HotfixGenerator) buildJobNames() []string {
 // run:/shell: callbacks and requires workflow: on every deploy (#161), the same
 // invariant the promote and rollback generators rely on, so both lanes are
 // always uses: calls.
-func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder) {
+//
+// Since #697 both lanes also thread the deploy's operator inputs
+// (inputs:/env_inputs:), image_tag, and image_digest: a deploy whose operator
+// inputs ride the matrix fans out on the context job's one-entry matrix, the
+// deploy lane sources the image refs from the depends_on builds' outputs, and
+// the rollback lane reads the N-1 refs from the context job's manifest-state
+// outputs. A deploy declaring none of these keeps today's shape byte-for-byte.
+func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder, plans []*hotfixDeployPlan) {
 	buildNeeds := g.buildJobNames()
 	needsList := append([]string{"context"}, buildNeeds...)
 	needsStr := "[" + strings.Join(needsList, ", ") + "]"
 
-	for _, d := range g.config.Deploys {
+	for i, d := range g.config.Deploys {
+		plan := plans[i]
 		fmt.Fprintf(sb, "  deploy-%s:\n", d.Name)
 		fmt.Fprintf(sb, "    name: Deploy %s\n", d.Name)
 		fmt.Fprintf(sb, "    needs: %s\n", needsStr)
 		fmt.Fprintf(sb, "    if: %s\n", mergedHotfixGuard())
+		writeHotfixDeployMatrixStrategy(sb, plan, d.Name)
 		// The deploy is a reusable-workflow (uses:) call to the configured
 		// callback, the same shape the promote and rollback generators emit
 		// for it. GitHub Actions forbids a job-level environment: key on a
@@ -932,7 +1375,7 @@ func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder) {
 		// promote and rollback deploy calls rely on.
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		g.writeHotfixDeployWith(sb, d, "      sha: ${{ github.event.pull_request.merge_commit_sha }}")
+		g.writeHotfixDeployWith(sb, &d, plan, hotfixLaneDeploy, "      sha: ${{ github.event.pull_request.merge_commit_sha }}")
 		writeSecretsBlock(sb, d.Secrets)
 
 		// Rollback job: gated on a rollback sha being available and the deploy
@@ -949,24 +1392,46 @@ func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder) {
 		fmt.Fprintf(sb, "    name: Rollback %s\n", d.Name)
 		fmt.Fprintf(sb, "    needs: [context, deploy-%s]\n", d.Name)
 		fmt.Fprintf(sb, "    if: always() && needs.context.outputs.rollback_sha != '' && needs.deploy-%s.result == 'failure'\n", d.Name)
+		writeHotfixDeployMatrixStrategy(sb, plan, d.Name)
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		g.writeHotfixDeployWith(sb, d, "      sha: ${{ needs.context.outputs.rollback_sha }}")
+		g.writeHotfixDeployWith(sb, &d, plan, hotfixLaneRollback, "      sha: ${{ needs.context.outputs.rollback_sha }}")
 		writeSecretsBlock(sb, d.Secrets)
 	}
+}
+
+// writeHotfixDeployMatrixStrategy emits the one-entry matrix strategy block a
+// hotfix deploy or rollback job fans out on when the deploy's operator inputs
+// ride the context job's matrix (#697), the hotfix counterpart of promote's
+// matrix deploy strategy. fail-fast is moot with exactly one entry but is
+// emitted false to match promote's strategy shape. A deploy that threads no
+// matrix input emits nothing, keeping today's matrix-free job.
+func writeHotfixDeployMatrixStrategy(sb *strings.Builder, plan *hotfixDeployPlan, deployName string) {
+	if !plan.needsMatrix {
+		return
+	}
+	outputName := strings.ReplaceAll(deployName, "-", "_")
+	sb.WriteString("    strategy:\n")
+	sb.WriteString("      fail-fast: false\n")
+	sb.WriteString("      matrix:\n")
+	fmt.Fprintf(sb, "        include: ${{ fromJSON(needs.context.outputs.deploy_%s_matrix) }}\n", outputName)
 }
 
 // writeHotfixDeployWith emits the with: block a hotfix deploy or rollback job
 // threads into the configured deploy callback: the callback-contract
 // environment, sha, and dry_run inputs, with the sha line the caller supplies
 // (the merged hotfix commit for a deploy, the pre-hotfix N-1 SHA for a
-// rollback).
+// rollback), plus the #697 surface: image_tag / image_digest and the deploy's
+// operator inputs.
 //
 // Each input is gated on the callee's declared workflow_call inputs, mirroring
 // the hotfix build path: GitHub Actions rejects a reusable-workflow call that
 // passes an input the callee does not declare, so a callee that declares none
 // of the contract inputs gets no with: block, and a callee that declares only
-// some of them receives those alone.
+// some of them receives those alone. An operator-wired standard name
+// (environment/sha/dry_run under inputs: or env_inputs:) suppresses the
+// standard line instead of duplicating it - promote's
+// manifest-wiring-wins rule.
 //
 // dry_run uses the null-safe github.event.inputs accessor coerced to a real
 // boolean (the same expression orchestrate and promote emit): the deploy and
@@ -975,23 +1440,65 @@ func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder) {
 // that marks it required: true - receives a real false rather than the empty
 // string that would fail the dispatch.
 //
-// Operator inputs (inputs:/env_inputs:) are deliberately not threaded:
-// env_inputs key on a target environment the hotfix resolves at run time from
-// the merged resolution PR's base ref, so no generation-time value exists to
-// emit, and plain inputs have no hotfix lane sourcing them - promote threads
-// them from its preflight outputs, and the hotfix workflow has no equivalent
-// of that preflight.
-func (g *HotfixGenerator) writeHotfixDeployWith(sb *strings.Builder, d config.DeployConfig, shaLine string) {
-	declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs)
+// The image inputs are lane-specific: the deploy lane threads image_tag /
+// image_digest from the depends_on build jobs' declared workflow_call outputs
+// (image_tag and artifact_id, orchestrate's direct-dependency rule), but only
+// when such a build exists; the rollback lane threads the N-1 refs
+// (rollback_image_tag / rollback_image_digest) the context job read from live
+// manifest state. A deploy lane with no output-sourcing build omits the lines
+// rather than referencing an output the callee does not declare.
+//
+// Operator inputs split the way promote splits them: passthrough expressions
+// (e.g. ${{ vars.x }}) emit verbatim, resolved by GitHub Actions at run time;
+// every other value rides the context job's one-entry matrix and threads as
+// matrix.<key>, because env_inputs key on the target environment the context
+// job resolves only at run time from the merged resolution PR's base ref.
+func (g *HotfixGenerator) writeHotfixDeployWith(sb *strings.Builder, d *config.DeployConfig, plan *hotfixDeployPlan, lane hotfixDeployLane, shaLine string) {
 	var withLines []string
-	if declared["environment"] {
-		withLines = append(withLines, "      environment: ${{ needs.context.outputs.target_env }}")
+	if !plan.operatorWired("environment") && plan.declared["environment"] {
+		// From the matrix entry when the deploy fans out on one (promote's
+		// matrix deploy shape); else the context job's resolved target env.
+		if plan.needsMatrix {
+			withLines = append(withLines, "      environment: ${{ matrix.environment }}")
+		} else {
+			withLines = append(withLines, "      environment: ${{ needs.context.outputs.target_env }}")
+		}
 	}
-	if declared["sha"] {
+	if !plan.operatorWired("sha") && plan.declared["sha"] {
 		withLines = append(withLines, shaLine)
 	}
-	if declared["dry_run"] {
+	if !plan.operatorWired("dry_run") && plan.declared["dry_run"] {
 		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if plan.declared["image_tag"] {
+		if lane == hotfixLaneRollback {
+			withLines = append(withLines, "      image_tag: ${{ needs.context.outputs.rollback_image_tag }}")
+		} else if plan.imageTagBuild != "" {
+			withLines = append(withLines, fmt.Sprintf("      image_tag: ${{ needs.%s.outputs.image_tag }}", plan.imageTagBuild))
+		}
+	}
+	if plan.declared["image_digest"] {
+		if lane == hotfixLaneRollback {
+			withLines = append(withLines, "      image_digest: ${{ needs.context.outputs.rollback_image_digest }}")
+		} else if plan.imageDigestBuild != "" {
+			withLines = append(withLines, fmt.Sprintf("      image_digest: ${{ needs.%s.outputs.artifact_id }}", plan.imageDigestBuild))
+		}
+	}
+	// Passthrough inputs emit verbatim (sorted for deterministic output);
+	// GitHub Actions resolves them at run time, and they do not depend on the
+	// target environment.
+	for _, name := range plan.passthroughKeys {
+		if plan.declared[name] {
+			withLines = append(withLines, fmt.Sprintf("      %s: %s", name, passthroughInputValue(d, name)))
+		}
+	}
+	// Remaining operator inputs thread from the matrix entry (sorted for
+	// deterministic output): literals and generation-time-resolved state
+	// values arrived there through the context job's JSON merge.
+	for _, name := range plan.matrixKeys {
+		if plan.declared[name] {
+			withLines = append(withLines, fmt.Sprintf("      %s: ${{ matrix.%s }}", name, name))
+		}
 	}
 	if len(withLines) == 0 {
 		return

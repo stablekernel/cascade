@@ -898,8 +898,8 @@ func TestHotfixGenerator_DeployMatrixPreflight(t *testing.T) {
 		// mirroring promote's Build Deploy Matrices step.
 		assert.Contains(t, contextJob, `DEFAULT_INPUTS_SERVICE: '{"replicas":2}'`,
 			"the default inputs must route through env: as serialized JSON")
-		assert.Contains(t, contextJob, `ENV_INPUTS_SERVICE: '{"test":{"replicas":4},"prod":{"replicas":6}}'`,
-			"the env_inputs must route through env: keyed per environment")
+		assert.Contains(t, contextJob, `ENV_INPUTS_SERVICE: '{"prod":{"replicas":6},"test":{"replicas":4}}'`,
+			"the env_inputs must route through env: keyed per environment (sorted keys, json.Marshal order)")
 
 		// The script merges the default inputs with the resolved target
 		// environment's override and appends the environment key, then emits
@@ -940,8 +940,8 @@ func TestHotfixGenerator_DeployMatrixPreflight(t *testing.T) {
 		require.NotEmpty(t, contextJob, "context job section should be present")
 		assert.Contains(t, contextJob, `DEFAULT_INPUTS_SERVICE: '{}'`,
 			"a default-level state ref must not sit in the default payload (promote moves it to the env entries)")
-		assert.Contains(t, contextJob, `ENV_INPUTS_SERVICE: '{"dev":{"prev":"v2.0.0"},"test":{"prev":"v2.0.0"},"prod":{"prev":"v2.0.0"}}'`,
-			"the resolved state ref must seed every env entry of the payload")
+		assert.Contains(t, contextJob, `ENV_INPUTS_SERVICE: '{"dev":{"prev":"v2.0.0"},"prod":{"prev":"v2.0.0"},"test":{"prev":"v2.0.0"}}'`,
+			"the resolved state ref must seed every env entry of the payload (sorted keys, json.Marshal order)")
 
 		deploy := jobBlock(t, content, "deploy-service")
 		assert.Contains(t, deploy, "      prev: ${{ matrix.prev }}",

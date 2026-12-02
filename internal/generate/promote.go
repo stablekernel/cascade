@@ -368,7 +368,7 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 			continue
 		}
 		upper := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
-		defaultInputsJSON, envInputsJSON := g.matrixInputsJSON(&d)
+		defaultInputsJSON, envInputsJSON := matrixInputsJSON(&d, g.config.EnvironmentNames(), g.state)
 		fmt.Fprintf(sb, "          DEFAULT_INPUTS_%s: %s\n", upper, yamlSingleQuote(defaultInputsJSON))
 		fmt.Fprintf(sb, "          ENV_INPUTS_%s: %s\n", upper, yamlSingleQuote(envInputsJSON))
 	}
@@ -427,7 +427,9 @@ func passthroughInputNames(deploy *config.DeployConfig) []string {
 
 // passthroughInputValue returns the verbatim expression to emit for a
 // passthrough input key. The default value wins; an env override is used only
-// when the default is absent. Passthrough expressions (vars/secrets/env/...) are
+// when the default is absent, taking the first override in sorted env order
+// so generation stays deterministic (map iteration order must not leak into
+// the emitted with: line). Passthrough expressions (vars/secrets/env/...) are
 // resolved by GitHub Actions at run time, so a single verbatim emission is
 // correct across the matrix.
 func passthroughInputValue(deploy *config.DeployConfig, key string) string {
@@ -436,20 +438,26 @@ func passthroughInputValue(deploy *config.DeployConfig, key string) string {
 			return strings.TrimSpace(s)
 		}
 	}
-	for _, envMap := range deploy.EnvInputs {
-		if v, ok := envMap[key]; ok {
-			if s, ok := v.(string); ok && classifyInputValue(s) == inputPassthrough {
-				return strings.TrimSpace(s)
-			}
+	envs := make([]string, 0, len(deploy.EnvInputs))
+	for env, envMap := range deploy.EnvInputs {
+		if s, ok := envMap[key].(string); ok && classifyInputValue(s) == inputPassthrough {
+			envs = append(envs, env)
+		}
+	}
+	sort.Strings(envs)
+	for _, env := range envs {
+		if s, ok := deploy.EnvInputs[env][key].(string); ok {
+			return strings.TrimSpace(s)
 		}
 	}
 	return ""
 }
 
-// matrixInputsJSON returns the default-inputs JSON with passthrough-expression
-// keys removed and state.* references resolved against the manifest state for
-// the given environment. Used to build the per-env matrix payload.
-func (g *PromoteGenerator) matrixDefaultInputs(deploy *config.DeployConfig) map[string]interface{} {
+// matrixDefaultInputs returns the default-inputs map with passthrough-expression
+// keys removed and state.* references held out (they resolve per-env into the
+// env-specific maps instead). Shared by the promote and hotfix generators so
+// both serialize the same payload for the same deploy.
+func matrixDefaultInputs(deploy *config.DeployConfig) map[string]interface{} {
 	out := make(map[string]interface{})
 	for k, v := range deploy.Inputs {
 		if s, ok := v.(string); ok {
@@ -469,18 +477,20 @@ func (g *PromoteGenerator) matrixDefaultInputs(deploy *config.DeployConfig) map[
 }
 
 // matrixEnvInputs returns env_inputs with passthrough keys removed and state.*
-// references resolved at generation time per environment.
-func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[string]map[string]interface{} {
+// references resolved at generation time per environment. envNames seeds the
+// environment set (the manifest's environments plus every env_inputs key) so
+// default-level state refs resolve into each env entry. Shared by the promote
+// and hotfix generators.
+func matrixEnvInputs(deploy *config.DeployConfig, envNames []string, state map[string]*config.EnvState) map[string]map[string]interface{} {
 	out := make(map[string]map[string]interface{})
-	// Seed every env so default-level state refs resolve into each env entry.
-	envNames := make(map[string]struct{})
+	seed := make(map[string]struct{})
 	for env := range deploy.EnvInputs {
-		envNames[env] = struct{}{}
+		seed[env] = struct{}{}
 	}
-	for _, env := range g.config.EnvironmentNames() {
-		envNames[env] = struct{}{}
+	for _, env := range envNames {
+		seed[env] = struct{}{}
 	}
-	for env := range envNames {
+	for env := range seed {
 		merged := make(map[string]interface{})
 		// Default-level state refs resolve per env. An unresolved ref keeps
 		// the raw expression: the deploy must not silently run without its
@@ -488,7 +498,7 @@ func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[stri
 		// loudly at workflow parse.
 		for k, v := range deploy.Inputs {
 			if s, ok := v.(string); ok && classifyInputValue(s) == inputStateRef {
-				if resolved, rerr := resolveInputValue(s, g.state); rerr == nil {
+				if resolved, rerr := resolveInputValue(s, state); rerr == nil {
 					merged[k] = resolved
 				} else {
 					merged[k] = s
@@ -501,7 +511,7 @@ func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[stri
 				case inputPassthrough:
 					continue
 				case inputStateRef:
-					if resolved, rerr := resolveInputValue(s, g.state); rerr == nil {
+					if resolved, rerr := resolveInputValue(s, state); rerr == nil {
 						merged[k] = resolved
 					} else {
 						// Keep the unresolved expression visible rather than
@@ -522,13 +532,14 @@ func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[stri
 
 // matrixInputsJSON serializes a deploy's default inputs and env_inputs as
 // compact JSON (passthrough expressions excluded; state.* refs resolved
-// per-env into env_inputs).
-func (g *PromoteGenerator) matrixInputsJSON(deploy *config.DeployConfig) (string, string) {
-	defaultInputsJSON, err := json.Marshal(g.matrixDefaultInputs(deploy))
+// per-env into env_inputs). Shared by the promote and hotfix generators: both
+// route the same JSON through step env: indirection.
+func matrixInputsJSON(deploy *config.DeployConfig, envNames []string, state map[string]*config.EnvState) (string, string) {
+	defaultInputsJSON, err := json.Marshal(matrixDefaultInputs(deploy))
 	if err != nil {
 		defaultInputsJSON = []byte("{}")
 	}
-	envInputsJSON, err := json.Marshal(g.matrixEnvInputs(deploy))
+	envInputsJSON, err := json.Marshal(matrixEnvInputs(deploy, envNames, state))
 	if err != nil {
 		envInputsJSON = []byte("{}")
 	}
