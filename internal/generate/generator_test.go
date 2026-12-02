@@ -1620,6 +1620,33 @@ func TestGenerator_SummaryStep_GroupsRedirects(t *testing.T) {
 		"a non-consecutive redirect keeps its individual >> form")
 }
 
+// TestGenerator_SummaryStep_GroupsRedirects_NoOutputs pins the summary group's
+// shape for a manifest with no callbacks and no outputs: the group must still
+// close right after the header block, because folding the closing brace into
+// the outputs conditional would emit an unterminated `{` for every such
+// manifest (valid YAML, broken shell) with no golden to catch it.
+func TestGenerator_SummaryStep_GroupsRedirects_NoOutputs(t *testing.T) {
+	cfg := &config.TrunkConfig{
+		TrunkBranch:  "main",
+		Environments: config.EnvNames("dev"),
+	}
+
+	content, err := NewGenerator(cfg, "").Generate()
+	require.NoError(t, err)
+
+	assert.Contains(t, content, `          {
+            echo "## Orchestration Complete"
+            echo ""
+            echo "### Callback Results"
+            echo "| Callback | Result | On Failure |"
+            echo "|----------|--------|------------|"
+          } >> "$GITHUB_STEP_SUMMARY"
+`,
+		"with no callbacks and no outputs the group is the header alone and must still close")
+	assert.NotContains(t, content, "HAS_OUTPUTS",
+		"a manifest with no outputs emits no outputs-section state tracking")
+}
+
 func TestGenerator_BuildArtifactIDSkippedWhenNotDeclared(t *testing.T) {
 	tmpDir := t.TempDir()
 	workflowDir := filepath.Join(tmpDir, ".github", "workflows")

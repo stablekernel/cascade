@@ -145,11 +145,10 @@ func stageActionlintProject(t *testing.T) (projectDir, workflowsDir string) {
 // runActionlint runs actionlint over path with the optional external-linter
 // integrations (shellcheck and pyflakes) disabled: these tests govern workflow
 // structure and uses: reference validity, not the style of cascade-owned run:
-// scripts (which carry their own pre-existing SC2129-style notes). Leaving those
-// integrations on the default-enabled setting makes the result depend on whether
-// (and which version of) shellcheck/pyflakes happens to be installed in the
-// runner, which is a source of cross-environment flakiness. -no-color keeps the
-// captured output stable for failure messages.
+// scripts. Leaving those integrations on the default-enabled setting makes the
+// result depend on whether (and which version of) shellcheck/pyflakes happens
+// to be installed in the runner, which is a source of cross-environment
+// flakiness. -no-color keeps the captured output stable for failure messages.
 func runActionlint(t *testing.T, bin, path string) (string, error) {
 	t.Helper()
 	out, err := exec.Command(bin, "-shellcheck=", "-pyflakes=", "-no-color", path).CombinedOutput()
