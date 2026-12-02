@@ -486,27 +486,30 @@ func TestPromoteRetry_SkippedLegIsNotFailure(t *testing.T) {
 // TestPromoteRetry_NativeDeploymentsJudgesEffectiveResult pins the native
 // deployments terminal status: every chain (per-environment legs and the prod
 // ladder) contributes success-or-skipped on its effective result, so a rescued
-// chain reports success and an exhausted one failure.
+// chain reports success and an exhausted one failure. The retry-free form is
+// pinned too: it must stay byte-identical to the pre-retry emission.
 func TestPromoteRetry_NativeDeploymentsJudgesEffectiveResult(t *testing.T) {
-	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
-		Environments: config.EnvNames("dev", "staging", "prod"),
-		Deployments:  &config.DeploymentsConfig{Enabled: boolPtr(true)},
-		Deploys: []config.DeployConfig{
-			{
-				Name:     "web",
-				Workflow: ".github/workflows/deploy.yaml",
-				Triggers: []string{"src/**"},
-				Retries:  1,
+	newConfig := func(retries int) *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "staging", "prod"),
+			Deployments:  &config.DeploymentsConfig{Enabled: boolPtr(true)},
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "web",
+					Workflow: ".github/workflows/deploy.yaml",
+					Triggers: []string{"src/**"},
+					Retries:  retries,
+				},
 			},
-		},
+		}
 	}
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github/workflows"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github/workflows/deploy.yaml"),
 		[]byte("on:\n  workflow_call:\n    inputs:\n      environment:\n        type: string\n      sha:\n        type: string\n"), 0o644))
 
-	result, err := NewPromoteGenerator(cfg, dir).Generate()
+	result, err := NewPromoteGenerator(newConfig(1), dir).Generate()
 	require.NoError(t, err)
 
 	assert.Contains(t, result,
@@ -514,6 +517,13 @@ func TestPromoteRetry_NativeDeploymentsJudgesEffectiveResult(t *testing.T) {
 	assert.Contains(t, result,
 		"(needs.deploy-web-prod.result == 'success' || needs.deploy-web-prod-retry-1.result == 'success' || needs.deploy-web-prod.result == 'skipped')")
 	assert.Contains(t, result, "&& 'success' || 'failure' }}")
+
+	// The retry-free form stays exactly as it was.
+	zero, err := NewPromoteGenerator(newConfig(0), dir).Generate()
+	require.NoError(t, err)
+	assert.Contains(t, zero,
+		"(needs.deploy-web.result == 'success' || needs.deploy-web.result == 'skipped') && "+
+			"(needs.deploy-web-prod.result == 'success' || needs.deploy-web-prod.result == 'skipped')")
 }
 
 // TestPromoteRetry_ZeroRetriesIsByteFrozen pins the frozen boundary: a
@@ -565,8 +575,6 @@ func TestPromoteRetry_ZeroRetriesIsByteFrozen(t *testing.T) {
 	assert.Contains(t, a, "needs.deploy-web.result == 'success' &&")
 	assert.Contains(t, a, "needs.deploy-web.result == 'failure'")
 	assert.Contains(t, a, "DEPLOY_RESULT_WEB: ${{ needs.deploy-web.result }}\n")
-	assert.Contains(t, a,
-		"(needs.deploy-web.result == 'success' || needs.deploy-web.result == 'skipped')")
 
 	// No retry artifact of any kind.
 	assert.NotContains(t, a, "-retry-")
@@ -579,10 +587,12 @@ func TestPromoteRetry_ZeroRetriesIsByteFrozen(t *testing.T) {
 // sinks change, and the retry-free deploy keeps every retry-free form.
 func TestPromoteRetry_MixedManifestsKeepSinksPerDeploy(t *testing.T) {
 	cfg, dir := promoteRetriesFixture(t, 1, true)
+	// edge declares inputs but no retries, so it keeps the matrix path.
 	cfg.Deploys = append(cfg.Deploys, config.DeployConfig{
 		Name:     "edge",
 		Workflow: ".github/workflows/deploy.yaml",
 		Triggers: []string{"edge/**"},
+		Inputs:   map[string]interface{}{"cluster": "edge-cluster"},
 	})
 
 	result, err := NewPromoteGenerator(cfg, dir).Generate()
