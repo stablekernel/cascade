@@ -1393,6 +1393,14 @@ func TestPromoteGenerator_FinalizeUsesCLI(t *testing.T) {
 }
 
 func TestPromoteGenerator_RollbackJobs(t *testing.T) {
+	// The deploy callbacks declare the contract environment/sha inputs, so the
+	// rollback jobs' with: wiring is emitted under the declared-inputs gating
+	// (#698): an undeclared input is never passed, and a fixture-less config
+	// would emit no with: block at all.
+	dir := t.TempDir()
+	writeHotfixCallbackStub(t, dir, "deploy-app.yaml", "environment", "sha")
+	writeHotfixCallbackStub(t, dir, "deploy-infra.yaml", "environment", "sha")
+
 	cfg := &config.TrunkConfig{
 		TrunkBranch:  "main",
 		Environments: config.EnvNames("dev", "test", "prod"),
@@ -1402,7 +1410,7 @@ func TestPromoteGenerator_RollbackJobs(t *testing.T) {
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, dir)
 	content, err := gen.Generate()
 	require.NoError(t, err)
 

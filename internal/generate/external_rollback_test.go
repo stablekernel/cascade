@@ -32,8 +32,18 @@ func externalRollbackConfig() *config.TrunkConfig {
 // generatedJob renders the promote workflow and returns one job's parsed body.
 func generatedJob(t *testing.T, cfg *config.TrunkConfig, jobName string) map[string]interface{} {
 	t.Helper()
+	return generatedJobFromDir(t, cfg, "", jobName)
+}
 
-	content, err := NewPromoteGenerator(cfg, "").Generate()
+// generatedJobFromDir renders the promote workflow from a generator bound to
+// baseDir and returns one job's parsed body. generatedJob is the empty-baseDir
+// special case for configs whose deploy callbacks are cross-repo or absent from
+// disk; a config whose local callee must be parsed for declared-input gating
+// binds the generator to the directory holding the callback stub.
+func generatedJobFromDir(t *testing.T, cfg *config.TrunkConfig, baseDir, jobName string) map[string]interface{} {
+	t.Helper()
+
+	content, err := NewPromoteGenerator(cfg, baseDir).Generate()
 	require.NoError(t, err)
 
 	var wf struct {
@@ -117,4 +127,82 @@ func TestPromoteGenerator_ExternalRollbackJob_GateIsComplete(t *testing.T) {
 	assert.Contains(t, needs, "preflight", "rollback-cdk reads preflight outputs, so it must need preflight")
 	assert.Contains(t, needs, "deploy-cdk")
 	assert.Contains(t, needs, "deploy-api")
+}
+
+// TestPromoteGenerator_RollbackJob_InputGating mirrors the hotfix deploy lanes'
+// declared-input guard (#696) onto the promote rollback jobs (#698): GitHub
+// Actions rejects a reusable-workflow call that passes an input the callee does
+// not declare, and writeRollbackJobs threaded environment and sha
+// unconditionally. Every with: input is now gated on the callee's declared
+// workflow_call inputs, with the same cross-repo fallback to the standard
+// callback contract (environment/sha/dry_run) the hotfix and orchestrate
+// callers use, so a local callee that declares none of the contract inputs gets
+// no with: block and one that declares only some of them receives those alone.
+func TestPromoteGenerator_RollbackJob_InputGating(t *testing.T) {
+	localDeployConfig := func() *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			Deploys: []config.DeployConfig{
+				{Name: "app", Workflow: ".github/workflows/deploy.yaml"},
+			},
+		}
+	}
+
+	t.Run("environment only", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment")
+		job := generatedJobFromDir(t, localDeployConfig(), dir, "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring environment must receive a with: block")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"],
+			"rollback must thread the promote's target environment")
+		assert.NotContains(t, with, "sha",
+			"rollback must not pass the sha input a callee does not declare")
+		assert.NotContains(t, with, "image_tag",
+			"rollback must not pass the image_tag input a callee does not declare")
+	})
+
+	t.Run("environment and sha", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		job := generatedJobFromDir(t, localDeployConfig(), dir, "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.rollback_sha }}", with["sha"],
+			"rollback must key the re-deploy on the pre-promote rollback SHA")
+		assert.NotContains(t, with, "image_tag",
+			"rollback must not pass the image_tag input a callee does not declare")
+	})
+
+	t.Run("declared image_tag still threads", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "image_tag")
+		job := generatedJobFromDir(t, localDeployConfig(), dir, "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok)
+		assert.Equal(t, "${{ needs.preflight.outputs.changelog_base_sha }}", with["image_tag"],
+			"rollback keeps threading image_tag to a callee that declares it")
+	})
+
+	t.Run("no declared inputs means no with block", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t)
+		job := generatedJobFromDir(t, localDeployConfig(), dir, "rollback-app")
+
+		_, ok := job["with"].(map[string]interface{})
+		assert.False(t, ok,
+			"a callee declaring no inputs must not receive a with: block GitHub would reject at parse")
+	})
+
+	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
+		cfg := localDeployConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		job := generatedJobFromDir(t, cfg, "", "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.rollback_sha }}", with["sha"])
+	})
 }

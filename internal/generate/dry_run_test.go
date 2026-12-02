@@ -13,8 +13,13 @@ import (
 
 // TestPromote_SupportsDryRun_SingleDeploy verifies that a deploy callback with
 // supports_dry_run: true is invoked (not skipped) during a dry-run promote and
-// receives dry_run: ${{ github.event.inputs.dry_run == 'true' }} in its with: block.
+// receives dry_run: ${{ github.event.inputs.dry_run == 'true' }} in its with:
+// block. The callback stub declares dry_run, because the passthrough is emitted
+// for a callee that declares the input (the declared-inputs rule the hotfix
+// lanes follow since #696); supports_dry_run alone controls the job's if: skip
+// guard, not the with: block.
 func TestPromote_SupportsDryRun_SingleDeploy(t *testing.T) {
+	dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run")
 	cfg := &config.TrunkConfig{
 		TrunkBranch:  "main",
 		Environments: config.EnvNames("dev", "prod"),
@@ -27,7 +32,7 @@ func TestPromote_SupportsDryRun_SingleDeploy(t *testing.T) {
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, dir)
 	content, err := gen.Generate()
 	require.NoError(t, err)
 
@@ -56,8 +61,13 @@ func TestPromote_SupportsDryRun_SingleDeploy(t *testing.T) {
 }
 
 // TestPromote_NoSupportsDryRun_SingleDeploy verifies that a deploy callback
-// without supports_dry_run keeps the existing skip behavior (dry_run != 'true').
+// without supports_dry_run keeps the existing skip behavior (dry_run != 'true'
+// guard on the job's if:), and that a callee not declaring dry_run receives no
+// dry_run input: the with: passthrough follows the callee's declared inputs
+// (#698), so an undeclared dry_run is never passed even when the manifest sets
+// supports_dry_run (see TestPromote_DryRunPassthrough_FollowsDeclaredInputs).
 func TestPromote_NoSupportsDryRun_SingleDeploy(t *testing.T) {
+	dir := writeHotfixDeployStub(t, "environment", "sha")
 	cfg := &config.TrunkConfig{
 		TrunkBranch:  "main",
 		Environments: config.EnvNames("dev", "prod"),
@@ -70,7 +80,7 @@ func TestPromote_NoSupportsDryRun_SingleDeploy(t *testing.T) {
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, dir)
 	content, err := gen.Generate()
 	require.NoError(t, err)
 
@@ -79,12 +89,13 @@ func TestPromote_NoSupportsDryRun_SingleDeploy(t *testing.T) {
 		"github.event.inputs.dry_run != 'true' && contains(fromJSON(needs.preflight.outputs.deploys_to_run), 'app')",
 		"non-supports_dry_run deploy must keep the dry_run skip guard")
 
-	// dry_run must NOT appear in the with: block for a non-opting callback.
-	// (Check within the deploy-app job block only to avoid false matches.)
+	// dry_run must NOT appear in the with: block for a callee that does not
+	// declare it. (Check within the deploy-app job block only to avoid false
+	// matches.)
 	jobSection := extractJobSection(t, content, "deploy-app:")
 	assert.NotContains(t, jobSection,
 		"dry_run: ${{",
-		"non-supports_dry_run deploy must not receive dry_run input")
+		"a callee that does not declare dry_run must not receive the dry_run input")
 }
 
 // TestPromote_SupportsDryRun_ProdDeploy verifies the same semantics for the
@@ -142,6 +153,123 @@ func TestPromote_SupportsDryRun_NormalRunUnaffected(t *testing.T) {
 	jobSection := extractJobSection(t, content, "deploy-app:")
 	assert.NotContains(t, jobSection, "dry_run != 'true'",
 		"supports_dry_run deploy if: must not block normal (non-dry-run) runs")
+}
+
+// TestPromote_DryRunPassthrough_FollowsDeclaredInputs guards the dry_run half of
+// #698: the with: dry_run passthrough is emitted based on the callee's declared
+// workflow_call inputs - the same rule the hotfix deploy lanes follow since
+// #696 - not on supports_dry_run, so a promote never passes a dry_run input
+// GitHub would reject at parse. supports_dry_run keeps its own separate role:
+// it decides whether the deploy job is skipped during a dry-run promote (the
+// if: guard), which the tests above pin.
+func TestPromote_DryRunPassthrough_FollowsDeclaredInputs(t *testing.T) {
+	newCfg := func(workflow string, supportsDryRun bool) *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:           "app",
+					Workflow:       workflow,
+					SupportsDryRun: supportsDryRun,
+				},
+			},
+		}
+	}
+
+	t.Run("undeclared dry_run is never passed, even with supports_dry_run", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		content, err := NewPromoteGenerator(newCfg(".github/workflows/deploy.yaml", true), dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobKey := range []string{"deploy-app:", "deploy-app-prod:"} {
+			section := extractJobSection(t, content, jobKey)
+			require.NotEmptyf(t, section, "%s section should be present", jobKey)
+			assert.NotContainsf(t, section, "dry_run: ${{",
+				"%s must not pass the dry_run input a callee does not declare", jobKey)
+		}
+	})
+
+	t.Run("declared dry_run is passed without supports_dry_run", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run")
+		content, err := NewPromoteGenerator(newCfg(".github/workflows/deploy.yaml", false), dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobKey := range []string{"deploy-app:", "deploy-app-prod:"} {
+			section := extractJobSection(t, content, jobKey)
+			require.NotEmptyf(t, section, "%s section should be present", jobKey)
+			assert.Containsf(t, section, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+				"%s must thread the declared dry_run input", jobKey)
+		}
+	})
+
+	t.Run("matrix deploy threads declared dry_run", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run", "region")
+		cfg := newCfg(".github/workflows/deploy.yaml", false)
+		cfg.Deploys[0].Inputs = map[string]interface{}{"region": "eu"}
+		content, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		section := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, section, "deploy-app section should be present")
+		assert.Contains(t, section, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"the matrix deploy path must thread the declared dry_run input")
+	})
+
+	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
+		content, err := NewPromoteGenerator(
+			newCfg("org/satellite/.github/workflows/deploy.yaml@v1", false), "").Generate()
+		require.NoError(t, err)
+
+		section := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, section, "deploy-app section should be present")
+		assert.Contains(t, section, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"a cross-repo callee is assumed to declare the contract inputs")
+	})
+}
+
+// TestPromote_ValidateRequiredInputs_CountsDeclaredDryRunPassthrough mirrors
+// the orchestrate validation/emission agreement (#684) for promote: the dry_run
+// passthrough is emitted for a callee that declares dry_run (#698), so a
+// callee declaring dry_run required: true must pass promote's required-input
+// validation instead of being rejected as unprovidable.
+func TestPromote_ValidateRequiredInputs_CountsDeclaredDryRunPassthrough(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github/workflows"), 0755))
+	deployWorkflow := `
+name: Deploy
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: false
+        type: string
+      sha:
+        required: false
+        type: string
+      dry_run:
+        required: true
+        type: boolean
+`
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, ".github/workflows/deploy.yaml"), []byte(deployWorkflow), 0644))
+
+	cfg := &config.TrunkConfig{
+		TrunkBranch:  "main",
+		Environments: config.EnvNames("dev", "prod"),
+		Deploys: []config.DeployConfig{
+			{Name: "app", Workflow: ".github/workflows/deploy.yaml"},
+		},
+	}
+
+	content, err := NewPromoteGenerator(cfg, dir).Generate()
+	require.NoError(t, err,
+		"a required dry_run on a callee that declares it is satisfied by the passthrough")
+
+	section := extractJobSection(t, content, "deploy-app:")
+	require.NotEmpty(t, section, "deploy-app section should be present")
+	assert.Contains(t, section, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+		"the dry_run passthrough must actually be threaded to the callback")
 }
 
 // TestOrchestrate_SupportsDryRun_WithInputPassthrough verifies that the

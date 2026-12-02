@@ -19,6 +19,31 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** The promote workflow's `rollback-<name>` jobs now gate the
+  `environment` and `sha` inputs they thread to a deploy callback on the
+  callee's declared `workflow_call` inputs, with the standard cross-repo
+  contract (environment/sha) as the fallback for a callee whose workflow cannot
+  be read locally (#698). GitHub rejects a reusable-workflow call that passes an
+  input the callee does not declare, and the rollback jobs previously threaded
+  both unconditionally; a local callee declaring no contract inputs now gets no
+  `with:` block and one declaring only some of them receives those alone - the
+  same rule the promote deploy jobs, the hotfix lanes (#696), and the rollback
+  workflow follow. The shared declared-inputs helper the hotfix generator
+  introduced is now a package-level function both generators call, so no call
+  site carries its own copy.
+
+- **generate:** The promote workflow's `dry_run` pass-through now follows the
+  callee's declared `workflow_call` inputs rather than `supports_dry_run`, so a
+  promote never passes a `dry_run` input GitHub would reject at parse (#698). A
+  deploy callback that declares `dry_run` receives the null-safe boolean
+  passthrough on every deploy path (matrix, single, and prod), including
+  cross-repo callees via the standard contract; `supports_dry_run` keeps its own
+  role of keeping a deploy job running (instead of skipped) during a dry-run
+  promote. Promote's required-input validation counts the passthrough for a
+  callee that declares `dry_run`, mirroring the orchestrate agreement (#684), so
+  a callback declaring `dry_run` required passes generation instead of being
+  rejected as unprovidable while the emitted `with:` block satisfies it.
+
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now invoke the configured deploy workflow instead of printing the deploy they
   stand in for and succeeding (#678). Each deploy is a reusable-workflow call on
