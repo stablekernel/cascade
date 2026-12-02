@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -1286,18 +1287,29 @@ func (g *HotfixGenerator) buildCallbackOutputs(b *config.BuildConfig) []string {
 }
 
 // validateDeployRequiredInputs ports promote's validateRequiredInputs to the
-// hotfix lane (#697): a deploy callback that declares a required input no
-// hotfix lane can supply fails generation with a message naming the deploy
-// and the input, instead of emitting a reusable-workflow dispatch GitHub
-// would reject. The available set is the union across the two lanes:
+// hotfix lanes (#697): a deploy callback that declares a required input a
+// hotfix lane cannot supply fails generation with a message naming the
+// deploy, the input, and the lane, instead of emitting a reusable-workflow
+// dispatch GitHub would reject. writeDeployJobs emits the deploy job and the
+// rollback job for every configured deploy, so both lanes call the callback
+// and a required input must be suppliable on each:
 //   - environment, sha, and dry_run come from the callback contract, which
 //     both lanes thread;
-//   - image_tag and image_digest are supplied by the rollback lane, which
-//     reads the N-1 refs from manifest state in the context job; the deploy
-//     lane threads them only when a depends_on build declares the source
-//     output, but one lane suffices;
 //   - every manifest-declared operator input that threads (a matrix key or a
-//     passthrough) is supplied by both lanes.
+//     passthrough) is serialized into the context job's one-entry matrix and
+//     emitted by both lanes;
+//   - image_tag and image_digest always reach the rollback lane, which reads
+//     the N-1 refs from manifest state in the context job, but reach the
+//     deploy lane only when a depends_on build declares the matching
+//     workflow_call output (image_tag, artifact_id) - without one the deploy
+//     job omits the with: line and a callback requiring the input would fail
+//     that lane's dispatch, so the check refuses with a message naming the
+//     deploy lane and the output it would source the input from.
+//
+// The rollback lane supplies everything the deploy lane does (the shared
+// contract and operator threading) plus the state-sourced image refs, so an
+// input the rollback lane cannot supply is suppliable on no lane at all and
+// fails with the union message.
 //
 // A matrix-context-referencing input value is not suppliable (the synthetic
 // matrix resolves no placeholder), and a cross-repo callback cannot be parsed
@@ -1319,31 +1331,78 @@ func (g *HotfixGenerator) validateDeployRequiredInputs(plans []*hotfixDeployPlan
 		}
 		plan := plans[i]
 
-		// The available list leads with the contract inputs in their emitted
-		// order, then the manifest-declared inputs sorted, so the message
-		// reads like promote's.
-		names := []string{"environment", "sha", "dry_run", "image_tag", "image_digest"}
-		available := make(map[string]bool, len(names)+len(plan.matrixKeys)+len(plan.passthroughKeys))
-		for _, name := range names {
-			available[name] = true
+		// Per-lane suppliable sets. Both lanes thread the callback contract
+		// and every threaded operator input; the image inputs diverge - the
+		// rollback lane always reads them from manifest state, the deploy
+		// lane threads them only from a depends_on build's declared output.
+		threaded := func(name string) bool {
+			for _, k := range plan.matrixKeys {
+				if k == name {
+					return true
+				}
+			}
+			for _, k := range plan.passthroughKeys {
+				if k == name {
+					return true
+				}
+			}
+			return false
 		}
+		rollbackSupplies := func(name string) bool {
+			switch name {
+			case "environment", "sha", "dry_run", "image_tag", "image_digest":
+				return true
+			}
+			return threaded(name)
+		}
+		deploySupplies := func(name string) bool {
+			switch name {
+			case "environment", "sha", "dry_run":
+				return true
+			case "image_tag":
+				return plan.imageTagBuild != ""
+			case "image_digest":
+				return plan.imageDigestBuild != ""
+			}
+			return threaded(name)
+		}
+
+		// The available list leads with the contract inputs in their emitted
+		// order, then the manifest-declared inputs sorted, so the union
+		// message reads like promote's.
+		names := []string{"environment", "sha", "dry_run", "image_tag", "image_digest"}
 		extra := make([]string, 0, len(plan.matrixKeys)+len(plan.passthroughKeys))
 		extra = append(extra, plan.matrixKeys...)
 		extra = append(extra, plan.passthroughKeys...)
 		sort.Strings(extra)
 		for _, name := range extra {
-			if !available[name] {
+			if !slices.Contains(names, name) {
 				names = append(names, name)
-				available[name] = true
 			}
 		}
 
 		for _, req := range required {
-			if !available[req] {
+			if rollbackSupplies(req) && deploySupplies(req) {
+				continue
+			}
+			if !rollbackSupplies(req) {
+				// The rollback lane supplies everything the deploy lane does,
+				// so this input is suppliable on no lane at all.
 				errs = append(errs, fmt.Sprintf(
 					"deploy-%s requires input '%s' but it cannot be provided in the hotfix workflow (available: %s)",
 					d.Name, req, strings.Join(names, ", ")))
+				continue
 			}
+			// Only the deploy lane starves it. Today that is exactly a
+			// required image input with no depends_on build declaring the
+			// matching output; say where the deploy lane would source it.
+			source, n1 := "image_tag", "tag"
+			if req == "image_digest" {
+				source, n1 = "artifact_id", "digest"
+			}
+			errs = append(errs, fmt.Sprintf(
+				"deploy-%s requires input '%s' but the hotfix deploy lane cannot supply it (the deploy lane threads it only from a depends_on build's declared %s output; the rollback lane reads the N-1 %s from manifest state)",
+				d.Name, req, source, n1))
 		}
 	}
 	if len(errs) > 0 {

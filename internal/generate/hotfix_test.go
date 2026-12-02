@@ -1422,11 +1422,46 @@ func TestHotfixGenerator_DeployRequiredInputCheck(t *testing.T) {
 			"a required input the manifest passes under env_inputs: is supplied by the matrix and must generate")
 	})
 
-	t.Run("required image inputs pass via the rollback lane's state source", func(t *testing.T) {
-		// No depends_on build declares the outputs, so the deploy lane has no
-		// source, but the rollback lane reads both refs from manifest state,
-		// so the inputs count as supplied and generation must not fail.
+	t.Run("required image inputs fail on the deploy lane with no producing build", func(t *testing.T) {
+		// No depends_on build declares the image_tag / artifact_id outputs,
+		// so the deploy lane has no source for either input and omits the
+		// with: lines. The rollback lane still reads both refs from manifest
+		// state, but that is not enough: both lanes call the callback, so a
+		// required input must be suppliable on each, and the deploy lane's
+		// dispatch would fail - generation must refuse and name the lane.
 		dir := writeHotfixBuildStub(t, "environment", "sha")
+		writeHotfixDeployStubRequiredIn(t, dir, map[string]bool{
+			"environment":  true,
+			"image_tag":    true,
+			"image_digest": true,
+		})
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"the rollback lane's manifest-state reads do not help the deploy lane: a required image input with no depends_on build declaring the output must fail generation")
+		assert.Contains(t, err.Error(),
+			"deploy-service requires input 'image_tag' but the hotfix deploy lane cannot supply it",
+			"the error must name the deploy, the input, and the lane that cannot supply it")
+		assert.Contains(t, err.Error(),
+			"depends_on build's declared image_tag output",
+			"the error must say where the deploy lane sources image_tag")
+		assert.Contains(t, err.Error(),
+			"deploy-service requires input 'image_digest' but the hotfix deploy lane cannot supply it",
+			"the digest divergence must be reported too")
+		assert.Contains(t, err.Error(),
+			"depends_on build's declared artifact_id output",
+			"the error must say where the deploy lane sources image_digest")
+		assert.Contains(t, err.Error(), "required input validation failed",
+			"the error keeps promote's validation-failed framing")
+	})
+
+	t.Run("required image inputs pass when a depends_on build outputs them", func(t *testing.T) {
+		// The depends_on build declares the image_tag / artifact_id outputs,
+		// so the deploy lane threads both from the build job's outputs while
+		// the rollback lane keeps its manifest-state source: every lane that
+		// calls the callback supplies the inputs, so generation succeeds.
+		dir := writeHotfixBuildStubOutputs(t, []string{"environment", "sha"}, []string{"image_tag", "artifact_id"})
 		writeHotfixDeployStubRequiredIn(t, dir, map[string]bool{
 			"environment":  true,
 			"image_tag":    true,
@@ -1436,12 +1471,18 @@ func TestHotfixGenerator_DeployRequiredInputCheck(t *testing.T) {
 		cfg.Deploys[0].DependsOn = []string{"app"}
 		content, err := NewHotfixGenerator(cfg, dir).Generate()
 		require.NoError(t, err,
-			"image_tag/image_digest are supplied by the rollback lane's manifest-state reads and must not fail generation")
+			"with a depends_on build declaring the outputs, both hotfix lanes supply the required image inputs and generation must succeed")
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      image_tag: ${{ needs.build-app.outputs.image_tag }}",
+			"the deploy lane is the lane that was starving image_tag; it must now thread the build's output")
+		assert.Contains(t, deploy, "      image_digest: ${{ needs.build-app.outputs.artifact_id }}",
+			"the deploy lane must thread the build's artifact_id as image_digest")
 		rollback := jobBlock(t, content, "rollback-service")
 		assert.Contains(t, rollback, "      image_tag: ${{ needs.context.outputs.rollback_image_tag }}",
-			"the rollback lane is the lane that supplies the required image_tag")
+			"the rollback lane keeps its manifest-state source for image_tag")
 		assert.Contains(t, rollback, "      image_digest: ${{ needs.context.outputs.rollback_image_digest }}",
-			"the rollback lane is the lane that supplies the required image_digest")
+			"the rollback lane keeps its manifest-state source for image_digest")
 	})
 
 	t.Run("required contract inputs pass", func(t *testing.T) {

@@ -119,9 +119,15 @@ A `Migration` section is added to any release that bumps `schema_version`.
   them for the run-time target environment. Every line stays gated on the
   inputs the callee declares, so a deploy declaring none of the new surface
   generates byte-identical output. A deploy callback that declares a required
-  input no hotfix lane can supply now fails `cascade generate-workflow` with
-  an error naming the deploy and the input - the hotfix port of promote's
-  required-input validation.
+  input a hotfix lane cannot supply now fails `cascade generate-workflow` -
+  the hotfix port of promote's required-input validation, evaluated per lane
+  (the deploy job and the rollback job both call the callback, so a required
+  input must be suppliable on each): `image_tag`/`image_digest` count as
+  supplied on the deploy lane only when a `depends_on` build declares the
+  matching output (`image_tag`, `artifact_id`), so a required image input with
+  no producing build fails with an error naming the deploy, the input, and
+  the deploy lane - the rollback lane's manifest-state reads alone do not
+  satisfy it.
 
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now invoke the configured deploy workflow instead of printing the deploy they
