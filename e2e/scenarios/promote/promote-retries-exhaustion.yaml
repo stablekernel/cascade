@@ -1,0 +1,287 @@
+name: "Promote retries exhaust per environment and only then trigger rollback"
+description: |
+  Exercises the promote retry fan-out (#626) end to end at its observable
+  boundaries. app declares manifest inputs plus retries: 1, so the generated
+  promote replaces app's matrix with one job per promotion target
+  (deploy-app-to-test, deploy-app-to-prod), each with its own one-shim ladder;
+  infra declares neither, so it keeps today's single retry-free job. The app
+  callback always fails once a marker file is present on the promoted SHA and
+  the deploy targets test, so the dev-to-test promote exhausts app's test
+  chain and the run concludes in failure with the asymmetric deploy outcome
+  (infra deployed, app failed) that is the sole trigger for
+  rollback-on-failure.
+
+  What is asserted, and at which boundary, is stated honestly:
+
+  1. Emitted (step 1): the fan-out jobs, their contains() gates on preflight's
+     deploy_app_envs output, the per-environment with: reads, the shim gates
+     chained on their predecessor, and every result sink's effective-result
+     wiring (the rollback gate's exhaustion clauses, DEPLOY_RESULT_APP as one
+     three-way aggregate, the retry-free infra deploy keeping today's bare
+     forms).
+
+  2. Executing (final step): the app callback body genuinely ran and failed
+     (expect_log proves the body, not just a job object), the promote
+     concludes in failure, and finalize holds the test env pointer at the SHA
+     test held before the promote (DEPLOY_RESULT_APP's 'failure' aggregate
+     drives the same finalize gate the per-job result always did).
+
+  3. NOT asserted, and why: the rollback job's own execution, and the retry
+     shim's, are not observable here. act v0.2.99 skips every later stage
+     after a failed reusable-workflow job, so rollback-infra (a uses: job
+     needing the failed deploy) never runs in this harness; its trigger
+     boundary — the run failing with infra deployed and app exhausted — is
+     what the final step asserts instead. And fail-then-rescue (a first
+     attempt failing, the shim re-running and succeeding) cannot be expressed
+     by this harness at all, for the structural reasons 73-deploy-retries.yaml
+     documents: each shim is a separate job with its own workspace (no local
+     marker counting), no artifact server (no cross-job state), and identical
+     with: inputs (no self-discrimination). The rescue path is therefore
+     pinned as unit tests (internal/generate/promote_retry_test.go) and the
+     parse-level acceptance of the fan-out by the actionlint feature matrix
+     (case promote_per_env_retries), not here.
+
+config:
+  trunk_branch: main
+  environments: [dev, test, prod]
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+  deploys:
+    # infra is a reusable workflow that always succeeds and declares no
+    # manifest inputs and no retries, so the generated promote keeps today's
+    # single retry-free deploy job for it (the mixed-manifest coexistence).
+    - name: infra
+      workflow: .github/workflows/deploy-infra.yaml
+      triggers: ["**"]
+    # app declares inputs plus retries: 1, so promote fans it out to one job
+    # per promotion target with a one-shim ladder each. It fails its deploy
+    # when the marker file is present on the promoted SHA and the target is
+    # test, which exhausts the test chain on the second promote.
+    - name: app
+      workflow: .github/workflows/deploy-app.yaml
+      triggers: ["**"]
+      retries: 1
+      inputs:
+        message: "deploying via promote"
+      env_inputs:
+        prod:
+          message: "deploying via promote to prod"
+
+steps:
+  - name: "Commit app source and custom deploy workflows"
+    action: commit
+    commit:
+      message: "feat: add app source and deploy callbacks"
+      files:
+        src/app.go: |
+          package main
+
+          func main() {}
+        # infra deploy: always succeeds. Declares the environment/sha inputs
+        # the generated promote workflow threads. Its inner job is named
+        # infradeploy so act keys it distinctly from the app deploy and from
+        # build-app.
+        .github/workflows/deploy-infra.yaml: |
+          name: deploy-infra
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+          jobs:
+            infradeploy:
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo "infra deployed env=${{ inputs.environment }} sha=${{ inputs.sha }}"
+        # app deploy: probes the marker from the public repo at the promoted
+        # SHA over the internal gitea alias (no checkout step, no auth), and
+        # fails when the marker is present at that SHA and the target is
+        # test. The marker is committed after the first promote, so the first
+        # promote to test (SHA without the marker) succeeds and the second
+        # (SHA with the marker) fails. The environment guard keeps the
+        # orchestrate deploys (which target dev) green even after the marker
+        # SHA exists. Declares the message input the manifest wires, plus the
+        # callback contract's environment/sha. Its inner job is named
+        # appdeploy so act keys it distinctly.
+        .github/workflows/deploy-app.yaml: |
+          name: deploy-app
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                message:
+                  required: false
+                  type: string
+          jobs:
+            appdeploy:
+              runs-on: ubuntu-latest
+              steps:
+                - name: Fail when marker present for a test deploy
+                  env:
+                    DEPLOY_ENV: ${{ inputs.environment }}
+                    DEPLOY_SHA: ${{ inputs.sha }}
+                  run: |
+                    set -eu
+                    # No actions/checkout: act resolves a reusable callback's
+                    # actions/checkout by cloning the action from the per-scenario
+                    # gitea, which rejects the unauthenticated clone. Instead probe
+                    # the marker straight from the public repo at the promoted SHA
+                    # over the internal gitea alias, which needs no auth.
+                    git clone --quiet --no-checkout "http://gitea:3000/${GITHUB_REPOSITORY}.git" /tmp/markerchk
+                    git -C /tmp/markerchk fetch --quiet origin "$DEPLOY_SHA"
+                    if [ "$DEPLOY_ENV" = "test" ] && git -C /tmp/markerchk cat-file -e "$DEPLOY_SHA:deploy/fail-marker" 2>/dev/null; then
+                      echo "cascade-e2e-retry-probe: marker present at $DEPLOY_SHA and target is test: deploy-app failing on purpose"
+                      exit 1
+                    fi
+                    echo "cascade-e2e-retry-probe: app deployed env=$DEPLOY_ENV sha=$DEPLOY_SHA message=${{ inputs.message }}"
+    expect:
+      workflow_files:
+        - path: ".github/workflows/promote.yaml"
+          contains:
+            # The fan-out: one job per promotion target (test and prod, never
+            # dev), replacing app's matrix. The -to- infix keeps the prod leg
+            # distinct from the pre-existing deploy-app-prod job.
+            - "deploy-app-to-test:"
+            - "deploy-app-to-prod:"
+            - "deploy-app-prod:"
+            # Each job runs only when the promotion includes its environment.
+            - "if: ${{ github.event.inputs.dry_run != 'true' && contains(fromJSON(needs.preflight.outputs.deploy_app_envs), 'test') }}"
+            - "if: ${{ github.event.inputs.dry_run != 'true' && contains(fromJSON(needs.preflight.outputs.deploy_app_envs), 'prod') }}"
+            # Preflight surfaces the fan-out contract: the envs list and each
+            # target's resolved-input JSON, and no matrix.
+            - "deploy_app_envs: ${{ steps.build-matrices.outputs.deploy_app_envs }}"
+            - "deploy_app_inputs_test: ${{ steps.build-matrices.outputs.deploy_app_inputs_test }}"
+            - "deploy_app_inputs_prod: ${{ steps.build-matrices.outputs.deploy_app_inputs_prod }}"
+            # The with: block reads the per-environment resolved inputs.
+            - "message: ${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_test).message }}"
+            - "message: ${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_prod).message }}"
+            # The one-shim ladder per environment, gated on its predecessor
+            # failing, with the !cancelled() status function so GitHub's
+            # implicit needs-success gate cannot skip the shim exactly when
+            # its predecessor failed.
+            - "deploy-app-to-test-retry-1:"
+            - "if: ${{ !cancelled() && needs.deploy-app-to-test.result == 'failure' }}"
+            - "if: ${{ !cancelled() && needs.deploy-app-to-prod.result == 'failure' }}"
+            - "needs: [preflight, deploy-app-to-test]"
+            # The retry-free infra deploy keeps today's single job and bare
+            # sinks (the mixed-manifest boundary).
+            - "deploy-infra:"
+            - "DEPLOY_RESULT_INFRA: ${{ needs.deploy-infra.result }}"
+            # app's aggregate: failure when any chain exhausted, success when
+            # any environment succeeded, else skipped. The all-skipped case
+            # must stay 'skipped' for the finalize gate.
+            - "DEPLOY_RESULT_APP: ${{ ((contains(fromJSON('[\"failure\", \"cancelled\"]'), needs.deploy-app-to-test.result) && !(needs.deploy-app-to-test-retry-1.result == 'success')) || (contains(fromJSON('[\"failure\", \"cancelled\"]'), needs.deploy-app-to-prod.result) && !(needs.deploy-app-to-prod-retry-1.result == 'success'))) && 'failure' || (needs.deploy-app-to-test.result == 'success' || needs.deploy-app-to-test-retry-1.result == 'success' || needs.deploy-app-to-prod.result == 'success' || needs.deploy-app-to-prod-retry-1.result == 'success') && 'success' || 'skipped' }}"
+            # The rollback gate fires only when some environment's chain is
+            # exhausted, never when a retry rescued it; the trigger clauses
+            # carry the rescue exemption.
+            - "(needs.deploy-app-to-test.result == 'failure' && !(needs.deploy-app-to-test-retry-1.result == 'success'))"
+            - "(needs.deploy-app-prod.result == 'failure' && !(needs.deploy-app-prod-retry-1.result == 'success'))"
+            # needs:/if: agreement: the aggregate readers list every chain,
+            # in manifest order (infra first, then app, then the prod jobs).
+            - "needs: [preflight, promote, deploy-infra, deploy-app-to-test, deploy-app-to-test-retry-1, deploy-app-to-prod, deploy-app-to-prod-retry-1, deploy-infra-prod, deploy-app-prod, deploy-app-prod-retry-1]"
+          not_contains:
+            # retries: 1 emits exactly one shim per environment.
+            - "deploy-app-to-test-retry-2:"
+            # The matrix is gone for the retried deploy, and no per-env job
+            # may target the first environment (never a promotion target).
+            - "deploy_app_matrix"
+            - "deploy-app-to-dev"
+            # The retry-free infra deploy gains no ladder.
+            - "deploy-infra-retry-"
+
+  - name: "Orchestrate the clean commit into dev"
+    action: orchestrate
+    expect:
+      state:
+        dev:
+          sha: commit1
+      # The orchestrate deploys target dev, so the marker guard does not fire.
+      jobs:
+        infradeploy: success
+        appdeploy: success
+
+  - name: "First promote dev to test succeeds and populates test state"
+    action: promote
+    promote:
+      mode: cascade
+      target: test
+    expect:
+      state:
+        test:
+          sha: commit1
+      jobs:
+        preflight: success
+        promote: success
+        # act keys reusable deploys by their inner job name (infradeploy /
+        # appdeploy), not the caller job id (deploy-infra, deploy-app-to-test).
+        infradeploy: success
+        appdeploy: success
+
+  - name: "Commit the fail marker so the next app deploy fails"
+    action: commit
+    commit:
+      message: "chore: arm deploy-app failure marker"
+      files:
+        deploy/fail-marker: |
+          fail the app deploy on the next promote
+
+  - name: "Orchestrate the marker commit into dev"
+    action: orchestrate
+    expect:
+      state:
+        dev:
+          sha: commit2
+      # The orchestrate deploys target dev, so the marker guard does not fire
+      # and both deploys stay green even though the marker now exists on HEAD.
+      jobs:
+        infradeploy: success
+        appdeploy: success
+
+  - name: "Promote with retries: app's test chain exhausts, run fails, test pointer held"
+    action: promote
+    promote:
+      mode: cascade
+      target: test
+      rollback_on_failure: true
+      expect_failure: true
+      # Re-read state after the failed run so the assertion below observes
+      # what finalize actually committed (finalize runs under always()).
+      sync_state_on_failure: true
+    expect:
+      jobs:
+        preflight: success
+        promote: success
+        # The asymmetric deploy outcome is the rollback trigger: infra
+        # succeeded, app's test chain exhausted (base failed, and the single
+        # retry re-invoked the same callback against the same marker and
+        # failed again — act collapses all of app's invocations onto the one
+        # inner job key, so the exhaustion is observed as appdeploy's
+        # failure). With rollback_on_failure=true and a non-empty preflight
+        # rollback_sha, the generated rollback-infra job re-deploys infra at
+        # the SHA test held before this promote on real GitHub; act skips
+        # every later stage after a failed reusable-workflow job, so the
+        # rollback is asserted through its trigger boundary here (see the
+        # description).
+        infradeploy: success
+        appdeploy: failure
+      # Proves the callback BODY executed, not merely that a job object
+      # exists.
+      expect_log: "cascade-e2e-retry-probe: marker present"
+      state:
+        # The env pointer must NOT advance to commit2: app's test chain
+        # exhausted, so DEPLOY_RESULT_APP reports 'failure' and finalize
+        # holds the pointer at commit1 (the sha test held before this
+        # promote), exactly as a plain failed deploy always did.
+        test:
+          sha: commit1
