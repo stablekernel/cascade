@@ -176,14 +176,22 @@ func TestPromoteGenerator_RollbackJob_InputGating(t *testing.T) {
 			"rollback must not pass the image_tag input a callee does not declare")
 	})
 
-	t.Run("declared image_tag still threads", func(t *testing.T) {
+	t.Run("declared image_tag is not threaded on rollback", func(t *testing.T) {
+		// On the deploy paths image_tag carries the promoted artifact's
+		// version (preflight's source_image_tag). Preflight resolves no image
+		// tag for the rollback target: rollback_sha and changelog_base_sha are
+		// both the target env's pre-promote commit SHA, not an artifact tag.
+		// Threading either as image_tag would hand the callee a SHA where it
+		// declared a tag, so the declared input is left out entirely and the
+		// rollback redeploys by sha alone.
 		dir := writeHotfixDeployStub(t, "environment", "sha", "image_tag")
 		job := generatedJobFromDir(t, localDeployConfig(), dir, "rollback-app")
 
 		with, ok := job["with"].(map[string]interface{})
-		require.True(t, ok)
-		assert.Equal(t, "${{ needs.preflight.outputs.changelog_base_sha }}", with["image_tag"],
-			"rollback keeps threading image_tag to a callee that declares it")
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ needs.preflight.outputs.rollback_sha }}", with["sha"])
+		assert.NotContains(t, with, "image_tag",
+			"rollback has no preflight-resolved image tag to thread; a commit SHA is not a tag")
 	})
 
 	t.Run("no declared inputs means no with block", func(t *testing.T) {

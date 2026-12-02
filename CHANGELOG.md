@@ -19,6 +19,16 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** The promote workflow's rollback jobs no longer thread
+  `image_tag` to a deploy callback that declares it (#698). The value they
+  threaded was preflight's `changelog_base_sha` - the target environment's
+  pre-promote commit SHA - which is not an image tag; on the deploy paths
+  `image_tag` carries the promoted artifact's version (preflight's
+  `source_image_tag`). Preflight resolves no image tag for the rollback target,
+  so a declared `image_tag` is now left out of the rollback `with:` block and
+  the rollback redeploys by `sha` alone. Threading the rollback target's real
+  image tag needs a new preflight output and remains follow-up work.
+
 - **generate:** The promote workflow's `rollback-<name>` jobs now gate the
   `environment` and `sha` inputs they thread to a deploy callback on the
   callee's declared `workflow_call` inputs, with the standard cross-repo

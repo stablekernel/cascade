@@ -1075,14 +1075,7 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 		fmt.Fprintf(sb, "      (%s)\n", anyFailure)
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		// image_tag keeps its own declared-input gate: deployHasInput reads the
-		// same locally parsed callee the helper would, without widening the
-		// cross-repo fallback onto an input the contract does not carry.
-		var rollbackExtra []string
-		if g.deployHasInput(d.Name, "image_tag") {
-			rollbackExtra = append(rollbackExtra, "      image_tag: ${{ needs.preflight.outputs.changelog_base_sha }}")
-		}
-		g.writeRollbackWith(sb, d.Workflow, d.Inputs, rollbackExtra)
+		g.writeRollbackWith(sb, d.Workflow, d.Inputs)
 		writeSecretsBlock(sb, d.Secrets)
 	}
 
@@ -1102,10 +1095,9 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 			fmt.Fprintf(sb, "      (%s)\n", anyFailure)
 			writeCallbackPermissions(sb, "    ", d.Permissions)
 			fmt.Fprintf(sb, "    uses: %s\n", g.resolveExternalWorkflow(ext, d.Workflow))
-			// An external-block deploy carries no manifest inputs, and no
-			// image_tag is threaded on this path; the with: block is the gated
-			// contract pair alone.
-			g.writeRollbackWith(sb, d.Workflow, nil, nil)
+			// An external-block deploy carries no manifest inputs; the with:
+			// block is the gated contract pair alone.
+			g.writeRollbackWith(sb, d.Workflow, nil)
 			writeSecretsBlock(sb, d.Secrets)
 		}
 	}
@@ -1119,9 +1111,14 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 // rollback lanes follow since #696. GitHub rejects a reusable-workflow call
 // that passes an input the callee does not declare, so a callee declaring no
 // contract inputs gets no with: block rather than a call that fails at parse.
-// extraLines carry additional already-gated input lines (image_tag) appended
-// after the pair.
-func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}, extraLines []string) {
+//
+// image_tag is deliberately not threaded, including for a callee that declares
+// it: on the deploy paths image_tag carries the promoted artifact's version
+// (preflight's source_image_tag), but preflight resolves no image tag for the
+// rollback target - rollback_sha is the target env's pre-promote commit SHA,
+// not an artifact tag - so there is no honest value to pass. The rollback
+// redeploys by sha alone.
+func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}) {
 	declared := g.declaredDeployInputs(workflow, operatorInputs)
 	var withLines []string
 	if declared["environment"] {
@@ -1130,7 +1127,6 @@ func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow strin
 	if declared["sha"] {
 		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.rollback_sha }}")
 	}
-	withLines = append(withLines, extraLines...)
 	if len(withLines) == 0 {
 		return
 	}
