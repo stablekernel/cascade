@@ -84,6 +84,26 @@ A `Migration` section is added to any release that bumps `schema_version`.
   now enforced.
 
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
+  now thread the full deploy input surface to the configured deploy callback
+  instead of only the `environment`/`sha`/`dry_run` contract (#697). Operator
+  inputs (`inputs:`/`env_inputs:`) ride a one-entry matrix the context job
+  resolves at run time for the target environment (promote's
+  `DEFAULT_INPUTS`/`ENV_INPUTS` payload routed through step `env:`, with
+  `${{ state.* }}` references resolved at generation time as promote resolves
+  them and passthrough expressions such as `${{ vars.x }}` emitted verbatim);
+  the deploy lane threads `image_tag`/`image_digest` from the `depends_on`
+  builds' declared `workflow_call` outputs (`image_tag` and `artifact_id`);
+  and the rollback lane threads the N-1 refs the context job reads from
+  manifest state alongside the rollback SHA (`rollback_image_tag` from the
+  environment's recorded version, `rollback_image_digest` from the first
+  non-empty build `artifact_id`). Every line stays gated on the inputs the
+  callee declares, so a deploy declaring none of the new surface generates
+  byte-identical output. A deploy callback that declares a required input no
+  hotfix lane can supply now fails `cascade generate-workflow` with an error
+  naming the deploy and the input - the hotfix port of promote's
+  required-input validation.
+
+- **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now invoke the configured deploy workflow instead of printing the deploy they
   stand in for and succeeding (#678). Each deploy is a reusable-workflow call on
   the merged hotfix commit; each rollback re-invokes the same callback keyed on
