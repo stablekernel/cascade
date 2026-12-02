@@ -351,7 +351,7 @@ ci:
 | `env_inputs` | emitted | map | {} | Per-environment input overrides. |
 | `run_policy` | emitted | string | `default` | Execution policy. See [Policy fields](#policy-fields). |
 | `on_failure` | emitted | string | `abort` | Failure handling. See [Policy fields](#policy-fields). |
-| `retries` | emitted | int | 0 | Retry attempts (0-3). Trunk runs only. See [Policy fields](#policy-fields). |
+| `retries` | emitted | int | 0 | Retry attempts (0-3). Trunk runs and promotions. See [Policy fields](#policy-fields). |
 
 ## builds
 
@@ -497,9 +497,9 @@ ci:
 | `rollout` | partial | object | No | Deploy rollout strategy. See [rollout](#rollout). |
 | `state_tags` | emitted (behavior) | list | No | State-capture tags recorded for this deploy. |
 | `auto_commits` | emitted (behavior) | bool | No | Captures the advanced HEAD sha, as for builds. |
-| `run_policy` | emitted | string | No | Execution policy. |
-| `on_failure` | emitted | string | No | Failure handling. |
-| `retries` | emitted | int | No | Retry attempts (0-3). |
+| `run_policy` | emitted | string | No | Execution policy. Trunk runs only. |
+| `on_failure` | emitted | string | No | Failure handling. Trunk runs only. |
+| `retries` | emitted | int | No | Retry attempts (0-3). Trunk runs and promotions. See [Policy fields](#policy-fields). |
 | `artifact_upload` | emitted | object | No | GitHub Actions artifact passthrough between jobs in one orchestrate run, as for builds (`upload`/`downloads`). |
 | `runs_on` | validated-only | object | No | Parsed and validated, never emitted. |
 | `concurrency` | validated-only | object | No | Parsed and validated, never emitted. |
@@ -1069,12 +1069,26 @@ versioning](/cascade/reference/versioning/#per-component-versioning).
 
 `run_policy`, `on_failure`, and `retries` apply to `validate`, each `builds` entry, and each `deploys` entry.
 
-:::caution[Trunk runs only]
-These three fields shape `orchestrate.yaml`, the workflow that runs on a trunk merge. They are **not** emitted into `promote.yaml`, so a promotion runs each deploy once, with no retry and no `on_failure` handling.
+`retries` applies to both trunk runs and promotions: a failed deploy callback is retried up to N times, each retry a separate job that re-invokes the same reusable workflow, and the chain stops at the first attempt that succeeds. A callback that fails and is then rescued by a retry counts as a success — the run stays green, the deploy is recorded in state, and a promotion's rollback does not fire for it.
 
-`retries` is deliberately not emitted into `promote.yaml`. A promote deploy that declares `inputs` compiles to a matrix job fanned across environments, and a matrix job reports one aggregate result: `failure` if any environment failed. A retry gated on that aggregate would re-invoke the callback for **every** environment, redeploying the ones that already succeeded, and GitHub Actions offers no way for a calling workflow to re-run only the failed legs of a dependency's matrix. Retrying a healthy production environment because an unrelated environment failed is worse than not retrying, so a promote-side retry needs a design that retries per environment. Track it in [issue #626](https://github.com/stablekernel/cascade/issues/626).
+:::caution[`run_policy` and `on_failure` shape trunk runs only]
+`run_policy` and `on_failure` shape `orchestrate.yaml`, the workflow that runs on a trunk merge. They are **not** emitted into `promote.yaml`:
 
-To make a promotion resilient to a transient failure, handle the retry inside the reusable workflow the deploy points at, where it can be scoped to the one environment that failed.
+- `on_failure` supports only `abort` (see below), and a promotion already behaves exactly that way: a deploy failure fails the run and, with `rollback_on_failure`, reverts the deploys that succeeded.
+- `run_policy` gates a callback on its dependencies' results, and a promote deploy has no dependency graph to bind the policy to. A promotion dispatches each in-scope deploy for the promotion's environments; the `force` dispatch input is promote's continue-past-failure control.
+:::
+
+:::note[How retries works in a promotion]
+A promote deploy that declares `inputs` compiles to one job per environment it can be promoted into — every declared environment except the first, which is the promotion source — named `deploy-<name>-to-<env>`. Each job runs only when the promotion includes its environment, and each carries its own retry ladder, so a retry re-invokes the callback for **only the one environment whose attempt failed**. A deploy without declared inputs, and the prod deployment job, are already single-environment and carry plain ladders.
+
+This per-environment shape is what makes caller-side retries sound: a matrix job reports one aggregate result (`failure` if any environment failed), and GitHub Actions offers no way for a calling workflow to re-run only the failed legs of a dependency's matrix, so a retry gated on that aggregate would redeploy the environments that already succeeded.
+
+Every result the promote workflow consumes is judged on the effective result across environments and attempts: the rollback gate fires only when some environment's ladder is exhausted, `DEPLOY_RESULT_<NAME>` reports a single aggregate (`failure` when any ladder is exhausted, `success` when any environment succeeded, `skipped` when nothing ran) that `cascade promote finalize` reads to decide whether the environment pointer advances, and the GitHub Deployments status reflects each ladder's effective result.
+
+Two consequences of the fan-out, stated plainly:
+
+- The per-environment jobs are separate jobs, not matrix legs, so a deploy's [`rollout`](#rollout) settings (`fail_fast`, `max_parallel`) do not apply while `retries` fans it out. A retry-free deploy keeps the matrix form and its `rollout` handling unchanged.
+- A promotion's publish marker (the prerelease → release advance) is a metadata step, not a deployable environment, so it runs no per-environment deploy legs.
 :::
 
 | `run_policy` | Behavior |

@@ -17,6 +17,30 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ## [Unreleased]
 
+### Added
+
+- **generate:** `retries` now applies to promote deploys (#626). A promote
+  deploy that declares `inputs` and `retries` replaces its matrix with one job
+  per promotion target (`deploy-<name>-to-<env>`, every declared environment
+  except the first), each gated on preflight's new `deploy_<name>_envs` output
+  and each reading its resolved inputs from the new
+  `deploy_<name>_inputs_<env>` outputs, so a retry re-invokes the callback for
+  only the environment whose attempt failed. A promote deploy without declared
+  inputs, and the prod deployment job, are already single-environment and get
+  plain retry ladders, emitted through the same shared shim writer the
+  orchestrate generator uses. Every promote result sink now judges the
+  effective result across environments and attempts: the rollback gate fires
+  only when some environment's ladder is exhausted (never when a retry rescued
+  it), `DEPLOY_RESULT_<NAME>` stays a single aggregate value
+  (`failure`/`success`/`skipped`) that drives `cascade promote finalize`'s
+  pointer gate exactly as the per-job result did, and the GitHub Deployments
+  status reflects each ladder's effective result. Manifests that do not use
+  `retries` keep byte-identical promote output, including the matrix form and
+  its `rollout` handling (`fail_fast`/`max_parallel` do not apply to a deploy
+  while `retries` fans it out). `run_policy` and `on_failure` remain
+  orchestrate-only: promote has no dependency skips to bind `run_policy` to,
+  and the `force` dispatch input is promote's continue-past-failure control.
+
 ### Fixed
 
 - **generate:** The promote workflow's rollback jobs no longer thread
