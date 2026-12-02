@@ -46,6 +46,15 @@ func generatedJobFromDir(t *testing.T, cfg *config.TrunkConfig, baseDir, jobName
 	content, err := NewPromoteGenerator(cfg, baseDir).Generate()
 	require.NoError(t, err)
 
+	return generatedJobFromContent(t, content, jobName)
+}
+
+// generatedJobFromContent parses an already-rendered workflow document and
+// returns one job's parsed body, the single extraction shared by every
+// job-lookup helper in this suite.
+func generatedJobFromContent(t *testing.T, content, jobName string) map[string]interface{} {
+	t.Helper()
+
 	var wf struct {
 		Jobs map[string]map[string]interface{} `yaml:"jobs"`
 	}

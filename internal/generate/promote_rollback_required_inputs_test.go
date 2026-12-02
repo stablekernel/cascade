@@ -6,7 +6,6 @@ import (
 	"github.com/stablekernel/cascade/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v3"
 )
 
 // writePromoteDeployStubRequired writes a reusable deploy-callback workflow
@@ -152,19 +151,4 @@ func TestPromoteGenerator_RollbackRejectsRequiredImageInputs(t *testing.T) {
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.NotContains(t, with, "image_tag")
 	})
-}
-
-// generatedJobFromContent parses an already-rendered workflow document and
-// returns one job's body, the content-level counterpart of generatedJobFromDir.
-func generatedJobFromContent(t *testing.T, content, jobName string) map[string]interface{} {
-	t.Helper()
-
-	var wf struct {
-		Jobs map[string]map[string]interface{} `yaml:"jobs"`
-	}
-	require.NoError(t, yaml.Unmarshal([]byte(content), &wf), "generated promote workflow must be valid YAML")
-
-	job, ok := wf.Jobs[jobName]
-	require.True(t, ok, "generated promote workflow has no %q job (jobs: %v)", jobName, jobKeys(wf.Jobs))
-	return job
 }
