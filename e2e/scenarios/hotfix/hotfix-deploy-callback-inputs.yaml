@@ -1,0 +1,223 @@
+name: "Hotfix Deploy Callback Inputs"
+description: |
+  Verifies, as a runtime outcome, that the merged-hotfix deploy stage threads
+  the full deploy-input surface through to the deploy callback: the
+  run-time-resolved target environment, an operator-authored input the
+  manifest declares under the deploy's `inputs:` with an `env_inputs:`
+  override keyed on the resolved target environment, and the image_tag the
+  depends_on build callback emitted.
+
+  The deploy callback declares `environment`, `release_channel` (REQUIRED),
+  and `image_tag` as workflow_call inputs and echoes them on one dedicated
+  log line. The hotfix_merged step's expect_log asserts that line, carrying
+  environment=test (resolved by the context job from the merged resolution
+  PR's base ref and threaded through the one-entry matrix), image_tag=
+  hotfix-image (the build callback's declared output, threaded from the
+  depends_on build job), and release_channel=hotfix-stable (the
+  env_inputs[test] override, selected at run time by the context job's jq
+  merge over the manifest default). This is the assertion a reviewer turns
+  red by reverting the with: threading alone: a caller that drops the
+  required release_channel fails the reusable-workflow dispatch, and one
+  that drops environment or image_tag logs an empty value, so the expect_log
+  line goes red while the emitted workflow source still carries the marker
+  text. A workflow_files contains check would stay green there, which is
+  why the runtime assertion targets the job's log line instead.
+
+  The rollback lane cannot be asserted at runtime in this scenario: driving
+  it requires the deploy job to fail, and under act v0.2.99 a failed
+  reusable-workflow job makes act skip every later stage of the plan, so
+  the rollback job would never run. Its proof is the wiring assertion on
+  the first step (the rollback job re-invokes the same callback keyed on
+  the pre-hotfix SHA, threading rollback_image_tag and rollback_image_digest
+  from the context job's manifest-state reads), the internal/generate tests
+  that pin the emitted rollback call, and the live fleet.
+
+config:
+  trunk_branch: main
+  environments: [dev, test, prod]
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+  deploys:
+    - name: service
+      workflow: deploy.yaml
+      triggers: ["src/**"]
+      depends_on: [app]
+      inputs:
+        release_channel: canary
+      env_inputs:
+        test:
+          release_channel: hotfix-stable
+        prod:
+          release_channel: prod-stable
+
+# The build callback declares the image_tag / artifact_id workflow_call
+# outputs the hotfix deploy lane sources image_tag and image_digest from
+# (orchestrate's direct-dependency rule), and emits a stable image_tag value
+# the deploy callback can echo back. The deploy callback declares the inputs
+# under test - release_channel as REQUIRED, so a generated caller that drops
+# it fails the reusable-workflow dispatch rather than silently logging an
+# empty value - and echoes all three on a single dedicated line so the
+# expect_log assertion proves all of them arrived in one substring.
+setup_workflows:
+  ".github/workflows/build.yaml": |
+    name: build
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: true
+            type: string
+          sha:
+            required: false
+            type: string
+        outputs:
+          image_tag:
+            description: built image tag
+            value: ${{ jobs.build.outputs.image_tag }}
+          artifact_id:
+            description: immutable image digest
+            value: ${{ jobs.build.outputs.artifact_id }}
+    jobs:
+      build:
+        runs-on: ubuntu-latest
+        outputs:
+          image_tag: ${{ steps.out.outputs.image_tag }}
+          artifact_id: ${{ steps.out.outputs.artifact_id }}
+        steps:
+          - id: out
+            run: |
+              echo "image_tag=hotfix-image" >> "$GITHUB_OUTPUT"
+              echo "artifact_id=sha256:hotfix" >> "$GITHUB_OUTPUT"
+  ".github/workflows/deploy.yaml": |
+    name: deploy
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: true
+            type: string
+          sha:
+            required: false
+            type: string
+          image_tag:
+            required: false
+            type: string
+          image_digest:
+            required: false
+            type: string
+          release_channel:
+            required: true
+            type: string
+    jobs:
+      deploy:
+        runs-on: ubuntu-latest
+        steps:
+          - run: echo "hotfix deploy callback environment=${{ inputs.environment }} image_tag=${{ inputs.image_tag }} release_channel=${{ inputs.release_channel }}"
+
+steps:
+  - name: "Initial app commit; assert hotfix wires the deploy input surface"
+    action: commit
+    commit:
+      message: "feat: initial app"
+      files:
+        src/app.go: |
+          package main
+          func main() {}
+    expect:
+      # Wiring assertions on the staged repo: the rollback lane's proof (it
+      # cannot run under act; see the description) plus the matrix payload
+      # the runtime assertion below exercises.
+      workflow_files:
+        - path: ".github/workflows/cascade-hotfix.yaml"
+          contains:
+            # The context job routes the generation-time input payload and
+            # exposes the one-entry matrix and the N-1 image refs as outputs.
+            - "DEFAULT_INPUTS_SERVICE: '{\"release_channel\":\"canary\"}'"
+            - "ENV_INPUTS_SERVICE: '{\"prod\":{\"release_channel\":\"prod-stable\"},\"test\":{\"release_channel\":\"hotfix-stable\"}}'"
+            - "deploy_service_matrix: ${{ steps.ctx.outputs.deploy_service_matrix }}"
+            - "rollback_image_tag: ${{ steps.ctx.outputs.rollback_image_tag }}"
+            - "rollback_image_digest: ${{ steps.ctx.outputs.rollback_image_digest }}"
+            # Both deploy lanes fan out on the one-entry matrix.
+            - "include: ${{ fromJSON(needs.context.outputs.deploy_service_matrix) }}"
+            # The deploy lane threads the image refs from the depends_on
+            # build's declared outputs; the rollback lane threads the N-1
+            # refs from the context job's manifest-state reads.
+            - "image_tag: ${{ needs.build-app.outputs.image_tag }}"
+            - "image_digest: ${{ needs.build-app.outputs.artifact_id }}"
+            - "image_tag: ${{ needs.context.outputs.rollback_image_tag }}"
+            - "image_digest: ${{ needs.context.outputs.rollback_image_digest }}"
+
+  - name: "Orchestrate dev at commit1"
+    action: orchestrate
+    expect:
+      state:
+        dev:
+          sha: commit1
+          version: "v0.1.0-rc.0"
+
+  - name: "Promote dev to test"
+    action: promote
+    promote:
+      mode: default
+    expect:
+      state:
+        test:
+          sha: commit1
+          version: "v0.1.0-rc.0"
+        dev:
+          sha: commit1
+
+  - name: "Hotfix commit"
+    action: commit
+    commit:
+      message: "fix: apply critical patch"
+      files:
+        src/fix.go: |
+          package main
+          // patch applied
+
+  - name: "Plan hotfix for test at commit2"
+    action: hotfix_plan
+    hotfix_plan:
+      commit_ref: commit2
+      target_env: test
+      dry_run: true
+
+  - name: "Apply hotfix to test"
+    action: hotfix_apply
+    hotfix_apply:
+      target_env: test
+      commit_ref: commit2
+    expect:
+      branches:
+        exist: ["env/test"]
+      prs:
+        open_with_label: "cascade-hotfix"
+
+  - name: "Merge hotfix PR"
+    action: merge_pr
+    merge_pr:
+      label: "cascade-hotfix"
+
+  - name: "Finalize hotfix for test; assert the deploy callback logged its inputs"
+    action: hotfix_merged
+    hotfix_merged:
+      target_env: test
+    expect:
+      # The running hotfix deploy job invoked the callback with the
+      # run-time-resolved target environment, the build's image_tag output,
+      # and the env_inputs[test] operator input. The marker line is emitted
+      # by the callback itself, so the assertion is red the moment any of
+      # the three stops being threaded, even though the emitted workflow
+      # source still contains the marker text.
+      expect_log: "hotfix deploy callback environment=test image_tag=hotfix-image release_channel=hotfix-stable"
+      state:
+        test:
+          ref: "env/test"
+          base_sha: commit1
+          patches: [commit2]
+          version: "v0.1.0-rc.0.hotfix.1"
+        dev:
+          sha: commit1
