@@ -388,7 +388,7 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 		outputName := strings.ReplaceAll(d.Name, "-", "_")
 		upper := strings.ToUpper(outputName)
 
-		if d.Retries > 0 {
+		if g.perEnvFanOut(&d) {
 			// Retries declared (#626): emit the per-environment fan-out
 			// contract instead of a matrix — the promotion envs list the
 			// per-environment jobs gate on, plus each environment's resolved
@@ -816,7 +816,7 @@ func (g *PromoteGenerator) writePreflightJob(sb *strings.Builder) {
 			continue
 		}
 		outputName := strings.ReplaceAll(d.Name, "-", "_")
-		if d.Retries > 0 {
+		if g.perEnvFanOut(&d) {
 			fmt.Fprintf(sb, "      deploy_%s_envs: ${{ steps.build-matrices.outputs.deploy_%s_envs }}\n", outputName, outputName)
 			for _, env := range g.perEnvTargetEnvs() {
 				envKey := strings.ReplaceAll(env, "-", "_")
@@ -960,15 +960,26 @@ func (g *PromoteGenerator) perEnvTargetEnvs() []string {
 // every promote result sink:
 //   - retries == 0: the matrix job (declared inputs) or the single deploy
 //     job, with no shims — today's shape;
-//   - retries > 0 with declared inputs: one chain per promotion target;
+//   - retries > 0 with declared inputs and at least one promotion target:
+//     one chain per target;
 //   - retries > 0 without declared inputs: the single deploy job's chain.
+//
+// A single-environment manifest (reachable per component through an
+// environments: override) has no promotion target, so its inputs deploy keeps
+// the matrix form, whose chain carries no shims (a matrix aggregate cannot be
+// retried) and whose sinks keep the bare forms.
 //
 // The prod-deployment ladder is deliberately NOT a promotion chain: the
 // matrix result these chains replace never read it, and the DEPLOY_RESULT
 // aggregate keeps that scope.
 func (g *PromoteGenerator) promotionChains(d *config.DeployConfig) []promoteJobChain {
-	if d.Retries <= 0 || len(d.Inputs) == 0 {
-		return []promoteJobChain{{jobID: fmt.Sprintf("deploy-%s", d.Name), retries: d.Retries}}
+	if !g.perEnvFanOut(d) {
+		chainRetries := d.Retries
+		if len(d.Inputs) > 0 {
+			// The matrix job carries no ladder, so its chain has no shims.
+			chainRetries = 0
+		}
+		return []promoteJobChain{{jobID: fmt.Sprintf("deploy-%s", d.Name), retries: chainRetries}}
 	}
 	envs := g.perEnvTargetEnvs()
 	chains := make([]promoteJobChain, 0, len(envs))
@@ -981,15 +992,46 @@ func (g *PromoteGenerator) promotionChains(d *config.DeployConfig) []promoteJobC
 	return chains
 }
 
+// perEnvFanOut reports whether deploy d's promote surface is the
+// per-environment fan-out: retries to scope per environment, declared inputs
+// to resolve per promotion, and at least one environment to promote into.
+// Single-environment manifests reach the promote generator only per component
+// (an environments: override); with no promotion target there is nothing a
+// retry can be scoped to, so the deploy keeps the matrix form and retries has
+// no per-environment surface there.
+func (g *PromoteGenerator) perEnvFanOut(d *config.DeployConfig) bool {
+	return d.Retries > 0 && len(d.Inputs) > 0 && len(g.perEnvTargetEnvs()) > 0
+}
+
+// prodChain returns the prod-deployment ladder chain for a local deploy: the
+// single source for the prod job's id and retry binding that deployChains,
+// finalize's needs: list, the native deployments status, and the prod retry
+// ladder all share.
+func prodChain(d *config.DeployConfig) promoteJobChain {
+	return promoteJobChain{
+		jobID:   fmt.Sprintf("deploy-%s-prod", d.Name),
+		retries: d.Retries,
+	}
+}
+
 // deployChains returns every chain emitted for a local deploy: its
 // promotion-leg chain(s) followed by the prod-deployment ladder, in the order
 // the jobs are emitted (and therefore the order needs: lists them).
 func (g *PromoteGenerator) deployChains(d *config.DeployConfig) []promoteJobChain {
-	chains := g.promotionChains(d)
-	return append(chains, promoteJobChain{
-		jobID:   fmt.Sprintf("deploy-%s-prod", d.Name),
-		retries: d.Retries,
-	})
+	return append(g.promotionChains(d), prodChain(d))
+}
+
+// chainsHaveLadder reports whether any of a deploy's promotion chains carry
+// retry shims. The sinks use it to pick the aggregate form (retries act on
+// this deploy's promotion legs) over the bare per-job form: promotionChains
+// encodes ladder presence per chain, so this is the single decision point.
+func chainsHaveLadder(chains []promoteJobChain) bool {
+	for _, c := range chains {
+		if c.retries > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // promoteChainFailedCond builds the condition that a chain terminally failed
@@ -1079,7 +1121,7 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 		// put an undeclared dry_run into the with: block.
 		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 
-		if hasInputs && d.Retries > 0 {
+		if g.perEnvFanOut(&d) {
 			// Retries declared on an inputs deploy (#626): replace the matrix
 			// with one job per promotion target, each with its own ladder. See
 			// writePerEnvDeployJobs for why the matrix cannot be retried.
@@ -1181,8 +1223,11 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 		writeSecretsBlock(sb, d.Secrets)
 
 		// A no-inputs deploy with retries gets a plain ladder on its single
-		// job: it already targets one environment (#626).
-		if d.Retries > 0 {
+		// job: it already targets one environment (#626). An inputs deploy
+		// never takes a ladder here: with promotion targets it took the
+		// fan-out branch above, and without them it keeps the matrix form,
+		// whose aggregate result a ladder cannot soundly retry.
+		if !hasInputs && d.Retries > 0 {
 			if err := g.writeDeployRetryLadder(sb, &d,
 				fmt.Sprintf("deploy-%s", d.Name), fmt.Sprintf("Deploy %s", d.Name),
 				func(sb *strings.Builder) { g.writeSingleDeployWith(sb, &d) }); err != nil {
@@ -1218,7 +1263,7 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 		// plain ladder to it directly (#626).
 		if d.Retries > 0 {
 			if err := g.writeDeployRetryLadder(sb, &d,
-				fmt.Sprintf("deploy-%s-prod", d.Name), fmt.Sprintf("Deploy %s (%s)", d.Name, finalEnv),
+				prodChain(&d).jobID, fmt.Sprintf("Deploy %s (%s)", d.Name, finalEnv),
 				func(sb *strings.Builder) { g.writeProdDeployWith(sb, &d, finalEnv) }); err != nil {
 				return err
 			}
@@ -1525,14 +1570,16 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 		sb.WriteString("      always() &&\n")
 		sb.WriteString("      needs.preflight.outputs.rollback_on_failure == 'true' &&\n")
 		sb.WriteString("      needs.preflight.outputs.rollback_sha != '' &&\n")
-		// The deploy's own success gate. At retries 0 this is the bare job
-		// result (the matrix/single job). With retries it is the aggregate
-		// across the deploy's promotion chains — matrix-'success' semantics:
-		// every chain that ran ended in success, and at least one ran — so a
-		// chain a retry rescued still counts as the deploy's success, and an
-		// exhausted chain in any environment means the deploy failed.
-		if d.Retries > 0 {
-			fmt.Fprintf(sb, "      %s &&\n", promoteAggregateSuccessCond(g.promotionChains(d)))
+		// The deploy's own success gate. Without a promotion ladder this is
+		// the bare job result (the matrix/single job). With one it is the
+		// aggregate across the deploy's promotion chains — matrix-'success'
+		// semantics: every chain that ran ended in success, and at least one
+		// ran — so a chain a retry rescued still counts as the deploy's
+		// success, and an exhausted chain in any environment means the deploy
+		// failed.
+		chains := g.promotionChains(d)
+		if chainsHaveLadder(chains) {
+			fmt.Fprintf(sb, "      %s &&\n", promoteAggregateSuccessCond(chains))
 		} else {
 			fmt.Fprintf(sb, "      needs.deploy-%s.result == 'success' &&\n", d.Name)
 		}
@@ -1624,11 +1671,7 @@ func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
 		}
 		// Add prod deploy jobs
 		for i := range g.config.Deploys {
-			prodChain := promoteJobChain{
-				jobID:   fmt.Sprintf("deploy-%s-prod", g.config.Deploys[i].Name),
-				retries: g.config.Deploys[i].Retries,
-			}
-			needs = append(needs, prodChain.jobIDs()...)
+			needs = append(needs, prodChain(&g.config.Deploys[i]).jobIDs()...)
 		}
 		// Add external deploy jobs
 		for _, ext := range g.config.External {
@@ -1895,14 +1938,15 @@ func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
 		for i := range g.config.Deploys {
 			d := &g.config.Deploys[i]
 			envKey := "DEPLOY_RESULT_" + strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
-			if d.Retries > 0 {
+			chains := g.promotionChains(d)
+			if chainsHaveLadder(chains) {
 				// One aggregate value across the deploy's promotion chains and
 				// attempts (#626): 'failure' if any chain exhausted, 'success'
 				// if any environment succeeded, else 'skipped'. The finalize
 				// CLI gate consumes exactly these three behaviors: failure (or
 				// the cancelled it folds in) holds the env pointer, success
 				// records the per-deploy row, skipped does neither.
-				fmt.Fprintf(sb, "          %s: %s\n", envKey, promoteAggregateResultExpr(g.promotionChains(d)))
+				fmt.Fprintf(sb, "          %s: %s\n", envKey, promoteAggregateResultExpr(chains))
 			} else {
 				fmt.Fprintf(sb, "          %s: ${{ needs.deploy-%s.result }}\n", envKey, d.Name)
 			}
@@ -1971,16 +2015,10 @@ func (g *PromoteGenerator) writeNativeDeploymentSteps(sb *strings.Builder) {
 			// from the Deployment's terminal status. With retries each chain's
 			// success is its effective result (any attempt succeeded), so a
 			// chain a retry rescued reports success here too.
-			for _, chain := range g.promotionChains(d) {
+			for _, chain := range g.deployChains(d) {
 				conds = append(conds, fmt.Sprintf("(%s || needs.%s.result == 'skipped')",
 					effectiveSuccessCond(chain.jobID, chain.retries), chain.jobID))
 			}
-			prodChain := promoteJobChain{
-				jobID:   fmt.Sprintf("deploy-%s-prod", d.Name),
-				retries: d.Retries,
-			}
-			conds = append(conds, fmt.Sprintf("(%s || needs.%s.result == 'skipped')",
-				effectiveSuccessCond(prodChain.jobID, prodChain.retries), prodChain.jobID))
 		}
 		resultExpr = fmt.Sprintf("${{ (%s) && 'success' || 'failure' }}", strings.Join(conds, " && "))
 	}

@@ -582,6 +582,60 @@ func TestPromoteRetry_ZeroRetriesIsByteFrozen(t *testing.T) {
 	assert.NotContains(t, a, "deploy_web_envs")
 }
 
+// TestPromoteRetry_SingleEnvironmentKeepsMatrix pins the degenerate corner
+// found in review: a single-environment manifest has no promotion target, so
+// an inputs deploy with retries keeps the matrix form — never the fan-out,
+// never a ladder on the matrix job (a matrix aggregate result cannot soundly
+// be retried), and never a malformed empty aggregate expression. The corner
+// is reachable per component through an environments: override, because both
+// the generate command and Plan gate only the ROOT config on
+// IsSingleEnvironment before fanning out to per-component promote generators.
+func TestPromoteRetry_SingleEnvironmentKeepsMatrix(t *testing.T) {
+	cfg, dir := promoteRetriesFixture(t, 1, true)
+	cfg.Environments = config.EnvNames("dev") // single: no promotion target
+
+	result, err := NewPromoteGenerator(cfg, dir).Generate()
+	require.NoError(t, err)
+
+	// The matrix form and its bare sink forms, exactly as at retries 0.
+	assert.Contains(t, result, "deploy_web_matrix: ${{ steps.build-matrices.outputs.deploy_web_matrix }}")
+	assert.Contains(t, result, "  deploy-web:\n")
+	assert.Contains(t, result, "DEPLOY_RESULT_WEB: ${{ needs.deploy-web.result }}\n")
+	assert.Contains(t, result, "needs.deploy-web.result == 'success' &&")
+	// No fan-out and no ladder on the matrix job.
+	assert.NotContains(t, result, "deploy-web-to-")
+	assert.NotContains(t, result, "deploy-web-retry-")
+	// The prod deployment job is single-environment and keeps its ladder.
+	assert.Contains(t, result, "  deploy-web-prod-retry-1:\n")
+	// The pre-fix defect: an empty chain list rendered a malformed aggregate
+	// (an expression with a dangling && and no condition).
+	assert.NotContains(t, result, "${{  &&")
+	assert.NotContains(t, result, "&& ! &&")
+
+	// The component route: a component overriding environments down to one
+	// resolves to a single-environment promote generator through the same
+	// promoteTargets the generate command and Plan use.
+	root, dirRoot := promoteRetriesFixture(t, 1, true)
+	root.Components = map[string]config.ComponentConfig{
+		"solo": {
+			Path:         "services/solo",
+			TagGrammar:   &config.TagGrammarConfig{Prefix: strptr("solo-")},
+			Environments: []config.EnvironmentEntry{{Name: "prod"}},
+		},
+	}
+	targets, err := promoteTargets(root, dirRoot, ".github/workflows/promote.yaml", nil)
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	require.Equal(t, ".github/workflows/promote-solo.yaml", targets[0].Path)
+
+	content, err := targets[0].Gen.Generate()
+	require.NoError(t, err)
+	assert.Contains(t, content, "deploy_web_matrix: ${{ steps.build-matrices.outputs.deploy_web_matrix }}")
+	assert.NotContains(t, content, "deploy-web-to-")
+	assert.NotContains(t, content, "${{  &&")
+	assert.NotContains(t, content, "&& ! &&")
+}
+
 // TestPromoteRetry_MixedManifestsKeepSinksPerDeploy pins a manifest that mixes
 // a retried deploy with a retry-free one: only the retried deploy's jobs and
 // sinks change, and the retry-free deploy keeps every retry-free form.

@@ -37,7 +37,15 @@ A `Migration` section is added to any release that bumps `schema_version`.
   status reflects each ladder's effective result. Manifests that do not use
   `retries` keep byte-identical promote output, including the matrix form and
   its `rollout` handling (`fail_fast`/`max_parallel` do not apply to a deploy
-  while `retries` fans it out). `run_policy` and `on_failure` remain
+  while `retries` fans it out). Two behavior notes for manifests that adopt
+  `retries` on an inputs deploy: the publish marker (the prerelease → release
+  advance) is a metadata step, so the fan-out runs no deploy leg for it where
+  the matrix previously invoked the callback once with
+  `environment="release"` — no recorded state ever depended on that invocation
+  (finalize skips the marker for per-deploy rows and preflight plans no
+  deploys for it); and a single-environment component (an `environments:`
+  override) has no promotion target, so its inputs deploy keeps the matrix
+  form there. `run_policy` and `on_failure` remain
   orchestrate-only: promote has no dependency skips to bind `run_policy` to,
   and the `force` dispatch input is promote's continue-past-failure control.
 
