@@ -205,9 +205,14 @@ type promoteDeployLane struct {
 	// the keys the manifest declares under the deploy's inputs:. Only the
 	// matrix deploy job does: it emits every such key (passthrough
 	// expressions verbatim, the rest as matrix.<key>). The other lanes thread
-	// only the callback contract: environment and sha always, image_tag when
-	// the callee declares it, and - on the single-environment path only -
-	// image_digest when declared. An operator input never reaches them.
+	// only the callback contract: environment and sha always (the rollback
+	// job gates both on the callee's declared inputs and threads no image
+	// input - it has no source for either, #705), image_tag when the callee
+	// declares it on the single-environment and prod paths, and - on the
+	// single-environment path only - image_digest when declared. An operator
+	// input never reaches them, and the matrix deploy job itself auto-threads
+	// only environment and sha beyond its operator inputs - image_tag/
+	// image_digest reach it only when the manifest wires them under inputs:.
 	threadsOperatorInputs bool
 }
 
@@ -259,8 +264,9 @@ func (g *PromoteGenerator) promoteDeployLanes(d *config.DeployConfig) []promoteD
 // are emitted (#698; #664 tracks giving rollback a real image-tag source).
 // The remaining per-lane gaps - the matrix deploy job threads image_tag/
 // image_digest only when the manifest wires them under the deploy's inputs:,
-// and the prod and rollback jobs never thread image_digest - are tracked
-// separately (#664) and are otherwise not this check's business.
+// and the prod job threads image_tag (when the callee declares it) but never
+// image_digest - are tracked separately (#664) and are otherwise not this
+// check's business.
 //
 // A declared dry_run is counted separately from both sets: the dry_run
 // passthrough threads github.event.inputs.dry_run, not a preflight output, so

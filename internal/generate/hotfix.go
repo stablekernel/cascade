@@ -1336,17 +1336,7 @@ func (g *HotfixGenerator) validateDeployRequiredInputs(plans []*hotfixDeployPlan
 		// rollback lane always reads them from manifest state, the deploy
 		// lane threads them only from a depends_on build's declared output.
 		threaded := func(name string) bool {
-			for _, k := range plan.matrixKeys {
-				if k == name {
-					return true
-				}
-			}
-			for _, k := range plan.passthroughKeys {
-				if k == name {
-					return true
-				}
-			}
-			return false
+			return slices.Contains(plan.matrixKeys, name) || slices.Contains(plan.passthroughKeys, name)
 		}
 		rollbackSupplies := func(name string) bool {
 			switch name {
