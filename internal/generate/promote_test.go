@@ -1769,3 +1769,65 @@ func TestPromoteGenerator_SelectiveDeploysAndForcePassthrough(t *testing.T) {
 	assert.Contains(t, content, "contains(fromJSON(needs.preflight.outputs.deploys_to_run), 'infra')")
 	assert.Contains(t, content, "contains(fromJSON(needs.preflight.outputs.deploys_to_run), 'app')")
 }
+
+// TestPromoteGenerator_ValidateRequiredInputs_CountsManifestInputs guards the
+// validation/emission agreement on the promote matrix path: a deploy callback
+// that declares a required input the manifest passes under the deploy's
+// inputs: must generate, because the matrix deploy job threads every inputs:
+// key as matrix.<key> - the value is supplied by the per-promotion matrix
+// entry. Counting only the contract names rejected exactly these manifests,
+// so the hotfix generator's operator-input threading (#697) was unreachable
+// behind promote's stricter check for any manifest the CLI generates as a
+// set. A required input the manifest does not pass still fails with the
+// unchanged message.
+func TestPromoteGenerator_ValidateRequiredInputs_CountsManifestInputs(t *testing.T) {
+	t.Run("required operator input passed by the manifest passes", func(t *testing.T) {
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment":     true,
+			"release_channel": true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "test", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "service",
+					Workflow: ".github/workflows/deploy.yaml",
+					Inputs:   map[string]interface{}{"release_channel": "canary"},
+				},
+			},
+		}
+
+		content, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a required input the manifest passes under the deploy's inputs: is supplied by the matrix and must not fail generation")
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      release_channel: ${{ matrix.release_channel }}",
+			"the matrix deploy job must actually thread the manifest-passed input the check counted")
+	})
+
+	t.Run("required input not passed still fails with the message naming it", func(t *testing.T) {
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"zone":        true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "test", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "service",
+					Workflow: ".github/workflows/deploy.yaml",
+					Inputs:   map[string]interface{}{"release_channel": "canary"},
+				},
+			},
+		}
+
+		_, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"a required input neither the contract nor the manifest passes must still fail generation")
+		assert.Contains(t, err.Error(), "deploy-service requires input 'zone' but it cannot be provided in promote workflow (available: environment, sha, image_tag, image_digest, release_channel)",
+			"the message must name the deploy and input, and list the manifest-passed inputs among the available set")
+	})
+}

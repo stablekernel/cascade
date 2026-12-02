@@ -201,10 +201,15 @@ func (g *HotfixGenerator) getManifestFilePath() string {
 
 // Generate renders the cascade-hotfix workflow.
 func (g *HotfixGenerator) Generate() (string, error) {
+	// The plans are computed once here: the required-input refusal below and
+	// the emission below it must agree about which inputs thread, and the
+	// callee files are read once per deploy instead of once per consumer.
+	plans := g.deployPlans()
+
 	// Refuse up front a deploy whose callback requires an input no hotfix
 	// lane can supply (#697): the emitted reusable-workflow call would fail
 	// the dispatch at run time instead.
-	if err := g.validateDeployRequiredInputs(); err != nil {
+	if err := g.validateDeployRequiredInputs(plans); err != nil {
 		return "", err
 	}
 
@@ -214,7 +219,7 @@ func (g *HotfixGenerator) Generate() (string, error) {
 	g.writeTriggers(&sb)
 	g.writePermissions(&sb)
 	g.writeConcurrency(&sb)
-	if err := g.writeJobs(&sb); err != nil {
+	if err := g.writeJobs(&sb, plans); err != nil {
 		return "", err
 	}
 
@@ -318,11 +323,7 @@ func (g *HotfixGenerator) writeConcurrency(sb *strings.Builder) {
 	sb.WriteString("\n")
 }
 
-func (g *HotfixGenerator) writeJobs(sb *strings.Builder) error {
-	// The deploy plans are computed once so the context job's preflight
-	// emission and the deploy/rollback lanes cannot disagree about which
-	// inputs thread (#697).
-	plans := g.deployPlans()
+func (g *HotfixGenerator) writeJobs(sb *strings.Builder, plans []*hotfixDeployPlan) error {
 	sb.WriteString("jobs:\n")
 	g.writePlanJob(sb)
 	g.writeApplyJob(sb)
@@ -759,15 +760,16 @@ func (g *HotfixGenerator) writeContextJob(sb *strings.Builder, plans []*hotfixDe
 	// artifact_id is per-build but the deploy threads one env-level value).
 	// The same component scoping as the SHA read applies.
 	if anyImageTag {
-		if g.componentName != "" {
-			fmt.Fprintf(sb, "          ROLLBACK_IMAGE_TAG=$(yq eval \".$MANIFEST_KEY.state.components.%s.${TARGET_ENV}.version // \\\"\\\"\" \"$MANIFEST_FILE\")\n", g.componentName)
-		} else {
-			sb.WriteString("          ROLLBACK_IMAGE_TAG=$(yq eval \".$MANIFEST_KEY.state.${TARGET_ENV}.version // \\\"\\\"\" \"$MANIFEST_FILE\")\n")
-		}
+		tagExpr := fmt.Sprintf(".$MANIFEST_KEY.state.%s${TARGET_ENV}.version // \\\"\\\"", stateScopePrefix(g.componentName))
+		fmt.Fprintf(sb, "          ROLLBACK_IMAGE_TAG=$(yq eval \"%s\" \"$MANIFEST_FILE\")\n", tagExpr)
 		sb.WriteString("          if [ \"$ROLLBACK_IMAGE_TAG\" = \"null\" ]; then ROLLBACK_IMAGE_TAG=\"\"; fi\n")
 	}
 	if anyImageDigest {
-		digestExpr := fmt.Sprintf("[.$MANIFEST_KEY.state.%s${TARGET_ENV}.builds | to_entries | sort_by(.key) | .[].value.artifact_id // \\\"\\\" | select(. != \\\"\\\")] | .[0] // \\\"\\\"", stateScopePrefix(g.componentName))
+		// `// {}` tolerates an env whose state has no builds map at all
+		// (to_entries on an explicit empty map yields nothing) instead of
+		// relying on the runner's yq version treating a null input the same
+		// way.
+		digestExpr := fmt.Sprintf("[.$MANIFEST_KEY.state.%s${TARGET_ENV}.builds // {} | to_entries | sort_by(.key) | .[].value.artifact_id // \\\"\\\" | select(. != \\\"\\\")] | .[0] // \\\"\\\"", stateScopePrefix(g.componentName))
 		fmt.Fprintf(sb, "          ROLLBACK_IMAGE_DIGEST=$(yq eval \"%s\" \"$MANIFEST_FILE\")\n", digestExpr)
 		sb.WriteString("          if [ \"$ROLLBACK_IMAGE_DIGEST\" = \"null\" ]; then ROLLBACK_IMAGE_DIGEST=\"\"; fi\n")
 	}
@@ -1041,12 +1043,16 @@ type hotfixDeployPlan struct {
 	// matrixKeys are the sorted operator input keys (from inputs: and
 	// env_inputs:) threaded as ${{ matrix.<key> }}: literals and
 	// generation-time-resolved state values. Passthrough keys are excluded
-	// (they emit verbatim), and so are keys whose values reference the
-	// matrix context (nothing resolves them on the hotfix lane).
+	// (they emit verbatim), and so are keys no hotfix lane can resolve (see
+	// hotfixDeployInputDrops).
 	matrixKeys []string
-	// passthroughKeys are the sorted operator input keys whose values are
-	// pure passthrough expressions (promote's passthroughInputNames rule);
-	// they emit verbatim in with: and never enter the matrix JSON.
+	// passthroughKeys are the sorted operator input keys whose inputs:
+	// default is a pure passthrough expression; they emit verbatim in with:
+	// and never enter the matrix JSON. Only a default-level passthrough
+	// threads: an env_inputs-only passthrough (or a passthrough override of a
+	// non-passthrough default) has no generation-time value that is correct
+	// for the run-time-resolved target environment, so it is dropped rather
+	// than silently passing another environment's expression.
 	passthroughKeys []string
 	// needsMatrix is true when at least one matrix key is declared by the
 	// callee: only then does the deploy/rollback job fan out on the context
@@ -1062,25 +1068,44 @@ type hotfixDeployPlan struct {
 	imageDigestBuild string
 }
 
-// operatorWired reports whether the manifest wires the given standard input
-// name under the deploy's inputs: or env_inputs: as a value that actually
-// threads (a matrix key or a passthrough). When it does, the operator value
-// threads through its own path and the standard contract line is suppressed
-// rather than duplicated - promote's manifest-wiring-wins rule. A key left
-// out entirely (a matrix-context-referencing value) suppresses nothing: the
-// input is ignored exactly as before #697.
-func (p *hotfixDeployPlan) operatorWired(key string) bool {
-	for _, k := range p.matrixKeys {
-		if k == key {
-			return true
-		}
-	}
-	for _, k := range p.passthroughKeys {
-		if k == key {
-			return true
-		}
-	}
-	return false
+// hotfixReservedInputNames are the input names cascade itself threads on the
+// hotfix deploy lanes: the callback contract (environment, sha, dry_run) plus
+// the image inputs (#697). The lane's own wiring always wins for these names -
+// the sha is the merge commit on the deploy lane and the pre-hotfix N-1 SHA on
+// the rollback lane, so an operator-wired value would break the lanes' meaning
+// - so an operator input carrying one of these names is dropped rather than
+// threaded or duplicated. The hotfix build lane applies the same rule through
+// renderOperatorInputs' seen() skip, and orchestrate and promote let their
+// standard wiring win the same way.
+var hotfixReservedInputNames = map[string]struct{}{
+	"environment":  {},
+	"sha":          {},
+	"dry_run":      {},
+	"image_tag":    {},
+	"image_digest": {},
+}
+
+// hotfixDeployInputDrops reports whether an operator input value cannot be
+// threaded on the hotfix deploy lanes, either shape:
+//
+//   - it references the matrix context (whole, embedded, or deeper inside an
+//     expression like format('{0}', matrix.os)): the hotfix deploy's matrix is
+//     a synthetic one-entry construct, so no leg resolves the placeholder
+//     (promote substitutes matrix.environment/sha/version per promotion; the
+//     hotfix lane has no promotion), and threading one would pass the literal
+//     expression text to the callback. Mirrors the hotfix build lane's
+//     no-matrix filter;
+//   - it references the needs context for any job other than `context`: both
+//     lanes need only `context` in common (the deploy lane adds the builds,
+//     the rollback lane the failing deploy), so a needs.build-* reference
+//     resolves on one lane but not the other, where actionlint rejects it.
+//     The hotfix build lane applies the same filter.
+//
+// A key with any such value is dropped entirely: passing nothing leaves the
+// callee's default visible, which is safer than passing a value the lane
+// cannot resolve.
+func hotfixDeployInputDrops(value string) bool {
+	return referencesMatrixContext(value) || referencesNeedsContextExcept(value, "context")
 }
 
 // matrixPayload returns a shallow copy of the deploy whose inputs:/env_inputs:
@@ -1122,40 +1147,35 @@ func (p *hotfixDeployPlan) matrixPayload(d *config.DeployConfig) *config.DeployC
 }
 
 // deployPlans computes the emission plan for every configured deploy once, so
-// the context job's preflight emission and the deploy/rollback lanes cannot
-// disagree about which inputs thread (#697).
+// the required-input validation, the context job's preflight emission, and the
+// deploy/rollback lanes cannot disagree about which inputs thread (#697).
 func (g *HotfixGenerator) deployPlans() []*hotfixDeployPlan {
 	plans := make([]*hotfixDeployPlan, 0, len(g.config.Deploys))
 	for i := range g.config.Deploys {
-		plans = append(plans, g.hotfixDeployPlan(&g.config.Deploys[i]))
+		plans = append(plans, g.newHotfixDeployPlan(&g.config.Deploys[i]))
 	}
 	return plans
 }
 
-// hotfixDeployPlan computes the emission plan for one configured deploy. The
-// operator-input classification mirrors the two deploy-input surfaces:
-//   - a key whose value (in inputs: or any env_inputs override) is a pure
-//     passthrough expression is a passthrough key - promote's
-//     passthroughInputNames rule - and emits one verbatim line;
-//   - a key with any value referencing the matrix context is left out: the
-//     hotfix deploy's matrix is a synthetic one-entry construct, so no leg
-//     resolves the placeholder (promote substitutes matrix.environment/sha/
-//     version per promotion; the hotfix lane has no promotion), and threading
-//     one would pass the literal expression text to the callback. This
-//     mirrors the hotfix build lane's no-matrix filter;
+// newHotfixDeployPlan computes the emission plan for one configured deploy.
+// The operator-input classification mirrors the two deploy-input surfaces:
+//   - a key is dropped when any of its declared values (inputs: default or an
+//     env_inputs override) is unresolvable on the hotfix lanes
+//     (hotfixDeployInputDrops) or carries a reserved cascade-owned name
+//     (hotfixReservedInputNames: the lanes' own wiring always wins);
+//   - a key whose inputs: default is a pure passthrough expression threads
+//     verbatim (promote's default-wins rule). A passthrough override without
+//     a passthrough default is dropped: no generation-time value is correct
+//     for the run-time-resolved target environment, and passing another
+//     environment's expression would be silently wrong;
 //   - every other key from inputs: or env_inputs: rides the matrix.
-func (g *HotfixGenerator) hotfixDeployPlan(d *config.DeployConfig) *hotfixDeployPlan {
+func (g *HotfixGenerator) newHotfixDeployPlan(d *config.DeployConfig) *hotfixDeployPlan {
 	plan := &hotfixDeployPlan{
 		declared: declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs),
 	}
-	plan.passthroughKeys = passthroughInputNames(d)
-	passthroughSet := make(map[string]struct{}, len(plan.passthroughKeys))
-	for _, k := range plan.passthroughKeys {
-		passthroughSet[k] = struct{}{}
-	}
 
 	// Collect every declared value per key across the default inputs and all
-	// env_inputs overrides, so the matrix-context filter sees the whole key.
+	// env_inputs overrides, so the drop rules see the whole key.
 	values := make(map[string][]interface{})
 	collect := func(k string, v interface{}) {
 		values[k] = append(values[k], v)
@@ -1169,21 +1189,43 @@ func (g *HotfixGenerator) hotfixDeployPlan(d *config.DeployConfig) *hotfixDeploy
 		}
 	}
 
+	defaultIsPassthrough := func(k string) bool {
+		s, ok := d.Inputs[k].(string)
+		return ok && classifyInputValue(s) == inputPassthrough
+	}
+	anyPassthrough := func(k string) bool {
+		for _, v := range values[k] {
+			if s, ok := v.(string); ok && classifyInputValue(s) == inputPassthrough {
+				return true
+			}
+		}
+		return false
+	}
+
 	for k := range values {
-		if _, ok := passthroughSet[k]; ok {
+		if _, reserved := hotfixReservedInputNames[k]; reserved {
 			continue
 		}
-		anyMatrixRef := false
+		dropped := false
 		for _, v := range values[k] {
-			if s, ok := v.(string); ok && referencesMatrixContext(s) {
-				anyMatrixRef = true
+			if s, ok := v.(string); ok && hotfixDeployInputDrops(s) {
+				dropped = true
 				break
 			}
 		}
-		if anyMatrixRef {
+		if dropped {
 			continue
 		}
-		plan.matrixKeys = append(plan.matrixKeys, k)
+		switch {
+		case defaultIsPassthrough(k):
+			plan.passthroughKeys = append(plan.passthroughKeys, k)
+		case anyPassthrough(k):
+			// A passthrough override with no passthrough default: dropped
+			// (see the method comment).
+			continue
+		default:
+			plan.matrixKeys = append(plan.matrixKeys, k)
+		}
 	}
 	sort.Strings(plan.matrixKeys)
 	sort.Strings(plan.passthroughKeys)
@@ -1260,7 +1302,7 @@ func (g *HotfixGenerator) buildCallbackOutputs(b *config.BuildConfig) []string {
 // A matrix-context-referencing input value is not suppliable (the synthetic
 // matrix resolves no placeholder), and a cross-repo callback cannot be parsed
 // locally so the check skips it, mirroring promote.
-func (g *HotfixGenerator) validateDeployRequiredInputs() error {
+func (g *HotfixGenerator) validateDeployRequiredInputs(plans []*hotfixDeployPlan) error {
 	var errs []string
 	for i := range g.config.Deploys {
 		d := &g.config.Deploys[i]
@@ -1275,7 +1317,7 @@ func (g *HotfixGenerator) validateDeployRequiredInputs() error {
 			// tolerates.
 			continue
 		}
-		plan := g.hotfixDeployPlan(d)
+		plan := plans[i]
 
 		// The available list leads with the contract inputs in their emitted
 		// order, then the manifest-declared inputs sorted, so the message
@@ -1428,10 +1470,11 @@ func writeHotfixDeployMatrixStrategy(sb *strings.Builder, plan *hotfixDeployPlan
 // the hotfix build path: GitHub Actions rejects a reusable-workflow call that
 // passes an input the callee does not declare, so a callee that declares none
 // of the contract inputs gets no with: block, and a callee that declares only
-// some of them receives those alone. An operator-wired standard name
-// (environment/sha/dry_run under inputs: or env_inputs:) suppresses the
-// standard line instead of duplicating it - promote's
-// manifest-wiring-wins rule.
+// some of them receives those alone. The cascade-owned names (environment,
+// sha, dry_run, image_tag, image_digest) always win over operator wiring of
+// the same names - the plan drops those keys - so the block can never emit a
+// duplicate mapping key, and the lane's own sha (merge commit vs pre-hotfix
+// SHA) is never overridden by a manifest value.
 //
 // dry_run uses the null-safe github.event.inputs accessor coerced to a real
 // boolean (the same expression orchestrate and promote emit): the deploy and
@@ -1455,7 +1498,7 @@ func writeHotfixDeployMatrixStrategy(sb *strings.Builder, plan *hotfixDeployPlan
 // job resolves only at run time from the merged resolution PR's base ref.
 func (g *HotfixGenerator) writeHotfixDeployWith(sb *strings.Builder, d *config.DeployConfig, plan *hotfixDeployPlan, lane hotfixDeployLane, shaLine string) {
 	var withLines []string
-	if !plan.operatorWired("environment") && plan.declared["environment"] {
+	if plan.declared["environment"] {
 		// From the matrix entry when the deploy fans out on one (promote's
 		// matrix deploy shape); else the context job's resolved target env.
 		if plan.needsMatrix {
@@ -1464,10 +1507,10 @@ func (g *HotfixGenerator) writeHotfixDeployWith(sb *strings.Builder, d *config.D
 			withLines = append(withLines, "      environment: ${{ needs.context.outputs.target_env }}")
 		}
 	}
-	if !plan.operatorWired("sha") && plan.declared["sha"] {
+	if plan.declared["sha"] {
 		withLines = append(withLines, shaLine)
 	}
-	if !plan.operatorWired("dry_run") && plan.declared["dry_run"] {
+	if plan.declared["dry_run"] {
 		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 	if plan.declared["image_tag"] {
@@ -1485,8 +1528,10 @@ func (g *HotfixGenerator) writeHotfixDeployWith(sb *strings.Builder, d *config.D
 		}
 	}
 	// Passthrough inputs emit verbatim (sorted for deterministic output);
-	// GitHub Actions resolves them at run time, and they do not depend on the
-	// target environment.
+	// GitHub Actions resolves them at run time. Only a key whose inputs:
+	// default is itself a passthrough threads (the default value), so the
+	// emitted expression never depends on the run-time-resolved target
+	// environment.
 	for _, name := range plan.passthroughKeys {
 		if plan.declared[name] {
 			withLines = append(withLines, fmt.Sprintf("      %s: %s", name, passthroughInputValue(d, name)))

@@ -830,10 +830,12 @@ func TestHotfixGenerator_DeployInputGating(t *testing.T) {
 			"a passthrough input must not enter the matrix JSON")
 	})
 
-	t.Run("operator input named like a standard input is not duplicated", func(t *testing.T) {
-		// The operator wired `sha` under inputs:, so the manifest value rides
-		// the matrix and the standard merge-SHA line must be suppressed rather
-		// than duplicated (promote's manifest-wiring-wins rule).
+	t.Run("operator input named like a cascade-owned input is dropped", func(t *testing.T) {
+		// The lanes' own sha wiring is load-bearing (the merge commit on the
+		// deploy lane, the pre-hotfix N-1 SHA on the rollback lane), so an
+		// operator wiring `sha` under inputs: cannot override it; the value
+		// is dropped exactly as before #697 (when operator inputs were not
+		// threaded at all) and the standard line threads once.
 		dir := writeHotfixDeployStub(t, "environment", "sha")
 		cfg := threeEnvHotfixConfig()
 		cfg.Deploys[0].Inputs = map[string]interface{}{"sha": "operators-own-sha"}
@@ -841,18 +843,69 @@ func TestHotfixGenerator_DeployInputGating(t *testing.T) {
 		require.NoError(t, err)
 
 		deploy := jobBlock(t, content, "deploy-service")
-		assert.Contains(t, deploy, "      sha: ${{ matrix.sha }}",
-			"the operator-wired sha must thread from the matrix entry")
-		assert.NotContains(t, deploy, "sha: ${{ github.event.pull_request.merge_commit_sha }}",
-			"the standard sha line must not duplicate the operator-wired key")
+		assert.Contains(t, deploy, "sha: ${{ github.event.pull_request.merge_commit_sha }}",
+			"the standard sha wiring must keep threading the merge commit")
+		assert.NotContains(t, deploy, "operators-own-sha",
+			"an operator input sharing a cascade-owned name must be dropped, not threaded")
 		assert.Equal(t, 1, strings.Count(deploy, "      sha:"),
 			"the sha input must appear exactly once in the with: block")
 
 		rollback := jobBlock(t, content, "rollback-service")
-		assert.Contains(t, rollback, "      sha: ${{ matrix.sha }}",
-			"the rollback lane threads the operator-wired sha the same way")
-		assert.NotContains(t, rollback, "sha: ${{ needs.context.outputs.rollback_sha }}",
-			"the rollback lane must not duplicate the operator-wired key either")
+		assert.Contains(t, rollback, "sha: ${{ needs.context.outputs.rollback_sha }}",
+			"the rollback lane must keep threading the pre-hotfix SHA; an operator-wired sha would break the rollback")
+		assert.Equal(t, 1, strings.Count(rollback, "      sha:"),
+			"the rollback lane's sha input must appear exactly once")
+	})
+
+	t.Run("operator-wired image_tag does not duplicate the lane's line", func(t *testing.T) {
+		// image_tag is cascade-owned on these lanes (build output on the
+		// deploy lane, manifest state on the rollback lane), so an
+		// operator-wired value is dropped and the lane's line threads once -
+		// emitting both would duplicate the mapping key and GitHub would
+		// reject the whole workflow.
+		dir := writeHotfixBuildStubOutputs(t,
+			[]string{"environment", "sha"},
+			[]string{"image_tag", "artifact_id"},
+		)
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		cfg.Deploys[0].Inputs = map[string]interface{}{"image_tag": "operators-own-tag"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      image_tag: ${{ needs.build-app.outputs.image_tag }}",
+			"the deploy lane's build-output image_tag must keep threading")
+		assert.NotContains(t, deploy, "operators-own-tag",
+			"an operator-wired image_tag must be dropped, not threaded beside the lane's")
+		assert.Equal(t, 1, strings.Count(deploy, "      image_tag:"),
+			"the image_tag input must appear exactly once in the with: block")
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "      image_tag: ${{ needs.context.outputs.rollback_image_tag }}",
+			"the rollback lane's state-sourced image_tag must keep threading")
+		assert.Equal(t, 1, strings.Count(rollback, "      image_tag:"),
+			"the rollback lane's image_tag must appear exactly once")
+	})
+
+	t.Run("byte-identical when the operator input is undeclared", func(t *testing.T) {
+		// The hard #697 constraint: an operator input the callee does not
+		// declare changes nothing at all - the output is byte-identical to a
+		// manifest that declares no deploy inputs in the first place.
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+
+		withInputs := threeEnvHotfixConfig()
+		withInputs.Deploys[0].Inputs = map[string]interface{}{"replicas": 2}
+		got, err := NewHotfixGenerator(withInputs, dir).Generate()
+		require.NoError(t, err)
+
+		withoutInputs := threeEnvHotfixConfig()
+		want, err := NewHotfixGenerator(withoutInputs, dir).Generate()
+		require.NoError(t, err)
+
+		assert.Equal(t, want, got,
+			"a deploy whose operator input the callee does not declare must generate byte-identical output to a deploy with no inputs at all")
 	})
 }
 
@@ -997,13 +1050,21 @@ func TestHotfixGenerator_DeployMatrixPreflight(t *testing.T) {
 
 	t.Run("matrix-referencing input is left out", func(t *testing.T) {
 		// The hotfix deploy's matrix is a synthetic one-entry construct; an
-		// operator value referencing ${{ matrix.* }} has no leg set to resolve
-		// against (promote substitutes per promotion; hotfix has none), so it
-		// is left out rather than threaded as a literal the callback would
-		// receive verbatim.
-		dir := writeHotfixDeployStub(t, "environment", "sha", "os")
+		// operator value referencing ${{ matrix.* }} - whole, embedded, or
+		// deeper inside an expression - has no leg set to resolve against
+		// (promote substitutes per promotion; hotfix has none), so it is left
+		// out rather than threaded as a literal the callback would receive
+		// verbatim. A threadable key beside it still rides the matrix, which
+		// keeps this assertion non-vacuous: the payload exists and must not
+		// carry the dropped key.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "os", "image", "runner", "replicas")
 		cfg := hotfixDeployInputConfig(
-			map[string]interface{}{"os": "${{ matrix.os }}"},
+			map[string]interface{}{
+				"os":       "${{ matrix.os }}",
+				"image":    "img-${{ matrix.os }}",
+				"runner":   "${{ format('{0}', matrix.os) }}",
+				"replicas": 2,
+			},
 			nil,
 		)
 		content, err := NewHotfixGenerator(cfg, dir).Generate()
@@ -1011,9 +1072,99 @@ func TestHotfixGenerator_DeployMatrixPreflight(t *testing.T) {
 
 		deploy := jobBlock(t, content, "deploy-service")
 		assert.NotContains(t, deploy, "matrix.os",
-			"a matrix-referencing operator value must not be threaded")
-		assert.NotContains(t, content, `"os"`,
-			"a matrix-referencing operator value must not ride the matrix JSON")
+			"a matrix-referencing operator value must not be threaded in any form")
+		assert.Contains(t, deploy, "      replicas: ${{ matrix.replicas }}",
+			"a non-matrix-referencing key beside the dropped ones must still thread")
+
+		contextJob := extractJobSection(t, content, "context:")
+		require.NotEmpty(t, contextJob, "context job section should be present")
+		assert.Contains(t, contextJob, `"replicas":2`,
+			"the threadable key rides the payload (this is what makes the os assertions below meaningful)")
+		for _, dropped := range []string{`"os"`, `"image"`, `"runner"`, `matrix.os`} {
+			assert.NotContains(t, contextJob, dropped,
+				"a matrix-referencing value must not ride the matrix JSON: %q", dropped)
+		}
+	})
+
+	t.Run("needs-referencing input is left out", func(t *testing.T) {
+		// Both lanes need only `context` in common (the deploy lane adds the
+		// builds, the rollback lane the failing deploy), so a needs.build-*
+		// reference resolves on one lane but not the other, where actionlint
+		// rejects it. Such values are dropped on both lanes, the same filter
+		// the hotfix build lane applies.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "upstream", "fix", "note")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{
+				"upstream": "${{ needs.build-app.outputs.image_tag }}",
+				"fix":      "sha-${{ needs.setup.outputs.fix_sha }}",
+				"note":     "needs.setup",
+			},
+			nil,
+		)
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.NotContains(t, block, "needs.build-app.outputs.image_tag",
+				"%s must not thread a build-output reference; the rollback lane cannot resolve it", jobID)
+			assert.NotContains(t, block, "needs.setup.outputs.fix_sha",
+				"%s must not thread a needs reference to a job not in its needs list", jobID)
+			assert.NotContains(t, block, "      upstream:",
+				"%s must leave the needs-referencing input out entirely", jobID)
+			assert.NotContains(t, block, "      fix:",
+				"%s must leave the embedded needs-referencing input out entirely", jobID)
+			// A literal merely containing the text "needs.setup" is not a
+			// needs reference; on the deploy lane it rides the matrix like
+			// any other literal (the build lane renders it verbatim instead).
+			assert.Contains(t, block, "      note: ${{ matrix.note }}",
+				"a literal merely containing the text needs.setup is not a needs reference and must thread (via the matrix, like every deploy literal)", jobID)
+		}
+		assert.NotContains(t, content, "needs.build-app.outputs.image_tag",
+			"a needs reference must not survive anywhere in the emitted workflow")
+		assert.NotContains(t, content, "needs.setup.outputs.fix_sha",
+			"an embedded needs reference must not survive anywhere either")
+		contextJob := extractJobSection(t, content, "context:")
+		assert.Contains(t, contextJob, `"note":"needs.setup"`,
+			"the literal rides the matrix payload verbatim")
+	})
+
+	t.Run("passthrough needs a default; env-only passthroughs drop", func(t *testing.T) {
+		// Only a passthrough whose inputs: default is itself a passthrough
+		// threads (the default value, verbatim). An env_inputs-only
+		// passthrough has no generation-time value that is correct for the
+		// run-time-resolved target environment, and passing another
+		// environment's expression would be silently wrong, so those keys -
+		// and a passthrough override of a literal default - drop entirely.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "region", "role", "flavor")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{"region": "${{ vars.DEPLOY_REGION }}"},
+			map[string]map[string]interface{}{
+				"test": {"role": "${{ vars.TEST_ROLE }}"},
+				"prod": {"role": "${{ vars.PROD_ROLE }}", "flavor": "${{ vars.PROD_FLAVOR }}"},
+			},
+		)
+		cfg.Deploys[0].Inputs["flavor"] = "literal-default"
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      region: ${{ vars.DEPLOY_REGION }}",
+			"a default-level passthrough threads its default verbatim")
+		assert.NotContains(t, deploy, "role:",
+			"an env_inputs-only passthrough must drop: no generation-time value is correct for the resolved target env")
+		assert.NotContains(t, deploy, "flavor: ${{ vars.PROD_FLAVOR }}",
+			"a passthrough override of a non-passthrough default must drop rather than emit another env's expression")
+		assert.NotContains(t, deploy, "TEST_ROLE",
+			"no other environment's passthrough expression may leak onto the hotfix lane")
+		assert.NotContains(t, deploy, "PROD_ROLE",
+			"no other environment's passthrough expression may leak onto the hotfix lane")
+
+		// The literal-default key with a passthrough override drops as a
+		// whole (not even the literal threads), so nothing duplicates or
+		// half-threads it.
+		assert.NotContains(t, deploy, "flavor:",
+			"a key with a passthrough override and a literal default drops entirely rather than half-threading")
 	})
 
 	t.Run("component scope keeps the flat reads for matrix inputs", func(t *testing.T) {
@@ -1088,8 +1239,8 @@ func TestHotfixGenerator_DeployThreadsImageRefs(t *testing.T) {
 		// promote's first-non-empty rule over the sorted build names.
 		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_TAG=$(yq eval ".$MANIFEST_KEY.state.${TARGET_ENV}.version // \"\"" "$MANIFEST_FILE")`,
 			"the context step must read the N-1 version as the rollback image tag")
-		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_DIGEST=$(yq eval "[.$MANIFEST_KEY.state.${TARGET_ENV}.builds | to_entries | sort_by(.key) | .[].value.artifact_id // \"\" | select(. != \"\")] | .[0] // \"\"" "$MANIFEST_FILE")`,
-			"the context step must read the first non-empty build artifact_id as the rollback image digest")
+		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_DIGEST=$(yq eval "[.$MANIFEST_KEY.state.${TARGET_ENV}.builds // {} | to_entries | sort_by(.key) | .[].value.artifact_id // \"\" | select(. != \"\")] | .[0] // \"\"" "$MANIFEST_FILE")`,
+			"the context step must read the first non-empty build artifact_id as the rollback image digest, tolerating an env with no builds map")
 		assert.Contains(t, contextJob, `echo "rollback_image_tag=${ROLLBACK_IMAGE_TAG}"`,
 			"the N-1 image tag must be emitted as a context output")
 		assert.Contains(t, contextJob, `echo "rollback_image_digest=${ROLLBACK_IMAGE_DIGEST}"`,
@@ -1101,7 +1252,7 @@ func TestHotfixGenerator_DeployThreadsImageRefs(t *testing.T) {
 			[]string{"environment", "sha"},
 			[]string{"image_tag", "artifact_id"},
 		)
-		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag")
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag", "image_digest")
 		cfg := threeEnvHotfixConfig()
 		cfg.Deploys[0].DependsOn = []string{"app"}
 		content, err := NewHotfixGenerator(cfg, dir, WithHotfixComponentName("api")).Generate()
@@ -1110,7 +1261,9 @@ func TestHotfixGenerator_DeployThreadsImageRefs(t *testing.T) {
 		contextJob := extractJobSection(t, content, "context:")
 		require.NotEmpty(t, contextJob, "context job section should be present")
 		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_TAG=$(yq eval ".$MANIFEST_KEY.state.components.api.${TARGET_ENV}.version // \"\"" "$MANIFEST_FILE")`,
-			"the component-scoped context job must read the component's own state subtree")
+			"the component-scoped context job must read the component's own state subtree for the tag")
+		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_DIGEST=$(yq eval "[.$MANIFEST_KEY.state.components.api.${TARGET_ENV}.builds // {} | to_entries | sort_by(.key) | .[].value.artifact_id // \"\" | select(. != \"\")] | .[0] // \"\"" "$MANIFEST_FILE")`,
+			"the component-scoped context job must read the component's own builds for the digest")
 		assert.NotContains(t, contextJob, `state.${TARGET_ENV}.version`,
 			"the component-scoped read must not fall back to the flat state path")
 	})

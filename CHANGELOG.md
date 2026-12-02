@@ -83,6 +83,15 @@ A `Migration` section is added to any release that bumps `schema_version`.
   exclusions, which existed only to mask this generator style, so the rule is
   now enforced.
 
+- **generate:** Promote's required-input validation now counts the operator
+  inputs a manifest declares under a deploy's `inputs:`, fixing a
+  false positive: the matrix deploy job threads every such input as
+  `matrix.<name>`, so a callback declaring one of them `required: true`
+  generates and runs, but the check rejected the manifest outright with
+  "cannot be provided in promote workflow". The error message now lists the
+  manifest-declared inputs among the available set; a required input that is
+  neither a contract input nor manifest-declared still fails.
+
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now thread the full deploy input surface to the configured deploy callback
   instead of only the `environment`/`sha`/`dry_run` contract (#697). Operator
@@ -96,11 +105,17 @@ A `Migration` section is added to any release that bumps `schema_version`.
   and the rollback lane threads the N-1 refs the context job reads from
   manifest state alongside the rollback SHA (`rollback_image_tag` from the
   environment's recorded version, `rollback_image_digest` from the first
-  non-empty build `artifact_id`). Every line stays gated on the inputs the
-  callee declares, so a deploy declaring none of the new surface generates
-  byte-identical output. A deploy callback that declares a required input no
-  hotfix lane can supply now fails `cascade generate-workflow` with an error
-  naming the deploy and the input - the hotfix port of promote's
+  non-empty build `artifact_id`). The cascade-owned input names
+  (`environment`, `sha`, `dry_run`, `image_tag`, `image_digest`) always
+  thread with the lane's own value - an operator input carrying one of those
+  names is dropped rather than overriding the lane's - and values referencing
+  `${{ matrix.* }}` or `needs.<job>` (other than `context`), or a passthrough
+  with no `inputs:` default, are left out because no hotfix lane can resolve
+  them for the run-time target environment. Every line stays gated on the
+  inputs the callee declares, so a deploy declaring none of the new surface
+  generates byte-identical output. A deploy callback that declares a required
+  input no hotfix lane can supply now fails `cascade generate-workflow` with
+  an error naming the deploy and the input - the hotfix port of promote's
   required-input validation.
 
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs

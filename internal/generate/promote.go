@@ -189,14 +189,6 @@ func (g *PromoteGenerator) discoverDeployInputs() error {
 
 // validateRequiredInputs checks that all required inputs can be satisfied
 func (g *PromoteGenerator) validateRequiredInputs() error {
-	// In promote workflow, available inputs come from preflight outputs
-	availableInputs := map[string]string{
-		"environment":  "preflight.outputs.target_env",
-		"sha":          "preflight.outputs.source_sha",
-		"image_tag":    "preflight.outputs.source_image_tag",
-		"image_digest": "preflight.outputs.source_image_digest",
-	}
-
 	// image_tag and image_digest are available on the deploy lanes, which
 	// thread preflight's source_image_* outputs, but the rollback lane has no
 	// source for either: preflight resolves no image tag for the rollback
@@ -208,7 +200,7 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 	// unaffected (#698; #664 tracks giving rollback a real image-tag source).
 	rollbackEmitted := g.rollbackJobsEmitted()
 
-	var errors []string
+	var errs []string
 
 	for _, d := range g.config.Deploys {
 		requiredInputs := g.requiredInputs[d.Name]
@@ -225,18 +217,42 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		// rejected as unprovidable while the emitted with: block satisfies it.
 		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 
+		// In the promote workflow, the contract inputs come from preflight
+		// outputs and the operator inputs the manifest declares under the
+		// deploy's inputs: come from the per-promotion matrix entries the
+		// preflight's matrix-building step serializes, so both sets are
+		// providable and the check must count them. Counting only the
+		// contract names rejected manifests whose generated promote workflow
+		// actually works: the matrix path threads every inputs: key.
+		available := map[string]bool{
+			"environment":  true,
+			"sha":          true,
+			"image_tag":    true,
+			"image_digest": true,
+		}
+		names := []string{"environment", "sha", "image_tag", "image_digest"}
+		extra := make([]string, 0, len(d.Inputs))
+		for name := range d.Inputs {
+			if !available[name] {
+				available[name] = true
+				extra = append(extra, name)
+			}
+		}
+		sort.Strings(extra)
+		names = append(names, extra...)
+
 		for _, required := range requiredInputs {
-			if _, ok := availableInputs[required]; !ok {
+			if !available[required] {
 				if required == "dry_run" && declared["dry_run"] {
 					continue
 				}
-				errors = append(errors,
-					fmt.Sprintf("deploy-%s requires input '%s' but it cannot be provided in promote workflow (available: environment, sha, image_tag, image_digest)",
-						d.Name, required))
+				errs = append(errs, fmt.Sprintf(
+					"deploy-%s requires input '%s' but it cannot be provided in promote workflow (available: %s)",
+					d.Name, required, strings.Join(names, ", ")))
 				continue
 			}
 			if rollbackEmitted && isRollbackUnsourcedImageInput(required) {
-				errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+				errs = append(errs, rollbackUnsourcedImageInputError(d.Name, required))
 			}
 		}
 	}
@@ -255,15 +271,15 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 				}
 				for _, required := range g.requiredDeployInputs(d.Workflow) {
 					if isRollbackUnsourcedImageInput(required) {
-						errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+						errs = append(errs, rollbackUnsourcedImageInputError(d.Name, required))
 					}
 				}
 			}
 		}
 	}
 
-	if len(errors) > 0 {
-		return fmt.Errorf("required input validation failed:\n  - %s", strings.Join(errors, "\n  - "))
+	if len(errs) > 0 {
+		return fmt.Errorf("required input validation failed:\n  - %s", strings.Join(errs, "\n  - "))
 	}
 	return nil
 }
@@ -438,17 +454,18 @@ func passthroughInputValue(deploy *config.DeployConfig, key string) string {
 			return strings.TrimSpace(s)
 		}
 	}
-	envs := make([]string, 0, len(deploy.EnvInputs))
+	type envValue struct {
+		env, value string
+	}
+	var matches []envValue
 	for env, envMap := range deploy.EnvInputs {
 		if s, ok := envMap[key].(string); ok && classifyInputValue(s) == inputPassthrough {
-			envs = append(envs, env)
+			matches = append(matches, envValue{env: env, value: strings.TrimSpace(s)})
 		}
 	}
-	sort.Strings(envs)
-	for _, env := range envs {
-		if s, ok := deploy.EnvInputs[env][key].(string); ok {
-			return strings.TrimSpace(s)
-		}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].env < matches[j].env })
+	if len(matches) > 0 {
+		return matches[0].value
 	}
 	return ""
 }
