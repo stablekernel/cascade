@@ -1568,6 +1568,58 @@ on:
 	assert.Contains(t, content, "$BUILD_ARTIFACT_APP")
 }
 
+// TestGenerator_SummaryStep_GroupsRedirects pins the SC2129 grouping (#700):
+// the orchestrate summary step writes its markdown through one
+// { ...; } >> "$GITHUB_STEP_SUMMARY" group instead of a separate >> redirect
+// per line. Only consecutive redirects to the same file are grouped: the
+// header, the per-callback rows, and the outputs-section header collapse into
+// the single group, the per-output table-header pair gets its own group, and
+// the lone per-output row and no-outputs notice keep their individual
+// redirects.
+func TestGenerator_SummaryStep_GroupsRedirects(t *testing.T) {
+	dir := writeDeterminismWorkflows(t)
+	content, err := NewGenerator(determinismConfig(), dir).Generate()
+	require.NoError(t, err)
+
+	// The header block opens the group and the first rows join it.
+	assert.Contains(t, content, `          {
+            echo "## Orchestration Complete"
+            echo ""
+            echo "### Callback Results"
+            echo "| Callback | Result | On Failure |"
+            echo "|----------|--------|------------|"
+`,
+		"the summary header must open one redirect group instead of one >> per line")
+	assert.NotContains(t, content, `echo "## Orchestration Complete" >> "$GITHUB_STEP_SUMMARY"`,
+		"the summary header must not carry an individual redirect")
+	assert.NotContains(t, content, `echo "| Callback | Result | On Failure |" >> "$GITHUB_STEP_SUMMARY"`,
+		"the callback table header must not carry an individual redirect")
+
+	// The outputs-section header lines are consecutive writes to the same
+	// file, so they join the group and close it before the first
+	// non-redirect statement.
+	assert.Contains(t, content, `            echo ""
+            echo "### Outputs"
+          } >> "$GITHUB_STEP_SUMMARY"
+          HAS_OUTPUTS=false
+`,
+		"the outputs header must join the group, which closes before HAS_OUTPUTS=false")
+
+	// The per-output table-header pair is grouped on its own.
+	assert.Contains(t, content, `              {
+                echo "| Output | Value |"
+                echo "|--------|-------|"
+              } >> "$GITHUB_STEP_SUMMARY"
+`,
+		"the consecutive per-output header pair must be one redirect group")
+
+	// The lone per-output row is not consecutive with another redirect, so it
+	// keeps its single redirect.
+	assert.Contains(t, content, `            echo "| build_bundle_bundle | ${{ needs.build-bundle.outputs.bundle }} |" >> "$GITHUB_STEP_SUMMARY"
+`,
+		"a non-consecutive redirect keeps its individual >> form")
+}
+
 func TestGenerator_BuildArtifactIDSkippedWhenNotDeclared(t *testing.T) {
 	tmpDir := t.TempDir()
 	workflowDir := filepath.Join(tmpDir, ".github", "workflows")
