@@ -275,6 +275,48 @@ func TestPromoteGenerator_PublishOnProd(t *testing.T) {
 	assert.Contains(t, content, "rc_version")
 }
 
+// TestPromote_ReleaseDataStep_GroupsOutputRedirects pins the SC2129 grouping
+// (#700) on the promote release-data step: the three $GITHUB_OUTPUT writes in
+// each branch collapse into one { ...; } >> group instead of a separate >>
+// redirect per line, keeping statement order and the written bytes identical.
+func TestPromote_ReleaseDataStep_GroupsOutputRedirects(t *testing.T) {
+	cfg := &config.TrunkConfig{
+		TrunkBranch:  "main",
+		Environments: config.EnvNames("dev", "prod"),
+	}
+
+	gen := NewPromoteGenerator(cfg, "")
+	content, err := gen.Generate()
+	require.NoError(t, err)
+
+	// The populated branch groups its three writes where they stood, before
+	// the ::notice statement.
+	assert.Contains(t, content, `            {
+              echo "sha=$RELEASE_SHA"
+              echo "rc_version=$RC_VERSION"
+              echo "sem_version=$SEM_VERSION"
+            } >> "$GITHUB_OUTPUT"
+            echo "::notice::Release data - SHA: ${RELEASE_SHA:0:7}, RC: $RC_VERSION, Semver: $SEM_VERSION"
+`,
+		"the release-data writes must be one redirect group, keeping their order before the notice")
+
+	// The empty branch groups its three writes where they stood, after the
+	// ::notice statement.
+	assert.Contains(t, content, `            echo "::notice::No release data (not a prerelease/publish promotion)"
+            {
+              echo "sha="
+              echo "rc_version="
+              echo "sem_version="
+            } >> "$GITHUB_OUTPUT"
+`,
+		"the empty-branch writes must be one redirect group, keeping their order after the notice")
+
+	assert.NotContains(t, content, `echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"`,
+		"the release-data writes must not carry individual redirects")
+	assert.NotContains(t, content, `echo "sha=" >> "$GITHUB_OUTPUT"`,
+		"the empty-branch writes must not carry individual redirects")
+}
+
 // TestPromoteGenerator_PreflightDeclaresSourceImageTag verifies the preflight job
 // declares a source_image_tag output. Deploy jobs reference
 // needs.preflight.outputs.source_image_tag for the image_tag input, so the
