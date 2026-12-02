@@ -295,6 +295,18 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Documentation
 
+- **docs:** The hotfix guide's "Prod is a valid target" bullet said the job
+  behind the environment gate was still the placeholder and that approval does
+  not run the configured deploy workflow - stale since the hotfix deploy lanes
+  began invoking the configured callback (#696). It now says approval runs that
+  workflow with the contract `environment`, `sha`, and `dry_run` inputs, each
+  passed only when the callee declares it, and that the target environment's
+  protection rules apply through the `environment:` key the callback declares
+  on its own job (the generated caller is a `uses:` job and cannot carry one).
+  The CLI reference's `hotfix` entry carried the same stale placeholder claim;
+  it now describes the deploy and rollback jobs invoking the configured
+  workflow, the rollback keyed on the environment's pre-hotfix SHA.
+
 - **reference:** The CLI reference's `verify` entry now lists `--cli-install` and
   the reconcile-check and reconcile-companion workflows, and its `manage-release`
   entry now lists `--config` and `--manifest-key`. Three documented surfaces had
