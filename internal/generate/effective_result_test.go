@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -168,46 +169,115 @@ func TestEffectiveResult_AllAttemptsFail_StillFails(t *testing.T) {
 	assert.Contains(t, result, `if [[ "$WEB_RESULT" == "success" ]]; then`)
 }
 
-// TestEffectiveResult_Promote_DoesNotEmitRetryLadder pins the scope decision for
-// F2, so that a later author who adds a promote ladder must confront the reason
-// one is not there today rather than discovering it in production.
+// TestEffectiveResult_Promote_EmitsRetryLadder pins the scope of the promote
+// retry design (#626), so a later author who changes the ladder's shape must
+// confront the reasoning rather than discovering it in production.
 //
-// retries is an orchestrate-only capability. A promote deploy that declares
-// inputs compiles to a matrix job fanned across environments with
-// fail-fast: false (see writeDeployJobs), and a matrix job exposes a single
-// aggregate result: 'failure' if ANY leg failed. A caller-side shim gated on
-// that aggregate re-invokes the reusable workflow for EVERY leg, redeploying the
-// environments that already succeeded. GitHub Actions offers no caller-side way
-// to re-run only the failed legs of a dependency's matrix, so a ladder here
-// would redeploy healthy production environments on account of an unrelated
-// environment's transient failure. That is worse than no retry.
+// History: retries was orchestrate-only for years, deliberately. A promote
+// deploy that declares inputs compiles to a matrix job fanned across
+// environments with fail-fast: false (see writeDeployJobs), and a matrix job
+// exposes a single aggregate result: 'failure' if ANY leg failed. A
+// caller-side shim gated on that aggregate re-invokes the reusable workflow
+// for EVERY leg, redeploying the environments that already succeeded. GitHub
+// Actions offers no caller-side way to re-run only the failed legs of a
+// dependency's matrix (re-checked for this design; still impossible), so a
+// ladder on the matrix would redeploy healthy production environments on
+// account of an unrelated environment's transient failure, and emitting one
+// only on the non-matrix path would make retries silently work or not work
+// depending on whether the deploy happened to declare inputs.
 //
-// Emitting a ladder only on the non-matrix path was rejected too: it would make
-// retries silently work or not work depending on whether the deploy happened to
-// declare inputs. The documented claim is scoped to orchestrate instead.
-func TestEffectiveResult_Promote_DoesNotEmitRetryLadder(t *testing.T) {
-	for _, retries := range []int{0, 2} {
+// The design that resolved it: a deploy with inputs and retries > 0 replaces
+// its matrix with ONE JOB PER PROMOTION TARGET (every declared environment
+// except the first), each carrying its own ladder (promote_retry_test.go pins
+// the fan-out's shape). With per-environment jobs, a shim re-invokes only the
+// one environment whose attempt failed, which is the whole point. The single
+// no-inputs deploy job and the prod deploy job are already
+// single-environment, so they get plain ladders directly. This test pins the
+// baseline shape on the no-inputs fixture; the fan-out shape is pinned in
+// promote_retry_test.go.
+func TestEffectiveResult_Promote_EmitsRetryLadder(t *testing.T) {
+	for _, retries := range []int{1, 2} {
 		cfg, tmpDir := retriesFixture(t, retries)
 
 		result, err := NewPromoteGenerator(cfg, tmpDir).Generate()
 		require.NoError(t, err)
 
-		assert.NotContains(t, result, "deploy-web-retry-",
-			"promote emits no retry ladder at retries=%d; see this test's rationale", retries)
+		// The single deploy job and the prod job each get an orchestrate-style
+		// ladder, chained on the attempt before them.
+		assert.Contains(t, result, "deploy-web-retry-1:",
+			"promote emits a retry ladder at retries=%d", retries)
+		assert.Contains(t, result,
+			"if: ${{ !cancelled() && needs.deploy-web.result == 'failure' }}",
+			"the first shim gates on the base job failing, with the !cancelled() status function")
+		if retries > 1 {
+			assert.Contains(t, result, "deploy-web-retry-2:")
+			assert.Contains(t, result,
+				"if: ${{ !cancelled() && needs.deploy-web-retry-1.result == 'failure' }}",
+				"later shims chain on their predecessor, not all on the base job")
+		}
+
+		// Sinks judge the ladder's effective result, not the immutable base.
+		assert.Contains(t, result, "DEPLOY_RESULT_WEB: ${{ (contains(",
+			"DEPLOY_RESULT must aggregate across attempts at retries=%d", retries)
+
+		// And exactly N shims: the ladder is bounded by the declared retries.
+		assert.NotContains(t, result, fmt.Sprintf("deploy-web-retry-%d:", retries+1),
+			"retries=%d emits exactly %d shims", retries, retries)
 	}
+
+	// The retry-free manifest still emits no ladder at all.
+	cfg, tmpDir := retriesFixture(t, 0)
+	result, err := NewPromoteGenerator(cfg, tmpDir).Generate()
+	require.NoError(t, err)
+	assert.NotContains(t, result, "deploy-web-retry-",
+		"a retry-free manifest must emit no ladder")
 }
 
-// TestEffectiveResult_Promote_RetriesDoNotPerturbOutput proves retries is inert
-// on the promote path rather than partially wired: a manifest that declares
-// retries must emit byte-identical promote output to one that does not.
+// TestEffectiveResult_Promote_RetriesDoNotPerturbOutput pins the frozen
+// boundary of the promote retry design: retries > 0 deliberately changes the
+// promote output (that is #626), so the frozen-schema promise narrows to the
+// zero boundary — a manifest that declares retries: 0 explicitly must emit
+// byte-identical promote output to one that omits the field entirely, keeping
+// the retry-free shape stable for every existing manifest. The comparison is
+// at the manifest level (one YAML carries an explicit `retries: 0`, the other
+// omits the key) because that is the boundary an operator can observe.
 func TestEffectiveResult_Promote_RetriesDoNotPerturbOutput(t *testing.T) {
-	withRetries, dirA := retriesFixture(t, 2)
-	without, dirB := retriesFixture(t, 0)
+	tmpDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(tmpDir, ".github/workflows"), 0o755))
+	deployWorkflow := `
+name: Deploy Web
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+`
+	require.NoError(t, os.WriteFile(
+		filepath.Join(tmpDir, ".github/workflows/deploy.yaml"),
+		[]byte(deployWorkflow), 0o644))
 
-	a, err := NewPromoteGenerator(withRetries, dirA).Generate()
-	require.NoError(t, err)
-	b, err := NewPromoteGenerator(without, dirB).Generate()
-	require.NoError(t, err)
+	const base = `ci:
+  config:
+    trunk_branch: main
+    environments: [dev]
+    deploys:
+      - name: web
+        workflow: .github/workflows/deploy.yaml
+        triggers: ["src/**"]
+`
+	generate := func(manifest string) string {
+		file, err := config.ParseManifestBytes([]byte(manifest), config.DefaultManifestKey)
+		require.NoError(t, err)
+		content, err := NewPromoteGenerator(file.Config, tmpDir).Generate()
+		require.NoError(t, err)
+		return content
+	}
 
-	assert.Equal(t, b, a, "retries must not perturb promote output while it is orchestrate-only")
+	explicitZero := generate(base + "        retries: 0\n")
+	unset := generate(base)
+
+	assert.Equal(t, unset, explicitZero,
+		"an explicit retries: 0 must emit byte-identical promote output to an omitted retries")
+	assert.NotContains(t, explicitZero, "deploy-web-retry-",
+		"the zero boundary must emit no ladder")
 }
