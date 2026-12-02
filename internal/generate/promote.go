@@ -187,7 +187,96 @@ func (g *PromoteGenerator) discoverDeployInputs() error {
 	return nil
 }
 
-// validateRequiredInputs checks that all required inputs can be satisfied
+// promoteDeployLane describes one job the promote generator emits that calls a
+// configured deploy's callback. validateRequiredInputs must agree with
+// writeDeployJobs and writeRollbackJobs about which lanes exist and which
+// inputs each threads: GitHub validates every emitted call against the
+// callee's workflow_call inputs (actionlint's [workflow-call] check enforces
+// the same rule), so a required input an emitted lane omits is a dispatch the
+// generated workflow can never make successfully.
+type promoteDeployLane struct {
+	// label names the lane in validation errors, e.g. "prod deploy job
+	// (deploy-service-prod)".
+	label string
+	// emitted reports whether writeJobs generates the lane's job for this
+	// deploy.
+	emitted bool
+	// threadsOperatorInputs reports whether the lane's with: block threads
+	// the keys the manifest declares under the deploy's inputs:. Only the
+	// matrix deploy job does: it emits every such key (passthrough
+	// expressions verbatim, the rest as matrix.<key>). The other lanes thread
+	// only the callback contract: environment and sha always, image_tag when
+	// the callee declares it, and - on the single-environment path only -
+	// image_digest when declared. An operator input never reaches them.
+	threadsOperatorInputs bool
+}
+
+// promoteDeployLanes returns, in writeJobs' emission order, the jobs the
+// promote workflow generates that call d's callback. A deploy with inputs:
+// takes the matrix deploy job; without inputs: it takes the
+// single-environment deploy job instead; the prod deploy job and the rollback
+// job are emitted for every deploy. All four are gated on the workflow having
+// at least one environment - writeDeployJobs' opening condition, which
+// writeRollbackJobs shares - so a deploy whose matrix job is emitted always
+// carries the prod and rollback jobs alongside it.
+func (g *PromoteGenerator) promoteDeployLanes(d *config.DeployConfig) []promoteDeployLane {
+	deployJobsEmitted := len(g.config.Environments) > 0
+	hasInputs := len(d.Inputs) > 0
+	return []promoteDeployLane{
+		{
+			label:                 fmt.Sprintf("matrix deploy job (deploy-%s)", d.Name),
+			emitted:               deployJobsEmitted && hasInputs,
+			threadsOperatorInputs: true,
+		},
+		{
+			// Only emitted for a deploy declaring no inputs:, so it can never
+			// starve an operator input; modeled for completeness.
+			label:                 fmt.Sprintf("single-environment deploy job (deploy-%s)", d.Name),
+			emitted:               deployJobsEmitted && !hasInputs,
+			threadsOperatorInputs: false,
+		},
+		{
+			label:                 fmt.Sprintf("prod deploy job (deploy-%s-prod)", d.Name),
+			emitted:               deployJobsEmitted,
+			threadsOperatorInputs: false,
+		},
+		{
+			label:                 fmt.Sprintf("rollback job (rollback-%s)", d.Name),
+			emitted:               deployJobsEmitted,
+			threadsOperatorInputs: false,
+		},
+	}
+}
+
+// validateRequiredInputs checks that every input a deploy callback declares as
+// required is passed by every job the promote workflow emits that calls it.
+//
+// The contract inputs (environment, sha, image_tag, image_digest) are threaded
+// by promote's own wiring on every deploy lane, so they stay blanket-available
+// here with one deliberate exception: the rollback lane has no source for
+// image_tag or image_digest (preflight resolves no image tag for the rollback
+// target), so a callee that requires either is refused whenever rollback jobs
+// are emitted (#698; #664 tracks giving rollback a real image-tag source).
+// The remaining per-lane gaps - the matrix deploy job threads image_tag/
+// image_digest only when the manifest wires them under the deploy's inputs:,
+// and the prod and rollback jobs never thread image_digest - are tracked
+// separately (#664) and are otherwise not this check's business.
+//
+// A declared dry_run is counted separately from both sets: the dry_run
+// passthrough threads github.event.inputs.dry_run, not a preflight output, so
+// it is providable exactly when the callee declares the input (#698), which is
+// when the deploy jobs emit the passthrough - the same validation/emission
+// agreement the orchestrate generator follows (#684).
+//
+// An operator input the manifest declares under the deploy's inputs: is
+// threaded only by the matrix deploy job, so it counts as available only
+// there. Where promote also emits the prod deploy job, the rollback job, or
+// the single-environment deploy job for that deploy - which is every promote
+// workflow with at least one environment - a callback that requires it would
+// produce calls GitHub rejects at dispatch, so generation fails instead with a
+// message naming the deploy, the input, and the starving lane(s). A required
+// input no lane threads at all (neither a contract input nor manifest
+// declared) keeps the unchanged refusal.
 func (g *PromoteGenerator) validateRequiredInputs() error {
 	// image_tag and image_digest are available on the deploy lanes, which
 	// thread preflight's source_image_* outputs, but the rollback lane has no
@@ -217,14 +306,10 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		// rejected as unprovidable while the emitted with: block satisfies it.
 		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 
-		// In the promote workflow, the contract inputs come from preflight
-		// outputs and the operator inputs the manifest declares under the
-		// deploy's inputs: come from the per-promotion matrix entries the
-		// preflight's matrix-building step serializes, so both sets are
-		// providable and the check must count them. Counting only the
-		// contract names rejected manifests whose generated promote workflow
-		// actually works: the matrix path threads every inputs: key.
-		available := map[string]bool{
+		// The contract names are available on every lane; the manifest
+		// operator inputs are available on the matrix deploy job. The list is
+		// the no-lane message's available set.
+		contract := map[string]bool{
 			"environment":  true,
 			"sha":          true,
 			"image_tag":    true,
@@ -233,26 +318,52 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		names := []string{"environment", "sha", "image_tag", "image_digest"}
 		extra := make([]string, 0, len(d.Inputs))
 		for name := range d.Inputs {
-			if !available[name] {
-				available[name] = true
+			if !contract[name] {
 				extra = append(extra, name)
 			}
 		}
 		sort.Strings(extra)
 		names = append(names, extra...)
 
+		lanes := g.promoteDeployLanes(&d)
 		for _, required := range requiredInputs {
-			if !available[required] {
-				if required == "dry_run" && declared["dry_run"] {
-					continue
+			if required == "dry_run" && declared["dry_run"] {
+				continue
+			}
+			if contract[required] {
+				// The rollback lane has no source for the image inputs
+				// (#698), so a callee that requires one is refused whenever
+				// rollback jobs are emitted, manifest wiring notwithstanding.
+				if rollbackEmitted && isRollbackUnsourcedImageInput(required) {
+					errs = append(errs, rollbackUnsourcedImageInputError(d.Name, required))
 				}
+				continue
+			}
+			if _, operatorInput := d.Inputs[required]; !operatorInput {
+				// Neither a contract input nor manifest-declared: no lane
+				// threads it, not even the matrix deploy job, which emits
+				// only declared inputs: keys.
 				errs = append(errs, fmt.Sprintf(
 					"deploy-%s requires input '%s' but it cannot be provided in promote workflow (available: %s)",
 					d.Name, required, strings.Join(names, ", ")))
 				continue
 			}
-			if rollbackEmitted && isRollbackUnsourcedImageInput(required) {
-				errs = append(errs, rollbackUnsourcedImageInputError(d.Name, required))
+			// Operator input: only the matrix deploy job threads it. Name
+			// every other emitted lane that calls the callee without it.
+			var starving []string
+			for _, lane := range lanes {
+				if lane.emitted && !lane.threadsOperatorInputs {
+					starving = append(starving, "the "+lane.label)
+				}
+			}
+			if len(starving) > 0 {
+				verb := "do"
+				if len(starving) == 1 {
+					verb = "does"
+				}
+				errs = append(errs, fmt.Sprintf(
+					"deploy-%s requires input '%s' but %s %s not pass it (operator inputs under the deploy's inputs: are threaded only by the matrix deploy job)",
+					d.Name, required, strings.Join(starving, " and "), verb))
 			}
 		}
 	}

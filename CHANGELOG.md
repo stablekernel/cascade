@@ -83,14 +83,19 @@ A `Migration` section is added to any release that bumps `schema_version`.
   exclusions, which existed only to mask this generator style, so the rule is
   now enforced.
 
-- **generate:** Promote's required-input validation now counts the operator
-  inputs a manifest declares under a deploy's `inputs:`, fixing a
-  false positive: the matrix deploy job threads every such input as
-  `matrix.<name>`, so a callback declaring one of them `required: true`
-  generates and runs, but the check rejected the manifest outright with
-  "cannot be provided in promote workflow". The error message now lists the
-  manifest-declared inputs among the available set; a required input that is
-  neither a contract input nor manifest-declared still fails.
+- **generate:** Promote's required-input validation is lane-aware: an operator
+  input a manifest declares under a deploy's `inputs:` counts as available
+  only on the matrix deploy job, the one promote job that threads it. The
+  prod deploy job, the rollback job, and the single-environment deploy path
+  call the same callback without operator inputs, and GitHub rejects a
+  reusable-workflow call that omits a required input (the same shape
+  actionlint's `[workflow-call]` check refuses), so a callback declaring an
+  operator input `required: true` fails generation with a message naming the
+  deploy, the input, and the lane(s) that omit it. The contract inputs
+  (`environment`, `sha`, `image_tag`, `image_digest`) remain available on
+  every lane, and a required input that is neither a contract input nor
+  manifest-declared still fails with the previous message, whose available
+  list now includes the manifest-declared inputs.
 
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now thread the full deploy input surface to the configured deploy callback

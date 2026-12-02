@@ -7,18 +7,22 @@ description: |
   override keyed on the resolved target environment, and the image_tag the
   depends_on build callback emitted.
 
-  The deploy callback declares `environment`, `release_channel` (REQUIRED),
+  The deploy callback declares `environment` (required), `release_channel`,
   and `image_tag` as workflow_call inputs and echoes them on one dedicated
-  log line. The hotfix_merged step's expect_log asserts that line, carrying
-  environment=test (resolved by the context job from the merged resolution
-  PR's base ref and threaded through the one-entry matrix), image_tag=
-  hotfix-image (the build callback's declared output, threaded from the
-  depends_on build job), and release_channel=hotfix-stable (the
-  env_inputs[test] override, selected at run time by the context job's jq
-  merge over the manifest default). This is the assertion a reviewer turns
-  red by reverting the with: threading alone: a caller that drops the
-  required release_channel fails the reusable-workflow dispatch, and one
-  that drops environment or image_tag logs an empty value, so the expect_log
+  log line. `release_channel` is deliberately not `required: true`: promote's
+  prod deploy job and rollback job (and the standalone rollback workflow's
+  deploy job) call the same callback without operator inputs - only the
+  matrix deploy job threads them - so a callback that required one would fail
+  `cascade generate-workflow` outright instead of generating a workflow whose
+  prod and rollback dispatches GitHub rejects. The hotfix_merged step's
+  expect_log asserts the echoed line, carrying environment=test (resolved by
+  the context job from the merged resolution PR's base ref and threaded
+  through the one-entry matrix), image_tag=hotfix-image (the build callback's
+  declared output, threaded from the depends_on build job), and
+  release_channel=hotfix-stable (the env_inputs[test] override, selected at
+  run time by the context job's jq merge over the manifest default). This is
+  the assertion a reviewer turns red by reverting the with: threading alone:
+  a caller that drops any of the three logs an empty value, so the expect_log
   line goes red while the emitted workflow source still carries the marker
   text. A workflow_files contains check would stay green there, which is
   why the runtime assertion targets the job's log line instead.
@@ -56,10 +60,13 @@ config:
 # outputs the hotfix deploy lane sources image_tag and image_digest from
 # (orchestrate's direct-dependency rule), and emits a stable image_tag value
 # the deploy callback can echo back. The deploy callback declares the inputs
-# under test - release_channel as REQUIRED, so a generated caller that drops
-# it fails the reusable-workflow dispatch rather than silently logging an
-# empty value - and echoes all three on a single dedicated line so the
+# under test and echoes all of them on a single dedicated line so the
 # expect_log assertion proves all of them arrived in one substring.
+# release_channel is declared but not required: promote's prod deploy job and
+# rollback job call the same callback without operator inputs (only the
+# matrix deploy job threads them), so a required operator input fails
+# generate-workflow rather than producing prod/rollback dispatches GitHub
+# would reject; the echoed line still proves the hotfix lane threads it.
 setup_workflows:
   ".github/workflows/build.yaml": |
     name: build
@@ -108,7 +115,7 @@ setup_workflows:
             required: false
             type: string
           release_channel:
-            required: true
+            required: false
             type: string
     jobs:
       deploy:
