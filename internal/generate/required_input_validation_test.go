@@ -13,11 +13,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// writeBuildStubRequiredInputs writes a build callback stub whose workflow_call
-// inputs are declared with the caller-chosen required flag (required: true
-// entries carry no default, so ParseWorkflowRequiredInputs counts them). The
-// input order is sorted for a deterministic stub.
-func writeBuildStubRequiredInputs(t *testing.T, required map[string]bool) string {
+// writeCallbackStubRequiredInputs writes a reusable callback workflow whose
+// workflow_call inputs are declared with the caller-chosen required flag
+// (required: true entries carry no default, so ParseWorkflowRequiredInputs
+// counts them) into .github/workflows/<filename> under a fresh temp repo
+// layout, returning the base directory the generators read the callee from.
+// The input order is sorted for a deterministic stub.
+func writeCallbackStubRequiredInputs(t *testing.T, filename, displayName string, required map[string]bool) string {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
@@ -34,7 +36,7 @@ func writeBuildStubRequiredInputs(t *testing.T, required map[string]bool) string
 			fmt.Fprintf(&inputs, "      %s:\n        required: false\n        type: string\n", name)
 		}
 	}
-	stub := fmt.Sprintf(`name: Build
+	stub := fmt.Sprintf(`name: %s
 on:
   workflow_call:
     inputs:
@@ -44,9 +46,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: 'true'
-`, inputs.String())
-	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", "build.yaml"), []byte(stub), 0o644))
+`, displayName, inputs.String())
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", filename), []byte(stub), 0o644))
 	return dir
+}
+
+// writeBuildStubRequiredInputs writes a build callback stub whose workflow_call
+// inputs are declared with the caller-chosen required flag.
+func writeBuildStubRequiredInputs(t *testing.T, required map[string]bool) string {
+	t.Helper()
+	return writeCallbackStubRequiredInputs(t, "build.yaml", "Build", required)
 }
 
 // requiredInputManifestConfig returns a builds-only manifest with one build

@@ -29,6 +29,21 @@ A `Migration` section is added to any release that bumps `schema_version`.
   the rollback redeploys by `sha` alone. Threading the rollback target's real
   image tag needs a new preflight output and remains follow-up work.
 
+- **generate:** Generation now refuses a manifest whose promote rollback jobs
+  would call a deploy callback that requires `image_tag` or `image_digest`
+  (#698). Since the rollback `with:` block no longer threads `image_tag`, the
+  rollback call would omit a required input and fail its dispatch, so
+  generation fails instead with an error naming the deploy and the input and
+  saying the promote rollback jobs have no source for it yet (#664 tracks
+  giving rollback a real image-tag source). The refusal follows the rollback
+  jobs' own emission condition - at least one environment and at least one
+  deploy, local or external-block - so a manifest with no environments, and a
+  callee that declares `image_tag` only as optional, still generates. This is
+  a breaking validation change, and a deliberate one: what the rejected
+  manifests relied on was a commit SHA being passed as `image_tag`. Make the
+  input optional until rollback resolves the rollback target's real image
+  tag (#664).
+
 - **generate:** The promote workflow's `rollback-<name>` jobs now gate the
   `environment` and `sha` inputs they thread to a deploy callback on the
   callee's declared `workflow_call` inputs, with the standard cross-repo

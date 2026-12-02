@@ -197,6 +197,17 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		"image_digest": "preflight.outputs.source_image_digest",
 	}
 
+	// image_tag and image_digest are available on the deploy lanes, which
+	// thread preflight's source_image_* outputs, but the rollback lane has no
+	// source for either: preflight resolves no image tag for the rollback
+	// target, so writeRollbackWith passes neither and a callee that requires
+	// one gets a rollback call GitHub rejects for the missing required input.
+	// Refuse that shape at generate time, but only when a rollback job will
+	// actually be emitted - writeRollbackJobs' own condition, mirrored by
+	// rollbackJobsEmitted - so deploys that get no rollback job are
+	// unaffected (#698; #664 tracks giving rollback a real image-tag source).
+	rollbackEmitted := g.rollbackJobsEmitted()
+
 	var errors []string
 
 	for _, d := range g.config.Deploys {
@@ -222,6 +233,31 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 				errors = append(errors,
 					fmt.Sprintf("deploy-%s requires input '%s' but it cannot be provided in promote workflow (available: environment, sha, image_tag, image_digest)",
 						d.Name, required))
+				continue
+			}
+			if rollbackEmitted && isRollbackUnsourcedImageInput(required) {
+				errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+			}
+		}
+	}
+
+	// External-block deploys get rollback jobs too, but discoverDeployInputs
+	// parses only config.Deploys, so their callees' required inputs are read
+	// here. A cross-repo callee cannot be read locally; the standard contract
+	// it is assumed to declare (environment/sha/dry_run) carries no image
+	// input, so there is nothing to refuse and the contract pair threads
+	// exactly as before.
+	if rollbackEmitted {
+		for _, ext := range g.config.External {
+			for _, d := range ext.Deploys {
+				if config.IsExternalWorkflow(d.Workflow) {
+					continue
+				}
+				for _, required := range g.requiredDeployInputs(d.Workflow) {
+					if isRollbackUnsourcedImageInput(required) {
+						errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+					}
+				}
 			}
 		}
 	}
@@ -230,6 +266,56 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		return fmt.Errorf("required input validation failed:\n  - %s", strings.Join(errors, "\n  - "))
 	}
 	return nil
+}
+
+// rollbackJobsEmitted reports whether writeRollbackJobs will emit rollback
+// jobs for this manifest: it skips emission when no deploy is configured at
+// all (local or external-block) or when no environment is, because the
+// rollback jobs' needs: would then reference deploy jobs that do not exist.
+// Whenever emission happens at all, every configured deploy - local and
+// external-block alike - gets a rollback job, so this single predicate
+// decides it for all of them.
+func (g *PromoteGenerator) rollbackJobsEmitted() bool {
+	return (len(g.config.Deploys) > 0 || len(g.config.External) > 0) &&
+		len(g.config.Environments) > 0
+}
+
+// isRollbackUnsourcedImageInput reports whether an input name is one the
+// promote rollback lane cannot source: the deploy lanes thread both from
+// preflight's source_image_* outputs, but preflight resolves no image tag or
+// digest for the rollback target (its rollback_sha is a commit SHA, not an
+// artifact reference), so the rollback with: block passes neither.
+func isRollbackUnsourcedImageInput(input string) bool {
+	return input == "image_tag" || input == "image_digest"
+}
+
+// rollbackUnsourcedImageInputError is the refusal a promote rollback callee
+// that requires image_tag or image_digest generates with. #664 tracks giving
+// the rollback lane a real source for the rollback target's image tag.
+func rollbackUnsourcedImageInputError(deployName, input string) string {
+	return fmt.Sprintf("deploy-%s requires input '%s' but the promote rollback jobs have no source for it yet (#664)",
+		deployName, input)
+}
+
+// requiredDeployInputs returns the workflow_call inputs a deploy callback
+// marks required (required: true with no default), parsed from the local
+// workflow file under baseDir. A cross-repo callee cannot be read locally and
+// an unreadable or unparsable one yields nothing, mirroring
+// declaredCallbackInputs: nothing is known about the callee, so nothing is
+// threaded and nothing is refused.
+func (g *PromoteGenerator) requiredDeployInputs(workflow string) []string {
+	if config.IsExternalWorkflow(workflow) {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(g.baseDir, normalizeWorkflowPath(workflow)))
+	if err != nil {
+		return nil
+	}
+	required, err := ParseWorkflowRequiredInputs(data)
+	if err != nil {
+		return nil
+	}
+	return required
 }
 
 // deployHasInput checks if a deploy workflow accepts a specific input
@@ -1117,7 +1203,10 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 // (preflight's source_image_tag), but preflight resolves no image tag for the
 // rollback target - rollback_sha is the target env's pre-promote commit SHA,
 // not an artifact tag - so there is no honest value to pass. The rollback
-// redeploys by sha alone.
+// redeploys by sha alone. A callee that requires image_tag or image_digest
+// would therefore get a rollback call GitHub rejects for the missing required
+// input, so validateRequiredInputs refuses that shape at generate time (#698;
+// #664 tracks giving rollback a real image-tag source).
 func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}) {
 	declared := g.declaredDeployInputs(workflow, operatorInputs)
 	var withLines []string
