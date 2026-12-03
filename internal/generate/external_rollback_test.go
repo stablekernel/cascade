@@ -261,3 +261,75 @@ func TestPromoteGenerator_RollbackJob_InputGating(t *testing.T) {
 		assert.Equal(t, "${{ needs.preflight.outputs.rollback_sha }}", with["sha"])
 	})
 }
+
+// TestPromoteGenerator_RollbackJob_ThreadsDeclaredDryRun guards the rollback
+// half of the dry_run validation/emission agreement (#706): a callee that
+// declares dry_run - required or optional - receives the same null-safe
+// passthrough on the rollback jobs that the deploy jobs thread, so a required
+// dry_run no longer passes generation only to starve the rollback call at
+// dispatch (the shape where promote's required-input exemption counted the
+// deploy lanes' passthrough while the rollback with: block carried none). The
+// passthrough follows the callee's declared workflow_call inputs through the
+// shared declaredCallbackInputs rule - the same line the hotfix rollback lanes
+// thread - so an undeclared dry_run is never passed, and a cross-repo callee is
+// assumed to declare it under the standard contract.
+func TestPromoteGenerator_RollbackJob_ThreadsDeclaredDryRun(t *testing.T) {
+	t.Run("declared dry_run threads the passthrough", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run")
+		job := generatedJobFromDir(t, rollbackRequiredInputConfig(), dir, "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"a declaring callee must receive the same null-safe dry_run passthrough on the rollback lane")
+	})
+
+	t.Run("undeclared dry_run is not passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		job := generatedJobFromDir(t, rollbackRequiredInputConfig(), dir, "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.NotContains(t, with, "dry_run",
+			"the rollback job must not pass the dry_run input a callee does not declare")
+	})
+
+	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
+		cfg := rollbackRequiredInputConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		job := generatedJobFromDir(t, cfg, "", "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
+	})
+
+	t.Run("required dry_run generates and the rollback call carries it", func(t *testing.T) {
+		// The site-4 regression: a callee that declares dry_run required with
+		// no default passes promote's required-input validation through the
+		// dry_run exemption, so the rollback with: block must satisfy the
+		// input too - previously the exemption was backed only by the deploy
+		// lanes' passthrough, and the rollback call failed its dispatch.
+		dir := writePromoteDeployStubRequired(t, map[string]bool{
+			"environment": false,
+			"sha":         false,
+			"dry_run":     true,
+		})
+		content, err := NewPromoteGenerator(rollbackRequiredInputConfig(), dir).Generate()
+		require.NoError(t, err,
+			"a required dry_run on a declaring callee is satisfied on every promote lane and must not fail generation")
+
+		rollback := generatedJobFromContent(t, content, "rollback-app")
+		with, ok := rollback["with"].(map[string]interface{})
+		require.True(t, ok, "the rollback job must thread a with: block")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"the rollback call must carry the required dry_run input")
+
+		deploy := generatedJobFromContent(t, content, "deploy-app")
+		deployWith, ok := deploy["with"].(map[string]interface{})
+		require.True(t, ok, "the deploy job must thread a with: block")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", deployWith["dry_run"],
+			"the deploy job keeps its own passthrough; the fix adds the rollback lane's")
+	})
+}

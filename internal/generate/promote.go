@@ -225,11 +225,13 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 
 		// The dry_run passthrough threads github.event.inputs.dry_run, not a
 		// preflight output, so it is counted separately: it is providable
-		// exactly when the callee declares the input, which is when the deploy
-		// jobs emit the passthrough (#698). This mirrors the orchestrate
-		// generator's validation/emission agreement for dry_run (#684), so a
-		// required dry_run on a declaring callee passes instead of being
-		// rejected as unprovidable while the emitted with: block satisfies it.
+		// exactly when the callee declares the input, which is when every
+		// promote lane - the deploy jobs and the rollback jobs alike, the
+		// latter since #706 - emits the passthrough. This mirrors the
+		// orchestrate generator's validation/emission agreement for dry_run
+		// (#684), so a required dry_run on a declaring callee passes instead
+		// of being rejected as unprovidable while the emitted with: blocks
+		// satisfy it.
 		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 
 		for _, required := range requiredInputs {
@@ -1704,6 +1706,15 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 // would therefore get a rollback call GitHub rejects for the missing required
 // input, so validateRequiredInputs refuses that shape at generate time (#698;
 // #664 tracks giving rollback a real image-tag source).
+//
+// dry_run threads the same null-safe passthrough the deploy jobs use whenever
+// the callee declares it (#706): a rollback that fires during a dry-run promote
+// (a supports_dry_run deploy failing its emulation) re-invokes the callback in
+// emulation too, and a rollback on a real promote passes a real false. This is
+// what backs validateRequiredInputs' dry_run exemption on the rollback lane -
+// previously the exemption counted only the deploy jobs' passthrough, so a
+// callee declaring dry_run required passed generation and then failed the
+// rollback call's dispatch for the missing input.
 func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}) {
 	declared := g.declaredDeployInputs(workflow, operatorInputs)
 	var withLines []string
@@ -1712,6 +1723,9 @@ func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow strin
 	}
 	if declared["sha"] {
 		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.rollback_sha }}")
+	}
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 	if len(withLines) == 0 {
 		return
