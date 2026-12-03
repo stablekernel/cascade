@@ -51,6 +51,57 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** The promote workflow's single-environment and prod deploy jobs
+  (`deploy-<name>` without declared inputs, and `deploy-<name>-prod`) now gate
+  the `environment` and `sha` inputs they thread to a deploy callback on the
+  callee's declared `workflow_call` inputs (#706), the same rule the promote
+  rollback jobs and the promote dry_run pass-through already follow and the
+  hotfix lanes set, with the standard cross-repo contract
+  (environment/sha/dry_run) as the fallback for a callee whose workflow cannot
+  be read locally. Both jobs previously threaded environment and sha
+  unconditionally, so a local callee that declared neither - or only some - of
+  them produced a reusable-workflow call GitHub rejects at parse. A callee that
+  declares none of the contract inputs now gets no `with:` block, one that
+  declares only some receives those alone, an unreadable local callee gets no
+  `with:` block rather than inputs its callee might reject, and the declared
+  `image_tag`/`image_digest` inputs keep their existing preflight sources. The
+  retry shims re-invoke the same gated `with:` block, so a retried deploy is
+  subject to the same rule. The byte-identical baseline golden moved
+  accordingly and deliberately: its deploy callback stub declares
+  `environment`, `bundle`, and `dry_run` but not `sha`, so the baseline promote
+  workflow no longer passes `sha` to a callee that does not declare it - the
+  exact shape the issue called out.
+
+- **generate:** The standalone rollback workflow (`cascade-rollback.yaml`) now
+  gates the `environment` and `sha` inputs its deploy jobs thread to a deploy
+  callback on the callee's declared `workflow_call` inputs (#706), through the
+  same shared `declaredCallbackInputs` helper every other deploy lane uses,
+  with the standard cross-repo contract (environment/sha/dry_run) as the
+  fallback for a cross-repo callee and no `with:` block for a local callee that
+  declares none of the contract inputs. The deploy jobs previously threaded
+  environment and sha unconditionally. The baseline golden moved the same way
+  as promote's: the stub callee does not declare `sha`, so the rollback deploy
+  jobs no longer pass it.
+
+- **generate:** Orchestrate's `dry_run` pass-through now follows the callee's
+  declared `workflow_call` inputs rather than the `supports_dry_run` opt-in
+  (#706), the same change promote's dry_run pass-through already made: a
+  callback that declares `dry_run` receives the null-safe boolean passthrough
+  whether or not it opts in, and a
+  callback that does not declare it never receives the input - previously a
+  `supports_dry_run` callback whose workflow did not declare `dry_run` got a
+  reusable-workflow call GitHub rejects at parse. `supports_dry_run` keeps only
+  its skip role: promote's deploy jobs still run during a dry-run promote
+  instead of being skipped when it is set. Orchestrate has no generator-side
+  dry-run skip for a callback, so there the field no longer affects emission at
+  all, and `validate`'s `supports_dry_run` is now advisory (documented as
+  such). A deploy callback that declares `dry_run` required now generates on
+  every surface; on orchestrate it previously failed generation unless the
+  deploy also opted in, even though the opt-in never made the emitted call
+  carry the input. The baseline orchestrate golden gained the passthrough on
+  its two deploy jobs because the stub callee declares `dry_run`; on a real
+  run the line renders the same `false` a boolean `dry_run` input defaults to.
+
 - **generate:** The promote workflow's rollback jobs no longer thread
   `image_tag` to a deploy callback that declares it (#698). The value they
   threaded was preflight's `changelog_base_sha` - the target environment's
