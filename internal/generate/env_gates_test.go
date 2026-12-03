@@ -138,7 +138,10 @@ func TestEnvGates_Orchestrate_BuildJob_NoEnvironmentKey(t *testing.T) {
 // target_env output when any environment has gha_environment configured.
 func TestEnvGates_Promote_SingleDeployJob_WithGHAEnvironment(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeStubWorkflow(t, tmpDir, "deploy.yaml")
+	// The callee declares environment: the with: input is gated on the
+	// callee's declared workflow_call inputs (#706), and this test's claim is
+	// that a declaring callee still receives the environment name via with:.
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment")
 
 	cfg := &config.TrunkConfig{
 		TrunkBranch: "main",
@@ -197,7 +200,9 @@ func TestEnvGates_Promote_SingleDeployJob_WithoutGHAEnvironment(t *testing.T) {
 // environment: key, which GHA forbids on a uses: job.
 func TestEnvGates_Promote_ProdDeployJob_WithGHAEnvironment(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeStubWorkflow(t, tmpDir, "deploy.yaml")
+	// Declares environment so the with: input survives the declared-inputs
+	// gating (#706); the test's claim is the with: threading, not the gating.
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment")
 
 	cfg := &config.TrunkConfig{
 		TrunkBranch: "main",
@@ -263,7 +268,7 @@ func TestEnvGates_Promote_ProdDeployJob_WithoutGHAEnvironment(t *testing.T) {
 // per-env lookup for the prod job).
 func TestEnvGates_Promote_ProdDeployJob_OnlyFinalEnvGated(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeStubWorkflow(t, tmpDir, "deploy.yaml")
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment")
 
 	cfg := &config.TrunkConfig{
 		TrunkBranch: "main",
