@@ -1497,6 +1497,23 @@ func (g *HotfixGenerator) writeDeployJobs(sb *strings.Builder, plans []*hotfixDe
 // matrix deploy strategy. fail-fast is moot with exactly one entry but is
 // emitted false to match promote's strategy shape. A deploy that threads no
 // matrix input emits nothing, keeping today's matrix-free job.
+//
+// The include expression guards on needs.context.result: the workflow file
+// carries two triggers, and the context job runs only on the
+// pull_request(closed) path, so a runner that evaluates every job's strategy
+// even on the workflow_dispatch path - where the plan/apply jobs run and the
+// context job is skipped - sees needs.context.outputs.deploy_<name>_matrix
+// unresolved. act v0.2.99 does exactly that (its plan executor evaluates each
+// job's strategy before any if: gate) and leaves a skipped job's declared
+// outputs uninterpolated, so the raw "${{ steps.ctx.outputs... }}" text
+// reaches fromJSON and the run dies parsing the matrix. The expression
+// therefore falls back to '[]', a zero-entry matrix that leaves the job
+// skipped exactly as its if: gate already decided. On the merged path the
+// guard is a no-op: the deploy job's needs gate carries no status override
+// and the rollback job's non-empty rollback_sha output gate can only hold
+// after the context job succeeded, so the matrix is evaluated only when
+// needs.context.result == 'success' selects the real one-entry matrix, and
+// GitHub's behavior is unchanged.
 func writeHotfixDeployMatrixStrategy(sb *strings.Builder, plan *hotfixDeployPlan, deployName string) {
 	if !plan.needsMatrix {
 		return
@@ -1505,7 +1522,7 @@ func writeHotfixDeployMatrixStrategy(sb *strings.Builder, plan *hotfixDeployPlan
 	sb.WriteString("    strategy:\n")
 	sb.WriteString("      fail-fast: false\n")
 	sb.WriteString("      matrix:\n")
-	fmt.Fprintf(sb, "        include: ${{ fromJSON(needs.context.outputs.deploy_%s_matrix) }}\n", outputName)
+	fmt.Fprintf(sb, "        include: ${{ fromJSON(needs.context.result == 'success' && needs.context.outputs.deploy_%s_matrix || '[]') }}\n", outputName)
 }
 
 // writeHotfixDeployWith emits the with: block a hotfix deploy or rollback job

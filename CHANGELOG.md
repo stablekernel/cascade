@@ -127,7 +127,14 @@ A `Migration` section is added to any release that bumps `schema_version`.
   matching output (`image_tag`, `artifact_id`), so a required image input with
   no producing build fails with an error naming the deploy, the input, and
   the deploy lane - the rollback lane's manifest-state reads alone do not
-  satisfy it.
+  satisfy it. The matrix `include:` guards on `needs.context.result ==
+  'success'` and falls back to `[]`: the hotfix file carries both triggers,
+  the context job runs only on the merged-pull-request path, and a runner
+  that evaluates every job's `strategy` even on the dispatch path (act does,
+  before the `if:` gates) would otherwise feed `fromJSON` the skipped job's
+  unresolved output and die parsing the matrix; the fallback keeps that path
+  evaluable while the merged path - where the context job always succeeded -
+  threads the real one-entry matrix unchanged.
 
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now invoke the configured deploy workflow instead of printing the deploy they

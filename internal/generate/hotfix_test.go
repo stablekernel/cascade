@@ -775,10 +775,46 @@ func TestHotfixGenerator_DeployInputGating(t *testing.T) {
 			block := jobBlock(t, content, jobID)
 			assert.Contains(t, block, "      replicas: ${{ matrix.replicas }}",
 				"%s must thread the declared operator input from its matrix entry", jobID)
-			assert.Contains(t, block, "        include: ${{ fromJSON(needs.context.outputs.deploy_service_matrix) }}",
+			assert.Contains(t, block,
+				"        include: ${{ fromJSON(needs.context.result == 'success' && needs.context.outputs.deploy_service_matrix || '[]') }}",
 				"%s must fan out on the context job's one-entry matrix", jobID)
 			assert.Contains(t, block, "      environment: ${{ matrix.environment }}",
 				"%s must thread the contract environment from the matrix entry", jobID)
+		}
+	})
+
+	t.Run("matrix include survives the dispatch path's skipped context job", func(t *testing.T) {
+		// The hotfix file carries two triggers: workflow_dispatch runs the
+		// plan/apply jobs and pull_request(closed) runs the context/build/
+		// deploy/rollback/finalize chain. The context job is skipped on the
+		// dispatch path, and a runner that still evaluates every job's
+		// strategy there (act v0.2.99's plan executor does, before any if:
+		// gate) sees the skipped job's outputs unresolved - act leaves them
+		// as the raw "${{ steps.ctx.outputs... }}" text, which fromJSON
+		// rejects ("invalid character '$'"), and the raw include scalar then
+		// fails the matrix decode fatally. The include expression must
+		// therefore stay evaluable on both paths: guard on
+		// needs.context.result so a skipped (or failed) context job yields
+		// '[]' - a zero-entry matrix that leaves the job skipped exactly as
+		// its if: gate already decided - while a succeeded context job
+		// threads the real one-entry matrix unchanged. (On GitHub the guard
+		// is a no-op: the deploy job's needs gate and the rollback job's
+		// rollback_sha output gate both mean the matrix is evaluated only
+		// after the context job succeeded.)
+		dir := writeHotfixDeployStub(t, "environment", "sha", "replicas")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Inputs = map[string]interface{}{"replicas": 2}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.Contains(t, block, "needs.context.result == 'success'",
+				"%s must guard the matrix on the context job's result so the skipped-context dispatch path stays evaluable", jobID)
+			assert.Contains(t, block, "|| '[]') }}",
+				"%s must fall back to an empty matrix when the context job did not succeed", jobID)
+			assert.Equal(t, 1, strings.Count(block, "include:"),
+				"%s must carry exactly one include line", jobID)
 		}
 	})
 
@@ -1182,7 +1218,8 @@ func TestHotfixGenerator_DeployMatrixPreflight(t *testing.T) {
 		deploy := jobBlock(t, content, "deploy-service")
 		assert.Contains(t, deploy, "      replicas: ${{ matrix.replicas }}",
 			"the component-scoped deploy must thread the matrix input the same way")
-		assert.Contains(t, deploy, "        include: ${{ fromJSON(needs.context.outputs.deploy_service_matrix) }}",
+		assert.Contains(t, deploy,
+			"        include: ${{ fromJSON(needs.context.result == 'success' && needs.context.outputs.deploy_service_matrix || '[]') }}",
 			"the component-scoped deploy must fan out on the same matrix")
 	})
 }

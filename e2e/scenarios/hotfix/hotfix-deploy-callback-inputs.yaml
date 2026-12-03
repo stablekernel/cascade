@@ -146,8 +146,15 @@ steps:
             - "deploy_service_matrix: ${{ steps.ctx.outputs.deploy_service_matrix }}"
             - "rollback_image_tag: ${{ steps.ctx.outputs.rollback_image_tag }}"
             - "rollback_image_digest: ${{ steps.ctx.outputs.rollback_image_digest }}"
-            # Both deploy lanes fan out on the one-entry matrix.
-            - "include: ${{ fromJSON(needs.context.outputs.deploy_service_matrix) }}"
+            # Both deploy lanes fan out on the one-entry matrix. The include
+            # expression guards on the context job's result: this same file's
+            # workflow_dispatch (plan) path skips the context job, and a
+            # runner that evaluates every job's strategy even on that path
+            # (act v0.2.99 does, before any if: gate) would feed fromJSON the
+            # skipped job's unresolved output and die parsing the matrix; the
+            # '[]' fallback keeps that path evaluable while the merged path
+            # (context succeeded) threads the real one-entry matrix.
+            - "include: ${{ fromJSON(needs.context.result == 'success' && needs.context.outputs.deploy_service_matrix || '[]') }}"
             # The deploy lane threads the image refs from the depends_on
             # build's declared outputs; the rollback lane threads the N-1
             # refs from the context job's manifest-state reads.
