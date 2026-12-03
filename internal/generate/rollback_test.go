@@ -178,6 +178,30 @@ func TestRollbackGenerator_DeployJob_InputGating(t *testing.T) {
 			"an unreadable local callee must not receive a with: block GitHub would reject at parse")
 	})
 
+	t.Run("declared dry_run threads the passthrough", func(t *testing.T) {
+		// The deploy jobs are gated on not-dry-run (rollbackDeployGuard), so
+		// the passthrough renders false whenever a job actually runs - the
+		// same shape the hotfix rollback lanes thread - which keeps a
+		// declaring callee's dry_run input satisfied on every call.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run")
+		job := rollbackGeneratedJob(t, rollbackTestConfig(), dir, "deploy-services")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"a declaring callee must receive the null-safe dry_run passthrough")
+	})
+
+	t.Run("undeclared dry_run is not passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		job := rollbackGeneratedJob(t, rollbackTestConfig(), dir, "deploy-services")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.NotContains(t, with, "dry_run",
+			"a rollback deploy must not pass the dry_run input a callee does not declare")
+	})
+
 	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
 		cfg := rollbackTestConfig()
 		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
@@ -187,6 +211,8 @@ func TestRollbackGenerator_DeployJob_InputGating(t *testing.T) {
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
 		assert.Equal(t, "${{ needs.preflight.outputs.target_sha }}", with["sha"])
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
 	})
 }
 

@@ -436,6 +436,16 @@ func (g *RollbackGenerator) writeDeployJobs(sb *strings.Builder) {
 // reusable-workflow call that passes an input the callee does not declare, so
 // a local callee declaring no contract inputs gets no with: block rather than
 // a call that fails at parse.
+//
+// dry_run threads the same null-safe passthrough the hotfix rollback lanes
+// use whenever the callee declares it (#706): the deploy jobs are gated on
+// not-dry-run (rollbackDeployGuard), so the passthrough renders a real false
+// whenever a job actually runs - which keeps a declaring callee's required
+// dry_run satisfied on the rollback call too. The plain github.event.inputs
+// read (not the guard's client_payload coalescing) is correct here: on the
+// repository_dispatch trigger the coalesced dry_run signal skips the deploy
+// job entirely, so the only values the passthrough can carry to a running job
+// are real falses.
 func (g *RollbackGenerator) writeRollbackDeployWith(sb *strings.Builder, d config.DeployConfig) {
 	declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs)
 	var withLines []string
@@ -444,6 +454,9 @@ func (g *RollbackGenerator) writeRollbackDeployWith(sb *strings.Builder, d confi
 	}
 	if declared["sha"] {
 		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.target_sha }}")
+	}
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 	if len(withLines) == 0 {
 		return
