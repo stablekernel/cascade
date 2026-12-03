@@ -197,3 +197,195 @@ func TestPromoteGenerator_ProdDeployJob_InputGating(t *testing.T) {
 			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
 	})
 }
+
+// declaredInputMatrixDeployConfig is a two-environment manifest whose deploy
+// wires manifest inputs, the shape that takes promote's matrix path (and, with
+// retries, the per-environment fan-out).
+func declaredInputMatrixDeployConfig(retries int) *config.TrunkConfig {
+	return &config.TrunkConfig{
+		TrunkBranch:  "main",
+		Environments: config.EnvNames("dev", "staging", "prod"),
+		Deploys: []config.DeployConfig{
+			{
+				Name:     "app",
+				Workflow: ".github/workflows/deploy.yaml",
+				Triggers: []string{"src/**"},
+				Retries:  retries,
+				Inputs:   map[string]interface{}{"cluster": "dev-eks"},
+			},
+		},
+	}
+}
+
+// TestPromoteGenerator_MatrixDeployJob_InputGating applies the declared-inputs
+// rule to the matrix deploy path (#706): the per-promotion environment was
+// auto-passed whenever the manifest did not wire environment itself, and sha
+// was keyed on the local parse (deployHasInput), which silently dropped sha for
+// a cross-repo callee whose workflow cannot be read. Both now key on the shared
+// declaredCallbackInputs set - the same rule every deploy lane follows - so a
+// local callee that declares neither gets neither, and a cross-repo callee
+// receives the full contract pair (environment/sha/dry_run) the fallback
+// assumes it declares.
+func TestPromoteGenerator_MatrixDeployJob_InputGating(t *testing.T) {
+	t.Run("declared environment and sha thread from the matrix entry", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "cluster")
+		job := generatedJobFromDir(t, declaredInputMatrixDeployConfig(0), dir, "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ matrix.environment }}", with["environment"],
+			"a declaring callee receives the per-promotion environment from the matrix entry")
+		assert.Equal(t, "${{ matrix.sha }}", with["sha"],
+			"a declaring callee receives the per-promotion sha from the matrix entry")
+		assert.Equal(t, "${{ matrix.cluster }}", with["cluster"],
+			"the manifest-wired input keeps threading from the matrix entry")
+	})
+
+	t.Run("undeclared environment is not auto-passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "sha", "cluster")
+		job := generatedJobFromDir(t, declaredInputMatrixDeployConfig(0), dir, "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring sha and the manifest input must receive a with: block")
+		assert.NotContains(t, with, "environment",
+			"the matrix path must not auto-pass the environment input a callee does not declare")
+		assert.Equal(t, "${{ matrix.sha }}", with["sha"])
+	})
+
+	t.Run("cross-repo callee receives the contract pair", func(t *testing.T) {
+		cfg := declaredInputMatrixDeployConfig(0)
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		job := generatedJobFromDir(t, cfg, "", "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ matrix.environment }}", with["environment"],
+			"a cross-repo callee is assumed to declare environment")
+		assert.Equal(t, "${{ matrix.sha }}", with["sha"],
+			"a cross-repo callee is assumed to declare sha; the local-parse lookup never saw it")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
+		assert.Equal(t, "${{ matrix.cluster }}", with["cluster"])
+	})
+}
+
+// TestPromoteGenerator_PerEnvDeployJob_InputGating applies the same rule to the
+// per-environment fan-out (#626's shape): the job stands for one environment,
+// so the environment input is the literal, and every input keys on the callee's
+// declared workflow_call inputs through the shared declaredCallbackInputs set.
+func TestPromoteGenerator_PerEnvDeployJob_InputGating(t *testing.T) {
+	t.Run("declared environment threads as the literal", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "cluster")
+		job := generatedJobFromDir(t, declaredInputMatrixDeployConfig(1), dir, "deploy-app-to-staging")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "staging", with["environment"],
+			"a declaring callee receives the literal environment the job stands for")
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).sha }}", with["sha"])
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).cluster }}", with["cluster"])
+	})
+
+	t.Run("undeclared environment is not auto-passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "sha", "cluster")
+		job := generatedJobFromDir(t, declaredInputMatrixDeployConfig(1), dir, "deploy-app-to-staging")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring sha and the manifest input must receive a with: block")
+		assert.NotContains(t, with, "environment",
+			"the per-environment path must not auto-pass the environment input a callee does not declare")
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).sha }}", with["sha"])
+	})
+
+	t.Run("cross-repo callee receives the contract pair", func(t *testing.T) {
+		cfg := declaredInputMatrixDeployConfig(1)
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		job := generatedJobFromDir(t, cfg, "", "deploy-app-to-staging")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "staging", with["environment"],
+			"a cross-repo callee is assumed to declare environment")
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).sha }}", with["sha"],
+			"a cross-repo callee is assumed to declare sha; the local-parse lookup never saw it")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
+	})
+}
+
+// externalDeployInputGatingConfig is a two-environment manifest with one
+// external-block deploy, the shape writeExternalDeployJobs emits deploy-<name>
+// and deploy-<name>-prod jobs for. A local workflow path makes the callee
+// readable from the primary repo; a cross-repo path keeps the standard
+// contract fallback.
+func externalDeployInputGatingConfig(workflow string) *config.TrunkConfig {
+	return &config.TrunkConfig{
+		TrunkBranch:  "main",
+		Environments: config.EnvNames("dev", "prod"),
+		External: []config.ExternalRepoConfig{{
+			Repo: "example/satellite-cdk",
+			Ref:  "main",
+			Deploys: []config.ExternalDeployConfig{
+				{Name: "cdk", Workflow: workflow},
+			},
+		}},
+	}
+}
+
+// TestPromoteGenerator_ExternalDeployJob_InputGating applies the declared-inputs
+// rule to the external-block deploy jobs (#706): writeExternalDeployJobs threaded
+// environment and sha unconditionally, which is right for a cross-repo callee
+// (the standard contract) but wrong for an external-block deploy that references
+// a workflow living in the primary repo - that callee is readable locally, so
+// its declared inputs must gate the call like any other local deploy.
+func TestPromoteGenerator_ExternalDeployJob_InputGating(t *testing.T) {
+	t.Run("local-workflow external deploy is gated on its declared inputs", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment")
+		job := generatedJobFromDir(t, externalDeployInputGatingConfig(".github/workflows/deploy.yaml"), dir, "deploy-cdk")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a local callee declaring environment must receive a with: block")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.NotContains(t, with, "sha",
+			"the local callee does not declare sha, so the external deploy job must not pass it")
+	})
+
+	t.Run("local-workflow external prod deploy is gated on its declared inputs", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "sha")
+		job := generatedJobFromDir(t, externalDeployInputGatingConfig(".github/workflows/deploy.yaml"), dir, "deploy-cdk-prod")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a local callee declaring sha must receive a with: block")
+		assert.Equal(t, "${{ needs.preflight.outputs.prod_sha }}", with["sha"])
+		assert.NotContains(t, with, "environment",
+			"the local callee does not declare environment, so the external prod deploy job must not pass it")
+	})
+
+	t.Run("local-workflow external deploy with no declared inputs gets no with block", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t)
+		job := generatedJobFromDir(t, externalDeployInputGatingConfig(".github/workflows/deploy.yaml"), dir, "deploy-cdk")
+
+		assert.NotContains(t, job, "with",
+			"a local callee declaring no inputs must not receive a with: block GitHub would reject at parse")
+	})
+
+	t.Run("unreadable local-workflow external deploy gets no with block", func(t *testing.T) {
+		job := generatedJobFromDir(t, externalDeployInputGatingConfig(".github/workflows/deploy.yaml"), t.TempDir(), "deploy-cdk")
+
+		assert.NotContains(t, job, "with",
+			"an unreadable local callee must not receive a with: block GitHub would reject at parse")
+	})
+
+	t.Run("cross-repo external deploy keeps the standard contract", func(t *testing.T) {
+		job := generatedJobFromDir(t, externalDeployInputGatingConfig("org/satellite/.github/workflows/deploy.yaml"), "", "deploy-cdk")
+
+		assert.Equal(t, "org/satellite/.github/workflows/deploy.yaml@main", job["uses"],
+			"a cross-repo external deploy is called at the declared ref")
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.source_sha }}", with["sha"])
+		assert.NotContains(t, with, "dry_run",
+			"the external deploy jobs thread the contract pair; dry_run passthrough is not their shape")
+	})
+}
