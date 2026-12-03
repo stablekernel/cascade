@@ -1277,42 +1277,69 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 
 // writeSingleDeployWith emits the with: block of the single (no declared
 // inputs) deploy job: preflight's target environment and source sha, plus the
-// optional image inputs. The dry_run passthrough is gated on the callee's
-// declared workflow_call inputs (#705), the same rule every deploy lane
-// follows. Extracted so the job and its retry shims share one emission.
+// optional image inputs. Every input is gated on the callee's declared
+// workflow_call inputs through the shared declaredCallbackInputs helper
+// (#706) - the same rule the promote rollback jobs (#705) and the hotfix
+// lanes (#696) follow, with the standard cross-repo contract
+// (environment/sha/dry_run) as the fallback for a callee whose workflow
+// cannot be read locally. GitHub rejects a reusable-workflow call that passes
+// an input the callee does not declare, so a local callee declaring none of
+// the contract inputs gets no with: block, and one that declares only some of
+// them receives those alone. Extracted so the job and its retry shims share
+// one emission.
 func (g *PromoteGenerator) writeSingleDeployWith(sb *strings.Builder, d *config.DeployConfig) {
-	sb.WriteString("    with:\n")
-	sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
-	sb.WriteString("      sha: ${{ needs.preflight.outputs.source_sha }}\n")
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")
+	}
+	if declared["sha"] {
+		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.source_sha }}")
+	}
 	// Pass image_tag if the deploy workflow accepts it
-	if g.deployHasInput(d.Name, "image_tag") {
-		sb.WriteString("      image_tag: ${{ needs.preflight.outputs.source_image_tag }}\n")
+	if declared["image_tag"] {
+		withLines = append(withLines, "      image_tag: ${{ needs.preflight.outputs.source_image_tag }}")
 	}
 	// Additively pass image_digest (the immutable artifact id) when the
 	// deploy workflow declares it. This is gated independently of image_tag
 	// so deploys that only want the digest, only the tag, or both all work.
-	if g.deployHasInput(d.Name, "image_digest") {
-		sb.WriteString("      image_digest: ${{ needs.preflight.outputs.source_image_digest }}\n")
+	if declared["image_digest"] {
+		withLines = append(withLines, "      image_digest: ${{ needs.preflight.outputs.source_image_digest }}")
 	}
 	// When the callback declares the dry_run input, forward the dispatch
 	// input so it can emulate internally. A cross-repo callee is assumed
 	// to declare it (the standard contract).
-	if g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
-		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 
 // writeProdDeployWith emits the with: block of the prod deployment job, with
-// the dry_run passthrough gated on the callee's declared workflow_call inputs
-// (#705) like every deploy lane. Extracted so the job and its retry shims
-// share one emission.
+// every input gated on the callee's declared workflow_call inputs through the
+// shared declaredCallbackInputs helper (#706) - the same rule the single
+// deploy job, the promote rollback jobs (#705), and the hotfix lanes (#696)
+// follow, with the standard cross-repo contract as the fallback for a callee
+// whose workflow cannot be read locally. Extracted so the job and its retry
+// shims share one emission.
 func (g *PromoteGenerator) writeProdDeployWith(sb *strings.Builder, d *config.DeployConfig, finalEnv string) {
-	sb.WriteString("    with:\n")
-	fmt.Fprintf(sb, "      environment: %s\n", finalEnv)
-	sb.WriteString("      sha: ${{ needs.preflight.outputs.prod_sha }}\n")
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, fmt.Sprintf("      environment: %s", finalEnv))
+	}
+	if declared["sha"] {
+		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.prod_sha }}")
+	}
 	// Pass image_tag if the deploy workflow accepts it
-	if g.deployHasInput(d.Name, "image_tag") {
-		sb.WriteString("      image_tag: ${{ needs.preflight.outputs.prod_version }}\n")
+	if declared["image_tag"] {
+		withLines = append(withLines, "      image_tag: ${{ needs.preflight.outputs.prod_version }}")
 	}
 	// image_digest is intentionally not threaded on the prod path: there is no
 	// prod_image_digest preflight output today, so prod-path digest pinning is
@@ -1320,8 +1347,15 @@ func (g *PromoteGenerator) writeProdDeployWith(sb *strings.Builder, d *config.De
 	// When the callback declares the dry_run input, forward the dispatch
 	// input so it can emulate internally. A cross-repo callee is assumed
 	// to declare it (the standard contract).
-	if g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
-		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 
