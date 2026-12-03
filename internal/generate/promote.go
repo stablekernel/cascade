@@ -1319,22 +1319,32 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 				sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 			}
 
-			// Passthrough-expression inputs (e.g. ${{ vars.X }}) are excluded
-			// from the matrix JSON and emitted verbatim so GitHub Actions
-			// evaluates them at run time.
+			// Operator-wired manifest inputs are gated on the callee's
+			// declared workflow_call inputs (#706), the way orchestrate's
+			// renderOperatorInputs gates them: GitHub rejects a
+			// reusable-workflow call that passes an input the callee does not
+			// declare. Passthrough expressions are excluded from the matrix
+			// JSON and emitted verbatim for GitHub Actions to evaluate at run
+			// time; an undeclared one is dropped with the rest.
 			passthrough := passthroughInputNames(&d)
 			passSet := make(map[string]struct{}, len(passthrough))
 			for _, name := range passthrough {
 				passSet[name] = struct{}{}
+				if !declared[name] {
+					continue
+				}
 				fmt.Fprintf(sb, "      %s: %s\n", name, passthroughInputValue(&d, name))
 			}
 
 			// Remaining inputs (literals, matrix.* placeholders, resolved
-			// state.* refs) come from the per-promotion matrix entry. Sorted
-			// for deterministic output.
+			// state.* refs) come from the per-promotion matrix entry, under
+			// the same declared-inputs gate. Sorted for deterministic output.
 			matrixNames := make([]string, 0, len(d.Inputs))
 			for inputName := range d.Inputs {
 				if _, ok := passSet[inputName]; ok {
+					continue
+				}
+				if !declared[inputName] {
 					continue
 				}
 				matrixNames = append(matrixNames, inputName)
@@ -1609,19 +1619,28 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 	}
 	// Passthrough-expression inputs (e.g. ${{ vars.X }}) survive verbatim, as
-	// on the matrix path.
+	// on the matrix path - and, like every operator-wired input on both paths,
+	// only for a callee that declares them (#706, the same gate orchestrate's
+	// renderOperatorInputs applies). An undeclared passthrough is dropped
+	// rather than passed as an input GitHub would reject at parse.
 	passthrough := passthroughInputNames(d)
 	passSet := make(map[string]struct{}, len(passthrough))
 	for _, name := range passthrough {
 		passSet[name] = struct{}{}
+		if !declared[name] {
+			continue
+		}
 		fmt.Fprintf(sb, "      %s: %s\n", name, passthroughInputValue(d, name))
 	}
 	// Remaining inputs (literals, resolved state.* refs, and the values the
-	// matrix path keyed on matrix.*) read from the per-environment JSON.
-	// Sorted for deterministic output.
+	// matrix path keyed on matrix.*) read from the per-environment JSON,
+	// under the same declared-inputs gate. Sorted for deterministic output.
 	inputNames := make([]string, 0, len(d.Inputs))
 	for inputName := range d.Inputs {
 		if _, ok := passSet[inputName]; ok {
+			continue
+		}
+		if !declared[inputName] {
 			continue
 		}
 		inputNames = append(inputNames, inputName)

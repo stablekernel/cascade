@@ -1126,6 +1126,10 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 					},
 				},
 			},
+			// The callee declares every wired input: the operator-input
+			// emission is gated on the callee's declared workflow_call inputs
+			// (#706).
+			stubInputs: []string{"environment", "sha", "cluster"},
 			wantContain: []string{
 				"deploy-app:",
 				"name: Deploy app (${{ matrix.environment }})",
@@ -1236,6 +1240,10 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 					},
 				},
 			},
+			// The callee declares every wired input: the operator-input
+			// emission is gated on the callee's declared workflow_call inputs
+			// (#706).
+			stubInputs: []string{"environment", "sha", "version", "stack_name", "region"},
 			wantContain: []string{
 				"deploy-infra:",
 				"name: Deploy infra (${{ matrix.environment }})",

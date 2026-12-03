@@ -14,7 +14,9 @@ import (
 // state-thread -> generate path the CLI uses, asserting the generated promote
 // workflow carries live ${{ vars.* }} expressions (issue #34) and resolves
 // ${{ state.<env>.<field> }} prior-state references (issue #21) from the
-// manifest state block.
+// manifest state block. The deploy callback stub declares every wired input,
+// since the operator-input emission is gated on the callee's declared
+// workflow_call inputs (#706).
 func TestInputExpressionPassthroughE2E(t *testing.T) {
 	tmpDir := t.TempDir()
 	manifestPath := filepath.Join(tmpDir, "manifest.yaml")
@@ -27,7 +29,7 @@ func TestInputExpressionPassthroughE2E(t *testing.T) {
       - prod
     deploys:
       - name: app
-        workflow: .github/workflows/deploy-app.yaml
+        workflow: .github/workflows/deploy.yaml
         inputs:
           environment: ${{ matrix.environment }}
           bucket: ${{ vars.DEPLOY_BUCKET }}
@@ -39,6 +41,9 @@ func TestInputExpressionPassthroughE2E(t *testing.T) {
       version: v3.1.0
 `
 	require.NoError(t, os.WriteFile(manifestPath, []byte(manifest), 0644))
+	// The callee at .github/workflows/deploy.yaml declares the wired inputs,
+	// so the with: block may thread them.
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment", "sha", "bucket", "previous_sha", "region")
 
 	// Mirror the CLI flow: parse config + parse full manifest for state.
 	cfg, err := config.ParseWithKey(manifestPath, "ci")
