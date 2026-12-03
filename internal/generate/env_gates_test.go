@@ -20,7 +20,10 @@ import (
 // never carries a job-level environment: key (GHA forbids it on a uses: job).
 func TestEnvGates_Orchestrate_DeployJob_WithGHAEnvironment(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeStubWorkflow(t, tmpDir, "deploy.yaml")
+	// The callee declares environment: the with: input is gated on the
+	// callee's declared workflow_call inputs (#706), and this test's claim is
+	// that a declaring callee receives the environment name via with:.
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment")
 
 	cfg := &config.TrunkConfig{
 		TrunkBranch: "main",
