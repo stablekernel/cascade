@@ -51,6 +51,32 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** Promote's matrix and per-environment deploy jobs now gate the
+  manifest-wired operator inputs on the callee's declared `workflow_call`
+  inputs (#706), the way orchestrate's operator-input threading always has:
+  an input the local callee does not declare - a literal, a `matrix.*` value,
+  or a `${{ vars.* }}` passthrough - is dropped instead of threaded, so a
+  promote no longer passes an input GitHub rejects at parse. A cross-repo
+  callee is unchanged: the standard-contract fallback seeds every
+  manifest-wired input as declared, so its wiring threads exactly as before.
+  The byte-identical baseline is unmoved; its manifest wires no deploy
+  inputs.
+
+- **generate:** `cascade generate-workflow` now warns about two declared-input
+  hazards #706 leaves visible, through the warning channel it already prints
+  (#706). A callback that sets `supports_dry_run` while its workflow does not
+  declare the `dry_run` input can never receive the dry-run signal - GitHub
+  rejects an undeclared input - so a dry-run dispatch runs it exactly like a
+  real one; and a deploy callback whose workflow does not declare `sha`
+  cannot be keyed to a rollback target: the promote rollback jobs and the
+  standalone rollback workflow re-invoke it with the environment alone, and
+  it redeploys its own default ref. Both warnings name the callback and its
+  workflow and say what to declare; cross-repo callees are skipped because
+  their inputs cannot be read (the standard contract assumes they declare
+  both). The warnings are advisory - generation proceeds. This also gives
+  validate's `supports_dry_run` (parsed via `DryRunSupported`) a generating
+  consumer again.
+
 - **generate:** A deploy callback that declares `dry_run` now receives the
   null-safe passthrough on every lane that previously lacked it: promote's
   `rollback-<name>` jobs, the standalone rollback workflow's deploy jobs, and
@@ -130,10 +156,13 @@ A `Migration` section is added to any release that bumps `schema_version`.
   declared `workflow_call` inputs rather than the `supports_dry_run` opt-in
   (#706), the same change promote's dry_run pass-through already made: a
   callback that declares `dry_run` receives the null-safe boolean passthrough
-  whether or not it opts in, and a
-  callback that does not declare it never receives the input - previously a
-  `supports_dry_run` callback whose workflow did not declare `dry_run` got a
-  reusable-workflow call GitHub rejects at parse. `supports_dry_run` keeps only
+  whether or not it opts in, and a callback that does not declare it never
+  receives the input - previously a `supports_dry_run` callback whose workflow
+  did not declare `dry_run` got a reusable-workflow call GitHub rejects at
+  parse. This covers build and validate callbacks too: the shared emission
+  (`standardWithInputLines`) serves all three callback types, so a build or
+  validate callback that declares `dry_run` receives the passthrough on
+  orchestrate exactly as a deploy callback does. `supports_dry_run` keeps only
   its skip role: promote's deploy jobs still run during a dry-run promote
   instead of being skipped when it is set. Orchestrate has no generator-side
   dry-run skip for a callback, so there the field no longer affects emission at
