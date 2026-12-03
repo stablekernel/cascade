@@ -112,6 +112,84 @@ func TestRollbackGenerator_DeployJobsKeyedOnTargetSha(t *testing.T) {
 	assert.Contains(t, content, "needs.preflight.outputs.target_sha")
 }
 
+// rollbackGeneratedJob renders the rollback workflow from a generator bound to
+// baseDir and returns one job's parsed body, mirroring the promote suite's
+// generatedJobFromDir.
+func rollbackGeneratedJob(t *testing.T, cfg *config.TrunkConfig, baseDir, jobName string) map[string]interface{} {
+	t.Helper()
+
+	content, err := NewRollbackGenerator(cfg, baseDir).Generate()
+	require.NoError(t, err, "the rollback workflow must generate")
+
+	return generatedJobFromContent(t, content, jobName)
+}
+
+// TestRollbackGenerator_DeployJob_InputGating mirrors the promote rollback
+// jobs' declared-input guard (#698) onto the standalone rollback workflow's
+// deploy jobs (#706): GitHub Actions rejects a reusable-workflow call that
+// passes an input the callee does not declare, and writeDeployJobs threaded
+// environment and sha unconditionally. Every with: input is now gated on the
+// callee's declared workflow_call inputs through the same shared
+// declaredCallbackInputs helper the promote rollback jobs and the hotfix lanes
+// use, with the cross-repo fallback to the standard callback contract
+// (environment/sha/dry_run), so a local callee that declares none of the
+// contract inputs gets no with: block and one that declares only some of them
+// receives those alone.
+func TestRollbackGenerator_DeployJob_InputGating(t *testing.T) {
+	t.Run("environment only", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment")
+		job := rollbackGeneratedJob(t, rollbackTestConfig(), dir, "deploy-services")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring environment must receive a with: block")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"],
+			"a rollback deploy must thread the resolved target environment")
+		assert.NotContains(t, with, "sha",
+			"a rollback deploy must not pass the sha input a callee does not declare")
+	})
+
+	t.Run("environment and sha", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		job := rollbackGeneratedJob(t, rollbackTestConfig(), dir, "deploy-services")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.target_sha }}", with["sha"],
+			"a rollback deploy must key the re-deploy on the resolved target SHA")
+	})
+
+	t.Run("no declared inputs means no with block", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t)
+		job := rollbackGeneratedJob(t, rollbackTestConfig(), dir, "deploy-services")
+
+		// Assert the key is absent outright: a bare "with:" header with no
+		// entries would parse as nil and slip past a map type assertion.
+		assert.NotContains(t, job, "with",
+			"a callee declaring no inputs must not receive a with: block GitHub would reject at parse")
+	})
+
+	t.Run("unreadable local callee emits no with block", func(t *testing.T) {
+		// No deploy.yaml exists under the base directory, so the callee's
+		// inputs cannot be discovered and nothing is threaded.
+		job := rollbackGeneratedJob(t, rollbackTestConfig(), t.TempDir(), "deploy-services")
+
+		assert.NotContains(t, job, "with",
+			"an unreadable local callee must not receive a with: block GitHub would reject at parse")
+	})
+
+	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
+		cfg := rollbackTestConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		job := rollbackGeneratedJob(t, cfg, "", "deploy-services")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.target_sha }}", with["sha"])
+	})
+}
+
 func TestRollbackGenerator_FinalizeNeedsWiring(t *testing.T) {
 	g := NewRollbackGenerator(rollbackTestConfig(), "")
 	content, err := g.Generate()

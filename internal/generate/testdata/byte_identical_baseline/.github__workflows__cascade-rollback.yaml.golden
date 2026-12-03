@@ -93,7 +93,6 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ needs.preflight.outputs.target_env }}
-      sha: ${{ needs.preflight.outputs.target_sha }}
 
   deploy-sidecar:
     name: Deploy sidecar
@@ -102,7 +101,6 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ needs.preflight.outputs.target_env }}
-      sha: ${{ needs.preflight.outputs.target_sha }}
 
   finalize:
     name: Finalize
