@@ -51,6 +51,44 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** A deploy callback that declares `dry_run` now receives the
+  null-safe passthrough on the rollback lanes too: promote's `rollback-<name>`
+  jobs and the standalone rollback workflow's deploy jobs thread it exactly as
+  the deploy jobs and the hotfix rollback lanes do (#706). Previously only the
+  deploy jobs carried the passthrough, so a callee that declared `dry_run`
+  required passed promote's required-input validation (the exemption counts the
+  declared passthrough) and then failed the rollback call's dispatch for the
+  missing input. The rollback lanes' passthrough renders `false` whenever their
+  jobs actually run - the standalone rollback's deploy jobs are gated on
+  not-dry-run, and a promote rollback that fires during a dry-run promote
+  re-invokes a `supports_dry_run` callback in emulation - so a real rollback
+  still deploys. The promote `image_tag`/`image_digest` refusal stays
+  rollback-only and unchanged (#664 tracks the rollback image source). The
+  byte-identical baseline moved accordingly: its deploy callback stub declares
+  `dry_run`, so the promote rollback jobs (local and external-block alike, the
+  latter via the cross-repo contract) and the standalone rollback's deploy jobs
+  gain the passthrough line.
+
+- **generate:** The last deploy call sites that passed undeclared inputs now
+  follow the same declared-inputs rule as every other lane (#706). Orchestrate
+  no longer auto-passes `environment` to a callback that does not declare it (a
+  local callee there previously got a call GitHub rejects at parse); promote's
+  matrix and per-environment deploy paths gate their auto-passed `environment`
+  on the callee's declared `workflow_call` inputs instead of threading it
+  whenever the manifest does not wire it; and promote's external-block deploy
+  jobs (`deploy-<name>` / `deploy-<name>-prod`) gate `environment` and `sha` on
+  the callee's declared inputs, so an external block that references a workflow
+  living in the primary repo no longer threads inputs that callee does not
+  declare. A cross-repo callee keeps the standard-contract fallback on every
+  one of these paths, so it receives the same inputs as before - including
+  `sha` on the matrix and per-environment paths, which the old local-parse
+  lookup (it never read a cross-repo file) silently dropped there. The
+  byte-identical baseline moved with the orchestrate half: its build stubs
+  declare no `environment` input (image-build declares only os/arch,
+  bundle-build only image), so the three orchestrate build jobs lose their
+  `environment` line and build-docs loses its whole `with:` block; the two
+  deploy jobs keep theirs because their stub declares it.
+
 - **generate:** The promote workflow's single-environment and prod deploy jobs
   (`deploy-<name>` without declared inputs, and `deploy-<name>-prod`) now gate
   the `environment` and `sha` inputs they thread to a deploy callback on the
