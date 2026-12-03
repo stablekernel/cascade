@@ -252,6 +252,40 @@ func TestPromoteGenerator_MatrixDeployJob_InputGating(t *testing.T) {
 		assert.Equal(t, "${{ matrix.sha }}", with["sha"])
 	})
 
+	t.Run("undeclared wired inputs are dropped", func(t *testing.T) {
+		// The manifest wires cluster and a vars passthrough, but the callee
+		// declares neither: both must be dropped, exactly as orchestrate's
+		// renderOperatorInputs drops them, so the call never passes an input
+		// GitHub would reject at parse.
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		cfg := declaredInputMatrixDeployConfig(0)
+		cfg.Deploys[0].Inputs["bucket"] = "${{ vars.DEPLOY_BUCKET }}"
+		job := generatedJobFromDir(t, cfg, dir, "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ matrix.environment }}", with["environment"])
+		assert.Equal(t, "${{ matrix.sha }}", with["sha"])
+		assert.NotContains(t, with, "cluster",
+			"an undeclared wired input must not thread from the matrix entry")
+		assert.NotContains(t, with, "bucket",
+			"an undeclared passthrough input must not be emitted verbatim")
+	})
+
+	t.Run("declared wired inputs still thread", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "cluster", "bucket")
+		cfg := declaredInputMatrixDeployConfig(0)
+		cfg.Deploys[0].Inputs["bucket"] = "${{ vars.DEPLOY_BUCKET }}"
+		job := generatedJobFromDir(t, cfg, dir, "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the wired inputs must receive a with: block")
+		assert.Equal(t, "${{ matrix.cluster }}", with["cluster"],
+			"a declared wired input keeps threading from the matrix entry")
+		assert.Equal(t, "${{ vars.DEPLOY_BUCKET }}", with["bucket"],
+			"a declared passthrough input keeps threading verbatim")
+	})
+
 	t.Run("cross-repo callee receives the contract pair", func(t *testing.T) {
 		cfg := declaredInputMatrixDeployConfig(0)
 		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
@@ -297,6 +331,36 @@ func TestPromoteGenerator_PerEnvDeployJob_InputGating(t *testing.T) {
 		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).sha }}", with["sha"])
 	})
 
+	t.Run("undeclared wired inputs are dropped", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		cfg := declaredInputMatrixDeployConfig(1)
+		cfg.Deploys[0].Inputs["bucket"] = "${{ vars.DEPLOY_BUCKET }}"
+		job := generatedJobFromDir(t, cfg, dir, "deploy-app-to-staging")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "staging", with["environment"])
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).sha }}", with["sha"])
+		assert.NotContains(t, with, "cluster",
+			"an undeclared wired input must not thread from the per-environment JSON")
+		assert.NotContains(t, with, "bucket",
+			"an undeclared passthrough input must not be emitted verbatim")
+	})
+
+	t.Run("declared wired inputs still thread", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "cluster", "bucket")
+		cfg := declaredInputMatrixDeployConfig(1)
+		cfg.Deploys[0].Inputs["bucket"] = "${{ vars.DEPLOY_BUCKET }}"
+		job := generatedJobFromDir(t, cfg, dir, "deploy-app-to-staging")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the wired inputs must receive a with: block")
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).cluster }}", with["cluster"],
+			"a declared wired input keeps threading from the per-environment JSON")
+		assert.Equal(t, "${{ vars.DEPLOY_BUCKET }}", with["bucket"],
+			"a declared passthrough input keeps threading verbatim")
+	})
+
 	t.Run("cross-repo callee receives the contract pair", func(t *testing.T) {
 		cfg := declaredInputMatrixDeployConfig(1)
 		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
@@ -310,6 +374,8 @@ func TestPromoteGenerator_PerEnvDeployJob_InputGating(t *testing.T) {
 			"a cross-repo callee is assumed to declare sha; the local-parse lookup never saw it")
 		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
 			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).cluster }}", with["cluster"],
+			"the cross-repo fallback seeds the manifest-wired inputs as declared, so cross-repo wiring is unchanged")
 	})
 }
 
