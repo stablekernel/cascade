@@ -359,46 +359,61 @@ on:
 		"orchestrate generator must not forward the uncoerced dry_run value")
 }
 
-// TestOrchestrate_NoSupportsDryRun_NoDryRunInput verifies that a deploy
-// callback without supports_dry_run does NOT receive a dry_run input in the
-// orchestrate workflow, even if dry_run is a dispatch input.
-func TestOrchestrate_NoSupportsDryRun_NoDryRunInput(t *testing.T) {
-	tmpDir := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(tmpDir, ".github/workflows"), 0755))
-
-	deployWorkflow := `
-name: Deploy
-on:
-  workflow_call:
-    inputs:
-      environment:
-        type: string
-`
-	require.NoError(t, os.WriteFile(
-		filepath.Join(tmpDir, ".github/workflows/deploy.yaml"),
-		[]byte(deployWorkflow), 0644,
-	))
-
-	cfg := &config.TrunkConfig{
-		TrunkBranch:  "main",
-		Environments: config.EnvNames("dev"),
-		Deploys: []config.DeployConfig{
-			{
-				Name:     "app",
-				Workflow: ".github/workflows/deploy.yaml",
-				// SupportsDryRun intentionally omitted.
+// TestOrchestrate_DryRunPassthrough_FollowsDeclaredInputs guards orchestrate's
+// half of the declared-inputs rule (#706): standardWithInputLines threads the
+// dry_run passthrough for a callback that declares the input - the same rule
+// promote (#705) and the hotfix lanes (#696) follow - not for one that merely
+// sets supports_dry_run, so orchestrate never passes a dry_run input GitHub
+// would reject at parse. supports_dry_run keeps its own separate role on
+// promote (the deploy jobs' if: guards); orchestrate has no generator-side
+// dry-run skip for a callback, so there the opt-in affects nothing.
+func TestOrchestrate_DryRunPassthrough_FollowsDeclaredInputs(t *testing.T) {
+	newCfg := func(workflow string, supportsDryRun bool) *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:           "app",
+					Workflow:       workflow,
+					SupportsDryRun: supportsDryRun,
+				},
 			},
-		},
+		}
 	}
 
-	gen := NewGenerator(cfg, tmpDir)
-	content, err := gen.Generate()
-	require.NoError(t, err)
+	t.Run("undeclared dry_run is never passed, even with supports_dry_run", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment")
+		content, err := NewGenerator(newCfg(".github/workflows/deploy.yaml", true), dir).Generate()
+		require.NoError(t, err)
 
-	deploySection := extractJobSection(t, content, "deploy-app:")
-	assert.NotContains(t, deploySection,
-		"dry_run: ${{",
-		"non-supports_dry_run callback must not receive dry_run in orchestrate")
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.NotContains(t, deploySection, "dry_run: ${{",
+			"orchestrate must not pass the dry_run input a callee does not declare")
+	})
+
+	t.Run("declared dry_run is passed without supports_dry_run", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "dry_run")
+		content, err := NewGenerator(newCfg(".github/workflows/deploy.yaml", false), dir).Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.Contains(t, deploySection, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"a callee that declares dry_run receives the passthrough regardless of the opt-in")
+	})
+
+	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
+		content, err := NewGenerator(
+			newCfg("org/satellite/.github/workflows/deploy.yaml@v1", false), "").Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.Contains(t, deploySection, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"a cross-repo callee is assumed to declare dry_run under the standard contract")
+	})
 }
 
 // TestOrchestrate_SupportsDryRun_CoercedNotBare verifies the orchestrate

@@ -122,6 +122,7 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ github.event.inputs.environment || 'dev' }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
       bundle: ${{ needs.build-bundle.outputs.bundle }}
 
   deploy-sidecar:
@@ -132,6 +133,7 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ github.event.inputs.environment || 'dev' }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   finalize:
     name: Finalize
