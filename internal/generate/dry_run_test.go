@@ -416,6 +416,46 @@ func TestOrchestrate_DryRunPassthrough_FollowsDeclaredInputs(t *testing.T) {
 	})
 }
 
+// TestOrchestrate_BuildCallback_ThreadsDeclaredDryRun pins that the build
+// callbacks receive the declared dry_run passthrough too (#706 review finding
+// 4): standardWithInputLines is shared by every orchestrate callback type, so
+// a build (or validate) callback that declares dry_run gets the same null-safe
+// passthrough a deploy callback does, and one that does not declare it never
+// receives the input.
+func TestOrchestrate_BuildCallback_ThreadsDeclaredDryRun(t *testing.T) {
+	newCfg := func() *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev"),
+			Builds: []config.BuildConfig{
+				{Name: "app", Workflow: ".github/workflows/build.yaml", Triggers: []string{"src/**"}},
+			},
+		}
+	}
+
+	t.Run("declared dry_run threads to the build callback", func(t *testing.T) {
+		dir := writeHotfixBuildStub(t, "environment", "sha", "dry_run")
+		content, err := NewGenerator(newCfg(), dir).Generate()
+		require.NoError(t, err)
+
+		buildSection := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildSection, "build-app section should be present")
+		assert.Contains(t, buildSection, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"a build callback that declares dry_run receives the same passthrough a deploy callback does")
+	})
+
+	t.Run("undeclared dry_run is not passed to the build callback", func(t *testing.T) {
+		dir := writeHotfixBuildStub(t, "environment", "sha")
+		content, err := NewGenerator(newCfg(), dir).Generate()
+		require.NoError(t, err)
+
+		buildSection := extractJobSection(t, content, "build-app:")
+		require.NotEmpty(t, buildSection, "build-app section should be present")
+		assert.NotContains(t, buildSection, "dry_run: ${{",
+			"a build callback that does not declare dry_run must not receive the input")
+	})
+}
+
 // TestOrchestrate_SupportsDryRun_CoercedNotBare verifies the orchestrate
 // generator emits the boolean-coerced dry_run passthrough and never the bare
 // uncoerced expression inside a with: block.
