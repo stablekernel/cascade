@@ -197,6 +197,17 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		"image_digest": "preflight.outputs.source_image_digest",
 	}
 
+	// image_tag and image_digest are available on the deploy lanes, which
+	// thread preflight's source_image_* outputs, but the rollback lane has no
+	// source for either: preflight resolves no image tag for the rollback
+	// target, so writeRollbackWith passes neither and a callee that requires
+	// one gets a rollback call GitHub rejects for the missing required input.
+	// Refuse that shape at generate time, but only when a rollback job will
+	// actually be emitted - writeRollbackJobs' own condition, mirrored by
+	// rollbackJobsEmitted - so deploys that get no rollback job are
+	// unaffected (#698; #664 tracks giving rollback a real image-tag source).
+	rollbackEmitted := g.rollbackJobsEmitted()
+
 	var errors []string
 
 	for _, d := range g.config.Deploys {
@@ -205,11 +216,48 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 			continue
 		}
 
+		// The dry_run passthrough threads github.event.inputs.dry_run, not a
+		// preflight output, so it is counted separately: it is providable
+		// exactly when the callee declares the input, which is when the deploy
+		// jobs emit the passthrough (#698). This mirrors the orchestrate
+		// generator's validation/emission agreement for dry_run (#684), so a
+		// required dry_run on a declaring callee passes instead of being
+		// rejected as unprovidable while the emitted with: block satisfies it.
+		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+
 		for _, required := range requiredInputs {
 			if _, ok := availableInputs[required]; !ok {
+				if required == "dry_run" && declared["dry_run"] {
+					continue
+				}
 				errors = append(errors,
 					fmt.Sprintf("deploy-%s requires input '%s' but it cannot be provided in promote workflow (available: environment, sha, image_tag, image_digest)",
 						d.Name, required))
+				continue
+			}
+			if rollbackEmitted && isRollbackUnsourcedImageInput(required) {
+				errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+			}
+		}
+	}
+
+	// External-block deploys get rollback jobs too, but discoverDeployInputs
+	// parses only config.Deploys, so their callees' required inputs are read
+	// here. A cross-repo callee cannot be read locally; the standard contract
+	// it is assumed to declare (environment/sha/dry_run) carries no image
+	// input, so there is nothing to refuse and the contract pair threads
+	// exactly as before.
+	if rollbackEmitted {
+		for _, ext := range g.config.External {
+			for _, d := range ext.Deploys {
+				if config.IsExternalWorkflow(d.Workflow) {
+					continue
+				}
+				for _, required := range g.requiredDeployInputs(d.Workflow) {
+					if isRollbackUnsourcedImageInput(required) {
+						errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+					}
+				}
 			}
 		}
 	}
@@ -220,6 +268,56 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 	return nil
 }
 
+// rollbackJobsEmitted reports whether writeRollbackJobs will emit rollback
+// jobs for this manifest: it skips emission when no deploy is configured at
+// all (local or external-block) or when no environment is, because the
+// rollback jobs' needs: would then reference deploy jobs that do not exist.
+// Whenever emission happens at all, every configured deploy - local and
+// external-block alike - gets a rollback job, so this single predicate
+// decides it for all of them.
+func (g *PromoteGenerator) rollbackJobsEmitted() bool {
+	return (len(g.config.Deploys) > 0 || len(g.config.External) > 0) &&
+		len(g.config.Environments) > 0
+}
+
+// isRollbackUnsourcedImageInput reports whether an input name is one the
+// promote rollback lane cannot source: the deploy lanes thread both from
+// preflight's source_image_* outputs, but preflight resolves no image tag or
+// digest for the rollback target (its rollback_sha is a commit SHA, not an
+// artifact reference), so the rollback with: block passes neither.
+func isRollbackUnsourcedImageInput(input string) bool {
+	return input == "image_tag" || input == "image_digest"
+}
+
+// rollbackUnsourcedImageInputError is the refusal a promote rollback callee
+// that requires image_tag or image_digest generates with. #664 tracks giving
+// the rollback lane a real source for the rollback target's image tag.
+func rollbackUnsourcedImageInputError(deployName, input string) string {
+	return fmt.Sprintf("deploy-%s requires input '%s' but the promote rollback jobs have no source for it yet (#664)",
+		deployName, input)
+}
+
+// requiredDeployInputs returns the workflow_call inputs a deploy callback
+// marks required (required: true with no default), parsed from the local
+// workflow file under baseDir. A cross-repo callee cannot be read locally and
+// an unreadable or unparsable one yields nothing, mirroring
+// declaredCallbackInputs: nothing is known about the callee, so nothing is
+// threaded and nothing is refused.
+func (g *PromoteGenerator) requiredDeployInputs(workflow string) []string {
+	if config.IsExternalWorkflow(workflow) {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(g.baseDir, normalizeWorkflowPath(workflow)))
+	if err != nil {
+		return nil
+	}
+	required, err := ParseWorkflowRequiredInputs(data)
+	if err != nil {
+		return nil
+	}
+	return required
+}
+
 // deployHasInput checks if a deploy workflow accepts a specific input
 func (g *PromoteGenerator) deployHasInput(deployName, inputName string) bool {
 	for _, input := range g.inputs[deployName] {
@@ -228,6 +326,17 @@ func (g *PromoteGenerator) deployHasInput(deployName, inputName string) bool {
 		}
 	}
 	return false
+}
+
+// declaredDeployInputs returns the workflow_call inputs a deploy callback
+// declares, delegating to the shared declaredCallbackInputs helper the hotfix
+// lanes use (#696): a local callee is parsed from disk, and a cross-repo callee
+// falls back to the standard callback contract (environment/sha/dry_run plus
+// operator-declared inputs) because its workflow cannot be read locally. The
+// promote rollback jobs and the dry_run pass-through gate on this set (#698),
+// following the same declared-inputs rule as the hotfix lanes.
+func (g *PromoteGenerator) declaredDeployInputs(workflow string, operatorInputs map[string]interface{}) map[string]bool {
+	return declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, workflow, operatorInputs)
 }
 
 // writeMatrixBuildingStep generates the bash step that builds deploy matrices from promotion result.
@@ -777,6 +886,13 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 	for _, d := range g.config.Deploys {
 		outputName := strings.ReplaceAll(d.Name, "-", "_")
 		hasInputs := len(d.Inputs) > 0
+		// The callee's declared workflow_call inputs gate the dry_run
+		// passthrough on every deploy path below (#698): GitHub rejects a
+		// reusable-workflow call that passes an input the callee does not
+		// declare, so supports_dry_run alone (an operator assertion about
+		// dry-run emulation, which still drives the if: skip guards) must not
+		// put an undeclared dry_run into the with: block.
+		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 
 		fmt.Fprintf(sb, "  deploy-%s:\n", d.Name)
 
@@ -814,9 +930,13 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 				sb.WriteString("      sha: ${{ matrix.sha }}\n")
 			}
 
-			// When the callback opts in to dry-run passthrough, forward the
-			// dispatch input so it can emulate internally.
-			if d.SupportsDryRun {
+			// When the callback declares the dry_run input, forward the
+			// dispatch input so it can emulate internally. A cross-repo
+			// callee is assumed to declare it (the standard contract). Skip
+			// when the manifest already wires dry_run as an explicit input,
+			// so the with: block never emits a duplicate mapping key (the
+			// matrix loop below threads it from the matrix entry).
+			if _, ok := d.Inputs["dry_run"]; !ok && declared["dry_run"] {
 				sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 			}
 
@@ -874,9 +994,10 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 			if g.deployHasInput(d.Name, "image_digest") {
 				sb.WriteString("      image_digest: ${{ needs.preflight.outputs.source_image_digest }}\n")
 			}
-			// When the callback opts in to dry-run passthrough, forward the
-			// dispatch input so it can emulate internally.
-			if d.SupportsDryRun {
+			// When the callback declares the dry_run input, forward the dispatch
+			// input so it can emulate internally. A cross-repo callee is assumed
+			// to declare it (the standard contract).
+			if declared["dry_run"] {
 				sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 			}
 		}
@@ -886,6 +1007,8 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 	// Add prod deploy jobs for cascade mode (separate from intermediate promotions)
 	// These run in parallel with other deploy jobs when has_prod_deployment == 'true'
 	for _, d := range g.config.Deploys {
+		// Same declared-inputs gating as the non-prod deploy paths (#698).
+		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 		fmt.Fprintf(sb, "  deploy-%s-prod:\n", d.Name)
 		fmt.Fprintf(sb, "    name: Deploy %s (%s)\n", d.Name, finalEnv)
 		sb.WriteString("    needs: [preflight, promote]\n")
@@ -913,9 +1036,10 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 		// image_digest is intentionally not threaded on the prod path: there is no
 		// prod_image_digest preflight output today, so prod-path digest pinning is
 		// not yet supported.
-		// When the callback opts in to dry-run passthrough, forward the
-		// dispatch input so it can emulate internally.
-		if d.SupportsDryRun {
+		// When the callback declares the dry_run input, forward the dispatch
+		// input so it can emulate internally. A cross-repo callee is assumed
+		// to declare it (the standard contract).
+		if declared["dry_run"] {
 			sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 		}
 		writeSecretsBlock(sb, d.Secrets)
@@ -983,6 +1107,9 @@ func (g *PromoteGenerator) resolveExternalWorkflow(ext config.ExternalRepoConfig
 // 1. rollback_on_failure is 'true'
 // 2. The deploy job for this deploy succeeded
 // 3. At least one other deploy job failed
+//
+// The with: block each rollback threads into its deploy callback is gated on
+// the callee's declared workflow_call inputs (see writeRollbackWith, #698).
 func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 	// Skip if no deploys configured
 	if len(g.config.Deploys) == 0 && len(g.config.External) == 0 {
@@ -1034,13 +1161,7 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 		fmt.Fprintf(sb, "      (%s)\n", anyFailure)
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		sb.WriteString("    with:\n")
-		sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
-		sb.WriteString("      sha: ${{ needs.preflight.outputs.rollback_sha }}\n")
-		// Pass image_tag if the deploy workflow accepts it
-		if g.deployHasInput(d.Name, "image_tag") {
-			sb.WriteString("      image_tag: ${{ needs.preflight.outputs.changelog_base_sha }}\n")
-		}
+		g.writeRollbackWith(sb, d.Workflow, d.Inputs)
 		writeSecretsBlock(sb, d.Secrets)
 	}
 
@@ -1060,11 +1181,47 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 			fmt.Fprintf(sb, "      (%s)\n", anyFailure)
 			writeCallbackPermissions(sb, "    ", d.Permissions)
 			fmt.Fprintf(sb, "    uses: %s\n", g.resolveExternalWorkflow(ext, d.Workflow))
-			sb.WriteString("    with:\n")
-			sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
-			sb.WriteString("      sha: ${{ needs.preflight.outputs.rollback_sha }}\n")
+			// An external-block deploy carries no manifest inputs; the with:
+			// block is the gated contract pair alone.
+			g.writeRollbackWith(sb, d.Workflow, nil)
 			writeSecretsBlock(sb, d.Secrets)
 		}
+	}
+}
+
+// writeRollbackWith emits the with: block a promote rollback job threads into
+// its deploy callback: the callback-contract environment and sha inputs, each
+// gated on the callee's declared workflow_call inputs, with the standard
+// cross-repo contract (environment/sha) as the fallback for a callee whose
+// workflow cannot be read locally - the same rule the hotfix deploy and
+// rollback lanes follow since #696. GitHub rejects a reusable-workflow call
+// that passes an input the callee does not declare, so a callee declaring no
+// contract inputs gets no with: block rather than a call that fails at parse.
+//
+// image_tag is deliberately not threaded, including for a callee that declares
+// it: on the deploy paths image_tag carries the promoted artifact's version
+// (preflight's source_image_tag), but preflight resolves no image tag for the
+// rollback target - rollback_sha is the target env's pre-promote commit SHA,
+// not an artifact tag - so there is no honest value to pass. The rollback
+// redeploys by sha alone. A callee that requires image_tag or image_digest
+// would therefore get a rollback call GitHub rejects for the missing required
+// input, so validateRequiredInputs refuses that shape at generate time (#698;
+// #664 tracks giving rollback a real image-tag source).
+func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}) {
+	declared := g.declaredDeployInputs(workflow, operatorInputs)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")
+	}
+	if declared["sha"] {
+		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.rollback_sha }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 

@@ -19,6 +19,55 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **generate:** The promote workflow's rollback jobs no longer thread
+  `image_tag` to a deploy callback that declares it (#698). The value they
+  threaded was preflight's `changelog_base_sha` - the target environment's
+  pre-promote commit SHA - which is not an image tag; on the deploy paths
+  `image_tag` carries the promoted artifact's version (preflight's
+  `source_image_tag`). Preflight resolves no image tag for the rollback target,
+  so a declared `image_tag` is now left out of the rollback `with:` block and
+  the rollback redeploys by `sha` alone. Threading the rollback target's real
+  image tag needs a new preflight output and remains follow-up work.
+
+- **generate:** Generation now refuses a manifest whose promote rollback jobs
+  would call a deploy callback that requires `image_tag` or `image_digest`
+  (#698). Since the rollback `with:` block no longer threads `image_tag`, the
+  rollback call would omit a required input and fail its dispatch, so
+  generation fails instead with an error naming the deploy and the input and
+  saying the promote rollback jobs have no source for it yet (#664 tracks
+  giving rollback a real image-tag source). The refusal follows the rollback
+  jobs' own emission condition - at least one environment and at least one
+  deploy, local or external-block - so a manifest with no environments, and a
+  callee that declares `image_tag` only as optional, still generates. This is
+  a breaking validation change, and a deliberate one: what the rejected
+  manifests relied on was a commit SHA being passed as `image_tag`. Make the
+  input optional until rollback resolves the rollback target's real image
+  tag (#664).
+
+- **generate:** The promote workflow's `rollback-<name>` jobs now gate the
+  `environment` and `sha` inputs they thread to a deploy callback on the
+  callee's declared `workflow_call` inputs, with the standard cross-repo
+  contract (environment/sha) as the fallback for a callee whose workflow cannot
+  be read locally (#698). GitHub rejects a reusable-workflow call that passes an
+  input the callee does not declare, and the rollback jobs previously threaded
+  both unconditionally; a local callee declaring no contract inputs now gets no
+  `with:` block and one declaring only some of them receives those alone - the
+  same rule the hotfix deploy and rollback lanes follow (#696). The shared
+  declared-inputs helper the hotfix generator introduced is now a package-level
+  function both generators call, so no call site carries its own copy.
+
+- **generate:** The promote workflow's `dry_run` pass-through now follows the
+  callee's declared `workflow_call` inputs rather than `supports_dry_run`, so a
+  promote never passes a `dry_run` input GitHub would reject at parse (#698). A
+  deploy callback that declares `dry_run` receives the null-safe boolean
+  passthrough on every deploy path (matrix, single, and prod), including
+  cross-repo callees via the standard contract; `supports_dry_run` keeps its own
+  role of keeping a deploy job running (instead of skipped) during a dry-run
+  promote. Promote's required-input validation counts the passthrough for a
+  callee that declares `dry_run`, mirroring the orchestrate agreement (#684), so
+  a callback declaring `dry_run` required passes generation instead of being
+  rejected as unprovidable while the emitted `with:` block satisfies it.
+
 - **generate:** The orchestrate and promote generators now group consecutive
   `>>` redirects to the same file into one `{ ...; } >> file` block in the
   generated scripts, so shellcheck's SC2129 (grouped-redirect style) no longer
@@ -275,6 +324,18 @@ A `Migration` section is added to any release that bumps `schema_version`.
   manifest that does not set `on_failure: continue` emits byte-identical output.
 
 ### Documentation
+
+- **docs:** The hotfix guide's "Prod is a valid target" bullet said the job
+  behind the environment gate was still the placeholder and that approval does
+  not run the configured deploy workflow - stale since the hotfix deploy lanes
+  began invoking the configured callback (#696). It now says approval runs that
+  workflow with the contract `environment`, `sha`, and `dry_run` inputs, each
+  passed only when the callee declares it, and that the target environment's
+  protection rules apply through the `environment:` key the callback declares
+  on its own job (the generated caller is a `uses:` job and cannot carry one).
+  The CLI reference's `hotfix` entry carried the same stale placeholder claim;
+  it now describes the deploy and rollback jobs invoking the configured
+  workflow, the rollback keyed on the environment's pre-hotfix SHA.
 
 - **reference:** The CLI reference's `verify` entry now lists `--cli-install` and
   the reconcile-check and reconcile-companion workflows, and its `manage-release`
