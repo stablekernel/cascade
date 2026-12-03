@@ -612,10 +612,12 @@ func (g *Generator) validateRequiredInputs() error {
 		// Standard inputs: counted from the exact with: lines writeWithInputs
 		// emits (standardWithInputLines), so the validator can never disagree
 		// with emission (#684). That covers, per callback: the environment
-		// contract input only when environments are configured (a
-		// zero-environment release-only manifest emits no environment line, so
-		// a callback requiring environment now fails generation instead of
-		// generating a call GitHub rejects at dispatch); sha, the dry_run
+		// contract input only when environments are configured and the
+		// callback declares it (a zero-environment release-only manifest emits
+		// no environment line, so a callback requiring environment now fails
+		// generation instead of generating a call GitHub rejects at dispatch;
+		// with environments configured the line is declared-gated, which a
+		// required environment satisfies by definition); sha, the dry_run
 		// passthrough, declared dispatch_inputs, and declared outputs of
 		// direct dependencies only when the callback declares them (a required
 		// input is necessarily declared, so the declared-gated lines cover
@@ -1503,19 +1505,27 @@ func withLineInputName(line string) (string, bool) {
 }
 
 // standardWithInputLines builds the with: lines a callback receives before the
-// manifest-wired operator inputs: the environment contract input, sha when the
-// callee declares it, the dry_run passthrough for callbacks that declare the
-// input, declared matrix dimensions, declared dispatch_inputs, and declared outputs of
-// direct dependencies. It is the single source of both the emission in
-// writeWithInputs and the skip set validateRequiredInputs feeds to
-// operatorInputLines, so the two can never drift on which inputs are standard.
+// manifest-wired operator inputs: the environment contract input when
+// environments are configured and the callee declares it, sha and the dry_run
+// passthrough when the callee declares them, declared matrix dimensions,
+// declared dispatch_inputs, and declared outputs of direct dependencies. It is
+// the single source of both the emission in writeWithInputs and the skip set
+// validateRequiredInputs feeds to operatorInputLines, so the two can never
+// drift on which inputs are standard.
 func (g *Generator) standardWithInputLines(info CallbackInfo) []string {
 	deps := g.graph.GetDirectDependencies(info.JobID)
 
 	var inputs []string
 
-	// Only pass environment if there are environments configured
-	if len(g.config.Environments) > 0 {
+	// Pass the environment contract input when the manifest configures
+	// environments AND the callback declares it (#706, the same declared-inputs
+	// rule sha and the dry_run passthrough follow): GitHub rejects a
+	// reusable-workflow call that passes an input the callee does not declare,
+	// so a local callback that never declares environment must not receive it.
+	// A zero-environment (release-only) manifest emits no line either way, and
+	// a cross-repo callee is assumed to declare it under the standard contract
+	// (crossRepoInputs seeds it), so it receives the input as before.
+	if len(g.config.Environments) > 0 && g.jobHasInput(info.JobID, "environment") {
 		inputs = append(inputs, fmt.Sprintf("      environment: ${{ github.event.inputs.environment || '%s' }}", g.config.Environments[0].Name))
 	}
 

@@ -512,6 +512,72 @@ func TestGenerator_ValidateRequiredInputs_ZeroEnvironmentsRejectsRequiredEnviron
 	})
 }
 
+// TestGenerator_EnvironmentInput_FollowsDeclaredInputs guards the environment
+// half of orchestrate's declared-inputs rule (#706): standardWithInputLines
+// threads the environment contract input only when the callee declares it -
+// the same rule sha and the dry_run passthrough follow - so a local callback
+// that does not declare environment no longer receives an input GitHub rejects
+// at parse. A cross-repo callee is assumed to declare it under the standard
+// contract, so it receives the input too. Orchestrate has no unreadable-callee
+// fallback: discovery refuses to generate when a local callback cannot be
+// read, which the last subtest pins, so there is no silent no-with: path the
+// other generators have.
+func TestGenerator_EnvironmentInput_FollowsDeclaredInputs(t *testing.T) {
+	deployCfg := func(workflow string) *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			Deploys: []config.DeployConfig{
+				{Name: "app", Workflow: workflow, Triggers: []string{"src/**"}},
+			},
+		}
+	}
+
+	t.Run("undeclared environment is not passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "sha")
+		content, err := NewGenerator(deployCfg(".github/workflows/deploy.yaml"), dir).Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.NotContains(t, deploySection, "environment:",
+			"orchestrate must not pass the environment input a callee does not declare")
+	})
+
+	t.Run("declared environment is passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		content, err := NewGenerator(deployCfg(".github/workflows/deploy.yaml"), dir).Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.Contains(t, deploySection, "environment: ${{ github.event.inputs.environment || 'dev' }}",
+			"a declaring callee still receives the environment contract input")
+	})
+
+	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
+		content, err := NewGenerator(deployCfg("org/satellite/.github/workflows/deploy.yaml@v1"), "").Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.Contains(t, deploySection, "environment: ${{ github.event.inputs.environment || 'dev' }}",
+			"a cross-repo callee is assumed to declare environment under the standard contract")
+	})
+
+	t.Run("unreadable local callee fails generation", func(t *testing.T) {
+		// Orchestrate's discovery reads every local callback up front and
+		// refuses to generate when one cannot be read, so an unreadable
+		// callee has no silent no-with: fallback here; the emission-side
+		// gating never sees it.
+		_, err := NewGenerator(deployCfg(".github/workflows/deploy.yaml"), t.TempDir()).Generate()
+		require.Error(t, err,
+			"orchestrate must refuse to generate when a local callback cannot be read")
+		assert.Contains(t, err.Error(), "reading workflow",
+			"the refusal must name the workflow it could not read")
+	})
+}
+
 // TestGenerator_ValidateRequiredInputs_MatrixKeyedManifestInputCountsWithMatrix
 // guards the conditional matrix-keyed exclusion (#684): a manifest input whose
 // value references the matrix context counts as providable when the build
