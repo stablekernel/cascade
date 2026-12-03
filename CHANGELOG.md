@@ -83,6 +83,59 @@ A `Migration` section is added to any release that bumps `schema_version`.
   exclusions, which existed only to mask this generator style, so the rule is
   now enforced.
 
+- **generate:** Promote's required-input validation is lane-aware: an operator
+  input a manifest declares under a deploy's `inputs:` counts as available
+  only on the matrix deploy job, the one promote job that threads it. The
+  prod deploy job, the rollback job, and the single-environment deploy path
+  call the same callback without operator inputs, and GitHub rejects a
+  reusable-workflow call that omits a required input (the same shape
+  actionlint's `[workflow-call]` check refuses), so a callback declaring an
+  operator input `required: true` fails generation with a message naming the
+  deploy, the input, and the lane(s) that omit it. The contract inputs
+  (`environment`, `sha`, `image_tag`, `image_digest`) remain available on
+  every lane, and a required input that is neither a contract input nor
+  manifest-declared still fails with the previous message, whose available
+  list now includes the manifest-declared inputs.
+
+- **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
+  now thread the full deploy input surface to the configured deploy callback
+  instead of only the `environment`/`sha`/`dry_run` contract (#697). Operator
+  inputs (`inputs:`/`env_inputs:`) ride a one-entry matrix the context job
+  resolves at run time for the target environment (promote's
+  `DEFAULT_INPUTS`/`ENV_INPUTS` payload routed through step `env:`, with
+  `${{ state.* }}` references resolved at generation time as promote resolves
+  them and passthrough expressions such as `${{ vars.x }}` emitted verbatim);
+  the deploy lane threads `image_tag`/`image_digest` from the `depends_on`
+  builds' declared `workflow_call` outputs (`image_tag` and `artifact_id`);
+  and the rollback lane threads the N-1 refs the context job reads from
+  manifest state alongside the rollback SHA (`rollback_image_tag` from the
+  environment's recorded version, `rollback_image_digest` from the first
+  non-empty build `artifact_id`). The cascade-owned input names
+  (`environment`, `sha`, `dry_run`, `image_tag`, `image_digest`) always
+  thread with the lane's own value - an operator input carrying one of those
+  names is dropped rather than overriding the lane's - and values referencing
+  `${{ matrix.* }}` or `needs.<job>` (other than `context`), or a passthrough
+  with no `inputs:` default, are left out because no hotfix lane can resolve
+  them for the run-time target environment. Every line stays gated on the
+  inputs the callee declares, so a deploy declaring none of the new surface
+  generates byte-identical output. A deploy callback that declares a required
+  input a hotfix lane cannot supply now fails `cascade generate-workflow` -
+  the hotfix port of promote's required-input validation, evaluated per lane
+  (the deploy job and the rollback job both call the callback, so a required
+  input must be suppliable on each): `image_tag`/`image_digest` count as
+  supplied on the deploy lane only when a `depends_on` build declares the
+  matching output (`image_tag`, `artifact_id`), so a required image input with
+  no producing build fails with an error naming the deploy, the input, and
+  the deploy lane - the rollback lane's manifest-state reads alone do not
+  satisfy it. The matrix `include:` guards on `needs.context.result ==
+  'success'` and falls back to `[]`: the hotfix file carries both triggers,
+  the context job runs only on the merged-pull-request path, and a runner
+  that evaluates every job's `strategy` even on the dispatch path (act does,
+  before the `if:` gates) would otherwise feed `fromJSON` the skipped job's
+  unresolved output and die parsing the matrix; the fallback keeps that path
+  evaluable while the merged path - where the context job always succeeded -
+  threads the real one-entry matrix unchanged.
+
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now invoke the configured deploy workflow instead of printing the deploy they
   stand in for and succeeding (#678). Each deploy is a reusable-workflow call on

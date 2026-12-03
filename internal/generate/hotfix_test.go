@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -758,6 +759,994 @@ func TestHotfixGenerator_DeployInputGating(t *testing.T) {
 		assert.Contains(t, rollback, "sha: ${{ needs.context.outputs.rollback_sha }}")
 		assert.Contains(t, rollback, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	})
+
+	t.Run("declared operator input threads through the context matrix", func(t *testing.T) {
+		// #697: a manifest-declared deploy input the callee declares must ride
+		// the one-entry matrix the context job resolves for the run-time target
+		// environment, because env_inputs key on that environment and no
+		// generation-time value exists.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "replicas")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Inputs = map[string]interface{}{"replicas": 2}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.Contains(t, block, "      replicas: ${{ matrix.replicas }}",
+				"%s must thread the declared operator input from its matrix entry", jobID)
+			assert.Contains(t, block,
+				"        include: ${{ fromJSON(needs.context.result == 'success' && needs.context.outputs.deploy_service_matrix || '[]') }}",
+				"%s must fan out on the context job's one-entry matrix", jobID)
+			assert.Contains(t, block, "      environment: ${{ matrix.environment }}",
+				"%s must thread the contract environment from the matrix entry", jobID)
+		}
+	})
+
+	t.Run("matrix include survives the dispatch path's skipped context job", func(t *testing.T) {
+		// The hotfix file carries two triggers: workflow_dispatch runs the
+		// plan/apply jobs and pull_request(closed) runs the context/build/
+		// deploy/rollback/finalize chain. The context job is skipped on the
+		// dispatch path, and a runner that still evaluates every job's
+		// strategy there (act v0.2.99's plan executor does, before any if:
+		// gate) sees the skipped job's outputs unresolved - act leaves them
+		// as the raw "${{ steps.ctx.outputs... }}" text, which fromJSON
+		// rejects ("invalid character '$'"), and the raw include scalar then
+		// fails the matrix decode fatally. The include expression must
+		// therefore stay evaluable on both paths: guard on
+		// needs.context.result so a skipped (or failed) context job yields
+		// '[]' - a zero-entry matrix that leaves the job skipped exactly as
+		// its if: gate already decided - while a succeeded context job
+		// threads the real one-entry matrix unchanged. (On GitHub the guard
+		// is a no-op: the deploy job's needs gate and the rollback job's
+		// rollback_sha output gate both mean the matrix is evaluated only
+		// after the context job succeeded.)
+		dir := writeHotfixDeployStub(t, "environment", "sha", "replicas")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Inputs = map[string]interface{}{"replicas": 2}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.Contains(t, block, "needs.context.result == 'success'",
+				"%s must guard the matrix on the context job's result so the skipped-context dispatch path stays evaluable", jobID)
+			assert.Contains(t, block, "|| '[]') }}",
+				"%s must fall back to an empty matrix when the context job did not succeed", jobID)
+			assert.Equal(t, 1, strings.Count(block, "include:"),
+				"%s must carry exactly one include line", jobID)
+		}
+	})
+
+	t.Run("undeclared operator input keeps today's output shape", func(t *testing.T) {
+		// A callee that does not declare the operator input must not drag the
+		// matrix machinery into the workflow: the input is dropped exactly as
+		// before, and the deploy/rollback jobs stay byte-shaped like today.
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Inputs = map[string]interface{}{"replicas": 2}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.NotContains(t, deploy, "replicas:",
+			"an operator input the callee does not declare must not be threaded")
+		assert.NotContains(t, deploy, "strategy:",
+			"no matrix is needed when nothing threads through it")
+		assert.NotContains(t, content, "deploy_service_matrix",
+			"the context job must not emit a matrix output nothing consumes")
+		assert.NotContains(t, content, "DEFAULT_INPUTS_",
+			"no input JSON is routed when no matrix is built")
+		assert.Contains(t, deploy, "environment: ${{ needs.context.outputs.target_env }}",
+			"the environment line keeps today's form without a matrix")
+	})
+
+	t.Run("passthrough operator input stays verbatim without a matrix", func(t *testing.T) {
+		// A pure passthrough expression (${{ vars.x }}) resolves at run time by
+		// GitHub Actions and does not depend on the target environment, so it
+		// emits verbatim in with: and never enters the matrix JSON.
+		dir := writeHotfixDeployStub(t, "environment", "region")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Inputs = map[string]interface{}{
+			"region": "${{ vars.DEPLOY_REGION }}",
+		}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.Contains(t, block, "      region: ${{ vars.DEPLOY_REGION }}",
+				"%s must emit the passthrough expression verbatim", jobID)
+			assert.NotContains(t, block, "strategy:",
+				"%s needs no matrix for a passthrough-only input", jobID)
+			assert.Contains(t, block, "environment: ${{ needs.context.outputs.target_env }}",
+				"%s keeps today's environment line without a matrix", jobID)
+		}
+		assert.NotContains(t, content, "DEFAULT_INPUTS_SERVICE",
+			"a passthrough input must not enter the matrix JSON")
+	})
+
+	t.Run("operator input named like a cascade-owned input is dropped", func(t *testing.T) {
+		// The lanes' own sha wiring is load-bearing (the merge commit on the
+		// deploy lane, the pre-hotfix N-1 SHA on the rollback lane), so an
+		// operator wiring `sha` under inputs: cannot override it; the value
+		// is dropped exactly as before #697 (when operator inputs were not
+		// threaded at all) and the standard line threads once.
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Inputs = map[string]interface{}{"sha": "operators-own-sha"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "sha: ${{ github.event.pull_request.merge_commit_sha }}",
+			"the standard sha wiring must keep threading the merge commit")
+		assert.NotContains(t, deploy, "operators-own-sha",
+			"an operator input sharing a cascade-owned name must be dropped, not threaded")
+		assert.Equal(t, 1, strings.Count(deploy, "      sha:"),
+			"the sha input must appear exactly once in the with: block")
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "sha: ${{ needs.context.outputs.rollback_sha }}",
+			"the rollback lane must keep threading the pre-hotfix SHA; an operator-wired sha would break the rollback")
+		assert.Equal(t, 1, strings.Count(rollback, "      sha:"),
+			"the rollback lane's sha input must appear exactly once")
+	})
+
+	t.Run("operator-wired image_tag does not duplicate the lane's line", func(t *testing.T) {
+		// image_tag is cascade-owned on these lanes (build output on the
+		// deploy lane, manifest state on the rollback lane), so an
+		// operator-wired value is dropped and the lane's line threads once -
+		// emitting both would duplicate the mapping key and GitHub would
+		// reject the whole workflow.
+		dir := writeHotfixBuildStubOutputs(t,
+			[]string{"environment", "sha"},
+			[]string{"image_tag", "artifact_id"},
+		)
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		cfg.Deploys[0].Inputs = map[string]interface{}{"image_tag": "operators-own-tag"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      image_tag: ${{ needs.build-app.outputs.image_tag }}",
+			"the deploy lane's build-output image_tag must keep threading")
+		assert.NotContains(t, deploy, "operators-own-tag",
+			"an operator-wired image_tag must be dropped, not threaded beside the lane's")
+		assert.Equal(t, 1, strings.Count(deploy, "      image_tag:"),
+			"the image_tag input must appear exactly once in the with: block")
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "      image_tag: ${{ needs.context.outputs.rollback_image_tag }}",
+			"the rollback lane's state-sourced image_tag must keep threading")
+		assert.Equal(t, 1, strings.Count(rollback, "      image_tag:"),
+			"the rollback lane's image_tag must appear exactly once")
+	})
+
+	t.Run("byte-identical when the operator input is undeclared", func(t *testing.T) {
+		// The hard #697 constraint: an operator input the callee does not
+		// declare changes nothing at all - the output is byte-identical to a
+		// manifest that declares no deploy inputs in the first place.
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+
+		withInputs := threeEnvHotfixConfig()
+		withInputs.Deploys[0].Inputs = map[string]interface{}{"replicas": 2}
+		got, err := NewHotfixGenerator(withInputs, dir).Generate()
+		require.NoError(t, err)
+
+		withoutInputs := threeEnvHotfixConfig()
+		want, err := NewHotfixGenerator(withoutInputs, dir).Generate()
+		require.NoError(t, err)
+
+		assert.Equal(t, want, got,
+			"a deploy whose operator input the callee does not declare must generate byte-identical output to a deploy with no inputs at all")
+	})
+}
+
+// hotfixDeployInputConfig returns the three-env hotfix config with the service
+// deploy's operator inputs and env_inputs set to the given maps, the shared
+// fixture for the #697 deploy-input threading tests.
+func hotfixDeployInputConfig(inputs map[string]interface{}, envInputs map[string]map[string]interface{}) *config.TrunkConfig {
+	cfg := threeEnvHotfixConfig()
+	cfg.Deploys[0].Inputs = inputs
+	cfg.Deploys[0].EnvInputs = envInputs
+	return cfg
+}
+
+// TestHotfixGenerator_DeployMatrixPreflight guards the context job's half of
+// the #697 deploy-input threading: the context step becomes a preflight for
+// the deploy lane, building promote's DEFAULT_INPUTS/ENV_INPUTS JSON at
+// generation time, routing it through step env: (the injection-hardened
+// pattern), and resolving the one matrix entry for the run-time target
+// environment with jq on TARGET_ENV. state.* refs resolve at generation time
+// through SetState exactly as promote resolves them.
+func TestHotfixGenerator_DeployMatrixPreflight(t *testing.T) {
+	t.Run("context emits the matrix output and env-routed input JSON", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "replicas")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{"replicas": 2},
+			map[string]map[string]interface{}{
+				"test": {"replicas": 4},
+				"prod": {"replicas": 6},
+			},
+		)
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		contextJob := extractJobSection(t, content, "context:")
+		require.NotEmpty(t, contextJob, "context job section should be present")
+
+		// The context job exposes the matrix as an output the deploy and
+		// rollback jobs fan out on.
+		assert.Contains(t, contextJob, "deploy_service_matrix: ${{ steps.ctx.outputs.deploy_service_matrix }}",
+			"the context job must expose the deploy matrix as an output")
+
+		// The input JSON rides env: indirection, never a shell quote literal,
+		// mirroring promote's Build Deploy Matrices step.
+		assert.Contains(t, contextJob, `DEFAULT_INPUTS_SERVICE: '{"replicas":2}'`,
+			"the default inputs must route through env: as serialized JSON")
+		assert.Contains(t, contextJob, `ENV_INPUTS_SERVICE: '{"prod":{"replicas":6},"test":{"replicas":4}}'`,
+			"the env_inputs must route through env: keyed per environment (sorted keys, json.Marshal order)")
+
+		// The script merges the default inputs with the resolved target
+		// environment's override and appends the environment key, then emits
+		// the one-entry matrix.
+		for _, line := range []string{
+			`DEFAULT_INPUTS="$DEFAULT_INPUTS_SERVICE"`,
+			`ENV_INPUTS="$ENV_INPUTS_SERVICE"`,
+			`ENV_OVERRIDE=$(echo "$ENV_INPUTS" | jq -c --arg env "$TARGET_ENV" '.[$env] // {}')`,
+			`RESOLVED=$(echo "$DEFAULT_INPUTS" | jq -c --argjson override "$ENV_OVERRIDE" '. + $override')`,
+			`RESOLVED=$(echo "$RESOLVED" | jq -c --arg env "$TARGET_ENV" '. + {environment: $env}')`,
+			`MATRIX_SERVICE="[$RESOLVED]"`,
+			`echo "deploy_service_matrix=${MATRIX_SERVICE}"`,
+		} {
+			assert.Contains(t, contextJob, line,
+				"the context step must resolve the one-entry matrix the promote way: %q", line)
+		}
+	})
+
+	t.Run("state refs resolve into the env payload at generation time", func(t *testing.T) {
+		// A ${{ state.<env>.<field> }} reference resolves at generation time
+		// against the named environment, exactly as promote resolves the same
+		// deploy input: the default-level state ref seeds every env entry of
+		// the ENV_INPUTS payload, so the run-time merge selects the already
+		// resolved value.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "prev")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{"prev": "${{ state.prod.version }}"},
+			nil,
+		)
+		gen := NewHotfixGenerator(cfg, dir)
+		gen.SetState(map[string]*config.EnvState{
+			"prod": {Version: "v2.0.0"},
+		})
+		content, err := gen.Generate()
+		require.NoError(t, err)
+
+		contextJob := extractJobSection(t, content, "context:")
+		require.NotEmpty(t, contextJob, "context job section should be present")
+		assert.Contains(t, contextJob, `DEFAULT_INPUTS_SERVICE: '{}'`,
+			"a default-level state ref must not sit in the default payload (promote moves it to the env entries)")
+		assert.Contains(t, contextJob, `ENV_INPUTS_SERVICE: '{"dev":{"prev":"v2.0.0"},"prod":{"prev":"v2.0.0"},"test":{"prev":"v2.0.0"}}'`,
+			"the resolved state ref must seed every env entry of the payload (sorted keys, json.Marshal order)")
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      prev: ${{ matrix.prev }}",
+			"the state-ref input must thread from the matrix entry")
+		assert.NotContains(t, content, "state.prod.version",
+			"the raw state reference must not survive into the emitted workflow")
+	})
+
+	t.Run("unresolved state ref keeps the raw expression like promote", func(t *testing.T) {
+		// The matrix payload is promote's: an unresolved state ref keeps the
+		// raw expression rather than failing generation, and the surviving
+		// ${{ state.* }} text fails loudly when GitHub parses the workflow.
+		// (The hotfix build lane fails generation instead; the deploy lane
+		// deliberately matches promote, its oracle for this payload.)
+		dir := writeHotfixDeployStub(t, "environment", "sha", "prev")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{"prev": "${{ state.prod.version }}"},
+			nil,
+		)
+		gen := NewHotfixGenerator(cfg, dir)
+		gen.SetState(map[string]*config.EnvState{})
+		_, err := gen.Generate()
+		require.NoError(t, err,
+			"an unresolved state ref on the deploy matrix path must keep promote's keep-raw semantics, not fail generation")
+
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+		assert.Contains(t, content, "state.prod.version",
+			"the raw state reference must stay visible in the payload rather than being silently dropped")
+	})
+
+	t.Run("env-inputs-only key threads without a default", func(t *testing.T) {
+		// A key that exists only under env_inputs (no inputs: default) still
+		// threads: the matrix entry carries the resolved target env's value.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "replicas")
+		cfg := hotfixDeployInputConfig(
+			nil,
+			map[string]map[string]interface{}{
+				"test": {"replicas": 4},
+				"prod": {"replicas": 6},
+			},
+		)
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      replicas: ${{ matrix.replicas }}",
+			"an env-inputs-only key must thread from the matrix entry")
+		contextJob := extractJobSection(t, content, "context:")
+		assert.Contains(t, contextJob, `DEFAULT_INPUTS_SERVICE: '{}'`,
+			"no default payload keys exist for an env-inputs-only input")
+	})
+
+	t.Run("matrix-referencing input is left out", func(t *testing.T) {
+		// The hotfix deploy's matrix is a synthetic one-entry construct; an
+		// operator value referencing ${{ matrix.* }} - whole, embedded, or
+		// deeper inside an expression - has no leg set to resolve against
+		// (promote substitutes per promotion; hotfix has none), so it is left
+		// out rather than threaded as a literal the callback would receive
+		// verbatim. A threadable key beside it still rides the matrix, which
+		// keeps this assertion non-vacuous: the payload exists and must not
+		// carry the dropped key.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "os", "image", "runner", "replicas")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{
+				"os":       "${{ matrix.os }}",
+				"image":    "img-${{ matrix.os }}",
+				"runner":   "${{ format('{0}', matrix.os) }}",
+				"replicas": 2,
+			},
+			nil,
+		)
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.NotContains(t, deploy, "matrix.os",
+			"a matrix-referencing operator value must not be threaded in any form")
+		assert.Contains(t, deploy, "      replicas: ${{ matrix.replicas }}",
+			"a non-matrix-referencing key beside the dropped ones must still thread")
+
+		contextJob := extractJobSection(t, content, "context:")
+		require.NotEmpty(t, contextJob, "context job section should be present")
+		assert.Contains(t, contextJob, `"replicas":2`,
+			"the threadable key rides the payload (this is what makes the os assertions below meaningful)")
+		for _, dropped := range []string{`"os"`, `"image"`, `"runner"`, `matrix.os`} {
+			assert.NotContains(t, contextJob, dropped,
+				"a matrix-referencing value must not ride the matrix JSON: %q", dropped)
+		}
+	})
+
+	t.Run("needs-referencing input is left out", func(t *testing.T) {
+		// Both lanes need only `context` in common (the deploy lane adds the
+		// builds, the rollback lane the failing deploy), so a needs.build-*
+		// reference resolves on one lane but not the other, where actionlint
+		// rejects it. Such values are dropped on both lanes, the same filter
+		// the hotfix build lane applies.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "upstream", "fix", "note")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{
+				"upstream": "${{ needs.build-app.outputs.image_tag }}",
+				"fix":      "sha-${{ needs.setup.outputs.fix_sha }}",
+				"note":     "needs.setup",
+			},
+			nil,
+		)
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.NotContains(t, block, "needs.build-app.outputs.image_tag",
+				"%s must not thread a build-output reference; the rollback lane cannot resolve it", jobID)
+			assert.NotContains(t, block, "needs.setup.outputs.fix_sha",
+				"%s must not thread a needs reference to a job not in its needs list", jobID)
+			assert.NotContains(t, block, "      upstream:",
+				"%s must leave the needs-referencing input out entirely", jobID)
+			assert.NotContains(t, block, "      fix:",
+				"%s must leave the embedded needs-referencing input out entirely", jobID)
+			// A literal merely containing the text "needs.setup" is not a
+			// needs reference; on the deploy lane it rides the matrix like
+			// any other literal (the build lane renders it verbatim instead).
+			assert.Contains(t, block, "      note: ${{ matrix.note }}",
+				"a literal merely containing the text needs.setup is not a needs reference and must thread (via the matrix, like every deploy literal)", jobID)
+		}
+		assert.NotContains(t, content, "needs.build-app.outputs.image_tag",
+			"a needs reference must not survive anywhere in the emitted workflow")
+		assert.NotContains(t, content, "needs.setup.outputs.fix_sha",
+			"an embedded needs reference must not survive anywhere either")
+		contextJob := extractJobSection(t, content, "context:")
+		assert.Contains(t, contextJob, `"note":"needs.setup"`,
+			"the literal rides the matrix payload verbatim")
+	})
+
+	t.Run("passthrough needs a default; env-only passthroughs drop", func(t *testing.T) {
+		// Only a passthrough whose inputs: default is itself a passthrough
+		// threads (the default value, verbatim). An env_inputs-only
+		// passthrough has no generation-time value that is correct for the
+		// run-time-resolved target environment, and passing another
+		// environment's expression would be silently wrong, so those keys -
+		// and a passthrough override of a literal default - drop entirely.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "region", "role", "flavor")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{"region": "${{ vars.DEPLOY_REGION }}"},
+			map[string]map[string]interface{}{
+				"test": {"role": "${{ vars.TEST_ROLE }}"},
+				"prod": {"role": "${{ vars.PROD_ROLE }}", "flavor": "${{ vars.PROD_FLAVOR }}"},
+			},
+		)
+		cfg.Deploys[0].Inputs["flavor"] = "literal-default"
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      region: ${{ vars.DEPLOY_REGION }}",
+			"a default-level passthrough threads its default verbatim")
+		assert.NotContains(t, deploy, "role:",
+			"an env_inputs-only passthrough must drop: no generation-time value is correct for the resolved target env")
+		assert.NotContains(t, deploy, "flavor: ${{ vars.PROD_FLAVOR }}",
+			"a passthrough override of a non-passthrough default must drop rather than emit another env's expression")
+		assert.NotContains(t, deploy, "TEST_ROLE",
+			"no other environment's passthrough expression may leak onto the hotfix lane")
+		assert.NotContains(t, deploy, "PROD_ROLE",
+			"no other environment's passthrough expression may leak onto the hotfix lane")
+
+		// The literal-default key with a passthrough override drops as a
+		// whole (not even the literal threads), so nothing duplicates or
+		// half-threads it.
+		assert.NotContains(t, deploy, "flavor:",
+			"a key with a passthrough override and a literal default drops entirely rather than half-threading")
+	})
+
+	t.Run("component scope keeps the flat reads for matrix inputs", func(t *testing.T) {
+		// The matrix payload derives from the manifest's inputs/env_inputs, so
+		// a component-scoped hotfix workflow resolves it exactly like the
+		// single-component one (only the state reads are component-scoped).
+		dir := writeHotfixDeployStub(t, "environment", "sha", "replicas")
+		cfg := hotfixDeployInputConfig(
+			map[string]interface{}{"replicas": 2},
+			map[string]map[string]interface{}{"test": {"replicas": 4}},
+		)
+		content, err := NewHotfixGenerator(cfg, dir, WithHotfixComponentName("api")).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      replicas: ${{ matrix.replicas }}",
+			"the component-scoped deploy must thread the matrix input the same way")
+		assert.Contains(t, deploy,
+			"        include: ${{ fromJSON(needs.context.result == 'success' && needs.context.outputs.deploy_service_matrix || '[]') }}",
+			"the component-scoped deploy must fan out on the same matrix")
+	})
+}
+
+// TestHotfixGenerator_DeployThreadsImageRefs guards the image half of #697:
+// the deploy lane threads image_tag/image_digest from the depends_on build
+// jobs' workflow_call outputs (orchestrate's direct-dependency rule), and the
+// rollback lane reads the N-1 image refs from live manifest state in the
+// context job (version for the tag, the first non-empty builds artifact_id
+// for the digest, promote's first-non-empty rule).
+func TestHotfixGenerator_DeployThreadsImageRefs(t *testing.T) {
+	t.Run("deploy lane threads build outputs", func(t *testing.T) {
+		dir := writeHotfixBuildStubOutputs(t,
+			[]string{"environment", "sha"},
+			[]string{"image_tag", "artifact_id"},
+		)
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag", "image_digest")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      image_tag: ${{ needs.build-app.outputs.image_tag }}",
+			"the deploy lane must thread image_tag from the depends_on build's output")
+		assert.Contains(t, deploy, "      image_digest: ${{ needs.build-app.outputs.artifact_id }}",
+			"the deploy lane must thread image_digest from the depends_on build's artifact_id output")
+	})
+
+	t.Run("rollback lane threads manifest-state refs", func(t *testing.T) {
+		dir := writeHotfixBuildStubOutputs(t,
+			[]string{"environment", "sha"},
+			[]string{"image_tag", "artifact_id"},
+		)
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag", "image_digest")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "      image_tag: ${{ needs.context.outputs.rollback_image_tag }}",
+			"the rollback lane must thread the N-1 image tag from the context job")
+		assert.Contains(t, rollback, "      image_digest: ${{ needs.context.outputs.rollback_image_digest }}",
+			"the rollback lane must thread the N-1 image digest from the context job")
+
+		contextJob := extractJobSection(t, content, "context:")
+		require.NotEmpty(t, contextJob, "context job section should be present")
+		assert.Contains(t, contextJob, "rollback_image_tag: ${{ steps.ctx.outputs.rollback_image_tag }}",
+			"the context job must expose the N-1 image tag output")
+		assert.Contains(t, contextJob, "rollback_image_digest: ${{ steps.ctx.outputs.rollback_image_digest }}",
+			"the context job must expose the N-1 image digest output")
+		// The tag read mirrors the rollback_sha read; the digest read is
+		// promote's first-non-empty rule over the sorted build names.
+		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_TAG=$(yq eval ".$MANIFEST_KEY.state.${TARGET_ENV}.version // \"\"" "$MANIFEST_FILE")`,
+			"the context step must read the N-1 version as the rollback image tag")
+		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_DIGEST=$(yq eval "[.$MANIFEST_KEY.state.${TARGET_ENV}.builds // {} | to_entries | sort_by(.key) | .[].value.artifact_id // \"\" | select(. != \"\")] | .[0] // \"\"" "$MANIFEST_FILE")`,
+			"the context step must read the first non-empty build artifact_id as the rollback image digest, tolerating an env with no builds map")
+		assert.Contains(t, contextJob, `echo "rollback_image_tag=${ROLLBACK_IMAGE_TAG}"`,
+			"the N-1 image tag must be emitted as a context output")
+		assert.Contains(t, contextJob, `echo "rollback_image_digest=${ROLLBACK_IMAGE_DIGEST}"`,
+			"the N-1 image digest must be emitted as a context output")
+	})
+
+	t.Run("component scope reads the component state subtree", func(t *testing.T) {
+		dir := writeHotfixBuildStubOutputs(t,
+			[]string{"environment", "sha"},
+			[]string{"image_tag", "artifact_id"},
+		)
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag", "image_digest")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir, WithHotfixComponentName("api")).Generate()
+		require.NoError(t, err)
+
+		contextJob := extractJobSection(t, content, "context:")
+		require.NotEmpty(t, contextJob, "context job section should be present")
+		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_TAG=$(yq eval ".$MANIFEST_KEY.state.components.api.${TARGET_ENV}.version // \"\"" "$MANIFEST_FILE")`,
+			"the component-scoped context job must read the component's own state subtree for the tag")
+		assert.Contains(t, contextJob, `ROLLBACK_IMAGE_DIGEST=$(yq eval "[.$MANIFEST_KEY.state.components.api.${TARGET_ENV}.builds // {} | to_entries | sort_by(.key) | .[].value.artifact_id // \"\" | select(. != \"\")] | .[0] // \"\"" "$MANIFEST_FILE")`,
+			"the component-scoped context job must read the component's own builds for the digest")
+		assert.NotContains(t, contextJob, `state.${TARGET_ENV}.version`,
+			"the component-scoped read must not fall back to the flat state path")
+	})
+
+	t.Run("build without outputs leaves the deploy lane without image inputs", func(t *testing.T) {
+		// No depends_on build declares the outputs, so the deploy lane has no
+		// source and must omit the inputs; the rollback lane still threads the
+		// manifest-state refs, which need no build output.
+		dir := writeHotfixBuildStub(t, "environment", "sha")
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_tag", "image_digest")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.NotContains(t, deploy, "image_tag:",
+			"the deploy lane must not reference an output the build does not declare")
+		assert.NotContains(t, deploy, "image_digest:",
+			"the deploy lane must not reference an artifact_id the build does not declare")
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "      image_tag: ${{ needs.context.outputs.rollback_image_tag }}",
+			"the rollback lane still threads the state-sourced image tag")
+		assert.Contains(t, rollback, "      image_digest: ${{ needs.context.outputs.rollback_image_digest }}",
+			"the rollback lane still threads the state-sourced image digest")
+	})
+
+	t.Run("image inputs gated on declaration", func(t *testing.T) {
+		// The build declares the outputs but the callee declares neither image
+		// input, so nothing threads and the context job emits neither rollback
+		// image output.
+		dir := writeHotfixBuildStubOutputs(t,
+			[]string{"environment", "sha"},
+			[]string{"image_tag", "artifact_id"},
+		)
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		for _, jobID := range []string{"deploy-service", "rollback-service"} {
+			block := jobBlock(t, content, jobID)
+			assert.NotContains(t, block, "image_tag:",
+				"%s must not pass the image_tag input a callee does not declare", jobID)
+			assert.NotContains(t, block, "image_digest:",
+				"%s must not pass the image_digest input a callee does not declare", jobID)
+		}
+		contextJob := extractJobSection(t, content, "context:")
+		assert.NotContains(t, contextJob, "rollback_image_tag",
+			"the context job must not emit a rollback image output nothing consumes")
+		assert.NotContains(t, contextJob, "rollback_image_digest",
+			"the context job must not emit a rollback image output nothing consumes")
+	})
+
+	t.Run("image_digest alone threads without image_tag", func(t *testing.T) {
+		// The two image inputs gate independently, mirroring promote's
+		// additive image_digest threading.
+		dir := writeHotfixBuildStubOutputs(t,
+			[]string{"environment", "sha"},
+			[]string{"image_tag", "artifact_id"},
+		)
+		writeHotfixCallbackStub(t, dir, "deploy.yaml", "environment", "sha", "image_digest")
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      image_digest: ${{ needs.build-app.outputs.artifact_id }}",
+			"a callee declaring only image_digest must still receive it")
+		assert.NotContains(t, deploy, "image_tag:",
+			"a callee not declaring image_tag must not receive it")
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "      image_digest: ${{ needs.context.outputs.rollback_image_digest }}",
+			"the rollback lane threads image_digest alone too")
+		assert.NotContains(t, rollback, "image_tag:",
+			"the rollback lane must not thread an undeclared image_tag")
+
+		contextJob := extractJobSection(t, content, "context:")
+		assert.Contains(t, contextJob, "rollback_image_digest: ${{ steps.ctx.outputs.rollback_image_digest }}",
+			"the context job emits only the digest output")
+		assert.NotContains(t, contextJob, "rollback_image_tag",
+			"the context job must not emit an unconsumed tag output")
+	})
+
+	t.Run("cross-repo build is assumed to declare artifact_id only", func(t *testing.T) {
+		// A cross-repo build cannot be parsed locally, so the deploy lane
+		// assumes the callback contract's artifact_id output (crossRepoOutputs)
+		// and threads image_digest but not image_tag, which no contract
+		// output backs.
+		dir := writeHotfixDeployStub(t, "environment", "sha", "image_tag", "image_digest")
+		cfg := threeEnvHotfixConfig()
+		cfg.Builds[0].Workflow = "org/satellite/.github/workflows/build.yaml@v1"
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      image_digest: ${{ needs.build-app.outputs.artifact_id }}",
+			"the assumed artifact_id output backs image_digest for a cross-repo build")
+		assert.NotContains(t, deploy, "image_tag: ${{ needs.build-app.outputs.image_tag }}",
+			"no assumed output backs image_tag for a cross-repo build")
+	})
+}
+
+// TestHotfixGenerator_DeployRequiredInputCheck guards the #697 generate-time
+// check, the hotfix port of promote's validateRequiredInputs: a deploy whose
+// callback declares a required input no hotfix lane can supply fails
+// generation with a message naming the deploy and the input.
+func TestHotfixGenerator_DeployRequiredInputCheck(t *testing.T) {
+	t.Run("required input no lane supplies fails generation", func(t *testing.T) {
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"zone":        true,
+		})
+		cfg := threeEnvHotfixConfig()
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"a required input nothing supplies must fail generation instead of emitting a dispatch GitHub would reject")
+		assert.Contains(t, err.Error(), "deploy-service requires input 'zone'",
+			"the error must name the deploy and the input")
+		assert.Contains(t, err.Error(), "cannot be provided in the hotfix workflow",
+			"the error must say which workflow cannot provide it")
+		assert.Contains(t, err.Error(), "required input validation failed",
+			"the error keeps promote's validation-failed framing")
+	})
+
+	t.Run("required operator input passed by the manifest passes", func(t *testing.T) {
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"zone":        true,
+		})
+		cfg := hotfixDeployInputConfig(map[string]interface{}{"zone": "us-east-1"}, nil)
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a required input the manifest passes under inputs: is supplied by the matrix and must generate")
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      zone: ${{ matrix.zone }}",
+			"the required operator input must actually be threaded")
+	})
+
+	t.Run("required operator input passed only by env_inputs passes", func(t *testing.T) {
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"zone":        true,
+		})
+		cfg := hotfixDeployInputConfig(nil, map[string]map[string]interface{}{
+			"test": {"zone": "us-test-1"},
+			"prod": {"zone": "us-prod-1"},
+		})
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a required input the manifest passes under env_inputs: is supplied by the matrix and must generate")
+	})
+
+	t.Run("required image inputs fail on the deploy lane with no producing build", func(t *testing.T) {
+		// No depends_on build declares the image_tag / artifact_id outputs,
+		// so the deploy lane has no source for either input and omits the
+		// with: lines. The rollback lane still reads both refs from manifest
+		// state, but that is not enough: both lanes call the callback, so a
+		// required input must be suppliable on each, and the deploy lane's
+		// dispatch would fail - generation must refuse and name the lane.
+		dir := writeHotfixBuildStub(t, "environment", "sha")
+		writeHotfixDeployStubRequiredIn(t, dir, map[string]bool{
+			"environment":  true,
+			"image_tag":    true,
+			"image_digest": true,
+		})
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"the rollback lane's manifest-state reads do not help the deploy lane: a required image input with no depends_on build declaring the output must fail generation")
+		assert.Contains(t, err.Error(),
+			"deploy-service requires input 'image_tag' but the hotfix deploy lane cannot supply it",
+			"the error must name the deploy, the input, and the lane that cannot supply it")
+		assert.Contains(t, err.Error(),
+			"depends_on build's declared image_tag output",
+			"the error must say where the deploy lane sources image_tag")
+		assert.Contains(t, err.Error(),
+			"deploy-service requires input 'image_digest' but the hotfix deploy lane cannot supply it",
+			"the digest divergence must be reported too")
+		assert.Contains(t, err.Error(),
+			"depends_on build's declared artifact_id output",
+			"the error must say where the deploy lane sources image_digest")
+		assert.Contains(t, err.Error(), "required input validation failed",
+			"the error keeps promote's validation-failed framing")
+	})
+
+	t.Run("required image inputs pass when a depends_on build outputs them", func(t *testing.T) {
+		// The depends_on build declares the image_tag / artifact_id outputs,
+		// so the deploy lane threads both from the build job's outputs while
+		// the rollback lane keeps its manifest-state source: every lane that
+		// calls the callback supplies the inputs, so generation succeeds.
+		dir := writeHotfixBuildStubOutputs(t, []string{"environment", "sha"}, []string{"image_tag", "artifact_id"})
+		writeHotfixDeployStubRequiredIn(t, dir, map[string]bool{
+			"environment":  true,
+			"image_tag":    true,
+			"image_digest": true,
+		})
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].DependsOn = []string{"app"}
+		content, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"with a depends_on build declaring the outputs, both hotfix lanes supply the required image inputs and generation must succeed")
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "      image_tag: ${{ needs.build-app.outputs.image_tag }}",
+			"the deploy lane is the lane that was starving image_tag; it must now thread the build's output")
+		assert.Contains(t, deploy, "      image_digest: ${{ needs.build-app.outputs.artifact_id }}",
+			"the deploy lane must thread the build's artifact_id as image_digest")
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "      image_tag: ${{ needs.context.outputs.rollback_image_tag }}",
+			"the rollback lane keeps its manifest-state source for image_tag")
+		assert.Contains(t, rollback, "      image_digest: ${{ needs.context.outputs.rollback_image_digest }}",
+			"the rollback lane keeps its manifest-state source for image_digest")
+	})
+
+	t.Run("required contract inputs pass", func(t *testing.T) {
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"sha":         true,
+			"dry_run":     true,
+		})
+		_, err := NewHotfixGenerator(threeEnvHotfixConfig(), dir).Generate()
+		require.NoError(t, err,
+			"the contract inputs are supplied by both lanes and must not fail generation")
+	})
+
+	t.Run("required passthrough input passes", func(t *testing.T) {
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"region":      true,
+		})
+		cfg := hotfixDeployInputConfig(map[string]interface{}{"region": "${{ vars.DEPLOY_REGION }}"}, nil)
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a required input supplied as a verbatim passthrough must not fail generation")
+	})
+
+	t.Run("matrix-referencing input is not suppliable", func(t *testing.T) {
+		// The hotfix deploy matrix is synthetic; a ${{ matrix.* }} value has
+		// no leg to resolve against, so it cannot supply a required input.
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"os":          true,
+		})
+		cfg := hotfixDeployInputConfig(map[string]interface{}{"os": "${{ matrix.os }}"}, nil)
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"a required input whose only manifest value references matrix.* has no hotfix source and must fail generation")
+		assert.Contains(t, err.Error(), "deploy-service requires input 'os'",
+			"the error must name the deploy and the input")
+	})
+
+	t.Run("cross-repo deploy is not checked", func(t *testing.T) {
+		// A cross-repo callee cannot be parsed locally, so its required-input
+		// set is unknowable and the check skips it, mirroring promote.
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{"environment": true})
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"a cross-repo deploy callback cannot be parsed and must not fail the check")
+	})
+
+	t.Run("available list names the manifest-declared inputs", func(t *testing.T) {
+		dir := writeHotfixDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"zone":        true,
+			"flavor":      true,
+		})
+		cfg := hotfixDeployInputConfig(map[string]interface{}{"zone": "us-east-1"}, nil)
+		_, err := NewHotfixGenerator(cfg, dir).Generate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(),
+			"(available: environment, sha, dry_run, image_tag, image_digest, zone)",
+			"the error's available list must include the manifest-declared inputs")
+	})
+}
+
+// writeHotfixBuildStubOutputs stages a reusable build-callback workflow
+// declaring the given workflow_call inputs and outputs into a temp repo
+// layout, returning the base directory. The outputs matter to the hotfix
+// deploy lane, which sources image_tag/image_digest from the depends_on
+// builds' declared outputs; each declared output is emitted by the stub job
+// so actionlint resolves the caller's needs.<build>.outputs.<name> references
+// under full strictness.
+func writeHotfixBuildStubOutputs(t *testing.T, inputNames, outputNames []string) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeHotfixCallbackStubOutputs(t, dir, "build.yaml", inputNames, outputNames)
+	return dir
+}
+
+// writeHotfixCallbackStubOutputs writes a reusable callback workflow declaring
+// the given input names and workflow_call output names at
+// .github/workflows/<name> under dir. Inputs render exactly like
+// writeHotfixCallbackStub (dry_run as boolean); each output is declared on the
+// workflow_call block, mapped from the stub job's outputs, and emitted by a
+// step so the stub is a valid, resolvable callee.
+func writeHotfixCallbackStubOutputs(t *testing.T, dir, name string, inputNames, outputNames []string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
+	var inputs strings.Builder
+	for _, in := range inputNames {
+		typ := "string"
+		if in == "dry_run" {
+			typ = "boolean"
+		}
+		fmt.Fprintf(&inputs, "      %s:\n        required: false\n        type: %s\n", in, typ)
+	}
+	var callOutputs, jobOutputs, echoStep strings.Builder
+	for _, out := range outputNames {
+		fmt.Fprintf(&callOutputs, "      %s:\n        description: stub output\n        value: ${{ jobs.callback.outputs.%s }}\n", out, out)
+		fmt.Fprintf(&jobOutputs, "        %s: ${{ steps.stub.outputs.%s }}\n", out, out)
+		fmt.Fprintf(&echoStep, "          echo \"%s=stub-%s\" >> \"$GITHUB_OUTPUT\"\n", out, out)
+	}
+	callOutputsBlock := ""
+	if len(outputNames) > 0 {
+		callOutputsBlock = "    outputs:\n" + callOutputs.String()
+	}
+	jobOutputsBlock := ""
+	echoBlock := ""
+	if len(outputNames) > 0 {
+		jobOutputsBlock = "    outputs:\n" + jobOutputs.String()
+		echoBlock = "      - id: stub\n        run: |\n" + echoStep.String()
+	}
+	stub := fmt.Sprintf(`name: Callback
+on:
+  workflow_call:
+    inputs:
+%s
+%sjobs:
+  callback:
+    runs-on: ubuntu-latest
+%s    steps:
+%s      - run: 'true'
+`, inputs.String(), callOutputsBlock, jobOutputsBlock, echoBlock)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", name), []byte(stub), 0o644))
+}
+
+// writeHotfixDeployStubRequired writes a deploy-callback stub whose
+// workflow_call inputs carry the caller-chosen required flags into a temp repo
+// layout, returning the base directory. required: true entries carry no
+// default, so ParseWorkflowRequiredInputs counts them; dry_run renders as a
+// boolean input like writeHotfixCallbackStub.
+func writeHotfixDeployStubRequired(t *testing.T, required map[string]bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeHotfixDeployStubRequiredIn(t, dir, required)
+	return dir
+}
+
+// writeHotfixDeployStubRequiredIn writes the required-flag deploy-callback
+// stub into an existing base directory, so a test can stage build and deploy
+// stubs in one repo layout.
+func writeHotfixDeployStubRequiredIn(t *testing.T, dir string, required map[string]bool) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
+	names := make([]string, 0, len(required))
+	for name := range required {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var inputs strings.Builder
+	for _, name := range names {
+		typ := "string"
+		if name == "dry_run" {
+			typ = "boolean"
+		}
+		if required[name] {
+			fmt.Fprintf(&inputs, "      %s:\n        required: true\n        type: %s\n", name, typ)
+		} else {
+			fmt.Fprintf(&inputs, "      %s:\n        required: false\n        type: %s\n", name, typ)
+		}
+	}
+	stub := fmt.Sprintf(`name: Deploy
+on:
+  workflow_call:
+    inputs:
+%s
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'
+`, inputs.String())
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", "deploy.yaml"), []byte(stub), 0o644))
+}
+
+// TestHotfixGenerator_ActionlintDeployInputs is the #697 feature-matrix proof
+// under actionlint: a hotfix deploy whose callback declares image_tag as
+// REQUIRED, the manifest threading operator inputs (a literal and a vars
+// passthrough) plus env_inputs, against a build callback that declares the
+// image_tag/artifact_id outputs. actionlint validates the emitted call end to
+// end -- the one-entry matrix on a uses: job under the pull_request (closed)
+// event, the matrix.* with: references, the needs.build-*.outputs.* image
+// references, and the context step's jq/yq script under shellcheck -- so the
+// generated workflow is the shape GitHub accepts.
+func TestHotfixGenerator_ActionlintDeployInputs(t *testing.T) {
+	bin, err := exec.LookPath("actionlint")
+	if err != nil {
+		t.Skip("actionlint not installed")
+	}
+
+	dir := writeHotfixBuildStubOutputs(t,
+		[]string{"environment", "sha"},
+		[]string{"image_tag", "artifact_id"},
+	)
+	writeHotfixDeployStubRequiredIn(t, dir, map[string]bool{
+		"environment": true,
+		"image_tag":   true,
+		"replicas":    false,
+		"region":      false,
+	})
+	cfg := threeEnvHotfixConfig()
+	cfg.Deploys[0].DependsOn = []string{"app"}
+	cfg.Deploys[0].Inputs = map[string]interface{}{
+		"replicas": 2,
+		"region":   "${{ vars.DEPLOY_REGION }}",
+	}
+	cfg.Deploys[0].EnvInputs = map[string]map[string]interface{}{
+		"test": {"replicas": 4},
+		"prod": {"replicas": 6},
+	}
+	gen := NewHotfixGenerator(cfg, dir)
+	content, err := gen.Generate()
+	require.NoError(t, err)
+
+	wfPath := filepath.Join(dir, ".github", "workflows", "cascade-hotfix.yaml")
+	require.NoError(t, os.WriteFile(wfPath, []byte(content), 0644))
+
+	// Initialize the temp dir as its own git repository so actionlint's
+	// reusable-workflow resolution stays scoped to it.
+	gitInit := exec.Command("git", "init", "-q")
+	gitInit.Dir = dir
+	require.NoError(t, gitInit.Run(), "git init for actionlint project root")
+
+	cmd := exec.Command(bin, wfPath)
+	cmd.Dir = dir
+	out, runErr := cmd.CombinedOutput()
+	assert.NoError(t, runErr, "actionlint reported issues:\n%s", string(out))
 }
 
 // TestHotfixGenerator_DeployCallbackSecretsAndPermissions verifies the hotfix

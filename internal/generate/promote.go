@@ -187,16 +187,103 @@ func (g *PromoteGenerator) discoverDeployInputs() error {
 	return nil
 }
 
-// validateRequiredInputs checks that all required inputs can be satisfied
-func (g *PromoteGenerator) validateRequiredInputs() error {
-	// In promote workflow, available inputs come from preflight outputs
-	availableInputs := map[string]string{
-		"environment":  "preflight.outputs.target_env",
-		"sha":          "preflight.outputs.source_sha",
-		"image_tag":    "preflight.outputs.source_image_tag",
-		"image_digest": "preflight.outputs.source_image_digest",
-	}
+// promoteDeployLane describes one job the promote generator emits that calls a
+// configured deploy's callback. validateRequiredInputs must agree with
+// writeDeployJobs and writeRollbackJobs about which lanes exist and which
+// inputs each threads: GitHub validates every emitted call against the
+// callee's workflow_call inputs (actionlint's [workflow-call] check enforces
+// the same rule), so a required input an emitted lane omits is a dispatch the
+// generated workflow can never make successfully.
+type promoteDeployLane struct {
+	// label names the lane in validation errors, e.g. "prod deploy job
+	// (deploy-service-prod)".
+	label string
+	// emitted reports whether writeJobs generates the lane's job for this
+	// deploy.
+	emitted bool
+	// threadsOperatorInputs reports whether the lane's with: block threads
+	// the keys the manifest declares under the deploy's inputs:. Only the
+	// matrix deploy job does: it emits every such key (passthrough
+	// expressions verbatim, the rest as matrix.<key>). The other lanes thread
+	// only the callback contract: environment and sha always (the rollback
+	// job gates both on the callee's declared inputs and threads no image
+	// input - it has no source for either, #705), image_tag when the callee
+	// declares it on the single-environment and prod paths, and - on the
+	// single-environment path only - image_digest when declared. An operator
+	// input never reaches them, and the matrix deploy job itself auto-threads
+	// only environment and sha beyond its operator inputs - image_tag/
+	// image_digest reach it only when the manifest wires them under inputs:.
+	threadsOperatorInputs bool
+}
 
+// promoteDeployLanes returns, in writeJobs' emission order, the jobs the
+// promote workflow generates that call d's callback. A deploy with inputs:
+// takes the matrix deploy job; without inputs: it takes the
+// single-environment deploy job instead; the prod deploy job and the rollback
+// job are emitted for every deploy. All four are gated on the workflow having
+// at least one environment - writeDeployJobs' opening condition, which
+// writeRollbackJobs shares - so a deploy whose matrix job is emitted always
+// carries the prod and rollback jobs alongside it.
+func (g *PromoteGenerator) promoteDeployLanes(d *config.DeployConfig) []promoteDeployLane {
+	deployJobsEmitted := len(g.config.Environments) > 0
+	hasInputs := len(d.Inputs) > 0
+	return []promoteDeployLane{
+		{
+			label:                 fmt.Sprintf("matrix deploy job (deploy-%s)", d.Name),
+			emitted:               deployJobsEmitted && hasInputs,
+			threadsOperatorInputs: true,
+		},
+		{
+			// Only emitted for a deploy declaring no inputs:, so it can never
+			// starve an operator input; modeled for completeness.
+			label:                 fmt.Sprintf("single-environment deploy job (deploy-%s)", d.Name),
+			emitted:               deployJobsEmitted && !hasInputs,
+			threadsOperatorInputs: false,
+		},
+		{
+			label:                 fmt.Sprintf("prod deploy job (deploy-%s-prod)", d.Name),
+			emitted:               deployJobsEmitted,
+			threadsOperatorInputs: false,
+		},
+		{
+			label:                 fmt.Sprintf("rollback job (rollback-%s)", d.Name),
+			emitted:               deployJobsEmitted,
+			threadsOperatorInputs: false,
+		},
+	}
+}
+
+// validateRequiredInputs checks that every input a deploy callback declares as
+// required is passed by every job the promote workflow emits that calls it.
+//
+// The contract inputs (environment, sha, image_tag, image_digest) are threaded
+// by promote's own wiring on every deploy lane, so they stay blanket-available
+// here with one deliberate exception: the rollback lane has no source for
+// image_tag or image_digest (preflight resolves no image tag for the rollback
+// target), so a callee that requires either is refused whenever rollback jobs
+// are emitted (#698; #664 tracks giving rollback a real image-tag source).
+// The remaining per-lane gaps - the matrix deploy job threads image_tag/
+// image_digest only when the manifest wires them under the deploy's inputs:,
+// and the prod job threads image_tag (when the callee declares it) but never
+// image_digest - are tracked separately (#664) and are otherwise not this
+// check's business.
+//
+// A declared dry_run is counted separately from both sets: the dry_run
+// passthrough threads github.event.inputs.dry_run, not a preflight output, so
+// it is providable exactly when the callee declares the input (#698), which is
+// when the deploy jobs emit the passthrough - the same validation/emission
+// agreement the orchestrate generator follows (#684).
+//
+// An operator input the manifest declares under the deploy's inputs: is
+// threaded only by the matrix deploy job, so it counts as available only
+// there. Where promote also emits the prod deploy job, the rollback job, or
+// the single-environment deploy job for that deploy - which is every promote
+// workflow with at least one environment - a callback that requires it would
+// produce calls GitHub rejects at dispatch, so generation fails instead with a
+// message naming the deploy, the input, and the starving lane(s). A required
+// input no lane threads at all (neither a contract input nor manifest
+// declared) keeps the unchanged refusal.
+func (g *PromoteGenerator) validateRequiredInputs() error {
 	// image_tag and image_digest are available on the deploy lanes, which
 	// thread preflight's source_image_* outputs, but the rollback lane has no
 	// source for either: preflight resolves no image tag for the rollback
@@ -208,7 +295,7 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 	// unaffected (#698; #664 tracks giving rollback a real image-tag source).
 	rollbackEmitted := g.rollbackJobsEmitted()
 
-	var errors []string
+	var errs []string
 
 	for _, d := range g.config.Deploys {
 		requiredInputs := g.requiredInputs[d.Name]
@@ -225,18 +312,64 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		// rejected as unprovidable while the emitted with: block satisfies it.
 		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 
+		// The contract names are available on every lane; the manifest
+		// operator inputs are available on the matrix deploy job. The list is
+		// the no-lane message's available set.
+		contract := map[string]bool{
+			"environment":  true,
+			"sha":          true,
+			"image_tag":    true,
+			"image_digest": true,
+		}
+		names := []string{"environment", "sha", "image_tag", "image_digest"}
+		extra := make([]string, 0, len(d.Inputs))
+		for name := range d.Inputs {
+			if !contract[name] {
+				extra = append(extra, name)
+			}
+		}
+		sort.Strings(extra)
+		names = append(names, extra...)
+
+		lanes := g.promoteDeployLanes(&d)
 		for _, required := range requiredInputs {
-			if _, ok := availableInputs[required]; !ok {
-				if required == "dry_run" && declared["dry_run"] {
-					continue
-				}
-				errors = append(errors,
-					fmt.Sprintf("deploy-%s requires input '%s' but it cannot be provided in promote workflow (available: environment, sha, image_tag, image_digest)",
-						d.Name, required))
+			if required == "dry_run" && declared["dry_run"] {
 				continue
 			}
-			if rollbackEmitted && isRollbackUnsourcedImageInput(required) {
-				errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+			if contract[required] {
+				// The rollback lane has no source for the image inputs
+				// (#698), so a callee that requires one is refused whenever
+				// rollback jobs are emitted, manifest wiring notwithstanding.
+				if rollbackEmitted && isRollbackUnsourcedImageInput(required) {
+					errs = append(errs, rollbackUnsourcedImageInputError(d.Name, required))
+				}
+				continue
+			}
+			if _, operatorInput := d.Inputs[required]; !operatorInput {
+				// Neither a contract input nor manifest-declared: no lane
+				// threads it, not even the matrix deploy job, which emits
+				// only declared inputs: keys.
+				errs = append(errs, fmt.Sprintf(
+					"deploy-%s requires input '%s' but it cannot be provided in promote workflow (available: %s)",
+					d.Name, required, strings.Join(names, ", ")))
+				continue
+			}
+			// Operator input: only the matrix deploy job threads it. Name
+			// every other emitted lane that calls the callee without it.
+			var starving []string
+			for _, lane := range lanes {
+				if lane.emitted && !lane.threadsOperatorInputs {
+					starving = append(starving, "the "+lane.label)
+				}
+			}
+			if len(starving) > 0 {
+				verb := "do"
+				if len(starving) == 1 {
+					verb = "does"
+				}
+				errs = append(errs, fmt.Sprintf(
+					"deploy-%s requires input '%s' but %s %s not pass it (operator inputs under the deploy's inputs: are threaded only by the matrix deploy job)",
+					d.Name, required, strings.Join(starving, " and "), verb))
 			}
 		}
 	}
@@ -255,15 +388,15 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 				}
 				for _, required := range g.requiredDeployInputs(d.Workflow) {
 					if isRollbackUnsourcedImageInput(required) {
-						errors = append(errors, rollbackUnsourcedImageInputError(d.Name, required))
+						errs = append(errs, rollbackUnsourcedImageInputError(d.Name, required))
 					}
 				}
 			}
 		}
 	}
 
-	if len(errors) > 0 {
-		return fmt.Errorf("required input validation failed:\n  - %s", strings.Join(errors, "\n  - "))
+	if len(errs) > 0 {
+		return fmt.Errorf("required input validation failed:\n  - %s", strings.Join(errs, "\n  - "))
 	}
 	return nil
 }
@@ -368,7 +501,7 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 			continue
 		}
 		upper := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
-		defaultInputsJSON, envInputsJSON := g.matrixInputsJSON(&d)
+		defaultInputsJSON, envInputsJSON := matrixInputsJSON(&d, g.config.EnvironmentNames(), g.state)
 		fmt.Fprintf(sb, "          DEFAULT_INPUTS_%s: %s\n", upper, yamlSingleQuote(defaultInputsJSON))
 		fmt.Fprintf(sb, "          ENV_INPUTS_%s: %s\n", upper, yamlSingleQuote(envInputsJSON))
 	}
@@ -427,7 +560,9 @@ func passthroughInputNames(deploy *config.DeployConfig) []string {
 
 // passthroughInputValue returns the verbatim expression to emit for a
 // passthrough input key. The default value wins; an env override is used only
-// when the default is absent. Passthrough expressions (vars/secrets/env/...) are
+// when the default is absent, taking the first override in sorted env order
+// so generation stays deterministic (map iteration order must not leak into
+// the emitted with: line). Passthrough expressions (vars/secrets/env/...) are
 // resolved by GitHub Actions at run time, so a single verbatim emission is
 // correct across the matrix.
 func passthroughInputValue(deploy *config.DeployConfig, key string) string {
@@ -436,20 +571,27 @@ func passthroughInputValue(deploy *config.DeployConfig, key string) string {
 			return strings.TrimSpace(s)
 		}
 	}
-	for _, envMap := range deploy.EnvInputs {
-		if v, ok := envMap[key]; ok {
-			if s, ok := v.(string); ok && classifyInputValue(s) == inputPassthrough {
-				return strings.TrimSpace(s)
-			}
+	type envValue struct {
+		env, value string
+	}
+	var matches []envValue
+	for env, envMap := range deploy.EnvInputs {
+		if s, ok := envMap[key].(string); ok && classifyInputValue(s) == inputPassthrough {
+			matches = append(matches, envValue{env: env, value: strings.TrimSpace(s)})
 		}
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].env < matches[j].env })
+	if len(matches) > 0 {
+		return matches[0].value
 	}
 	return ""
 }
 
-// matrixInputsJSON returns the default-inputs JSON with passthrough-expression
-// keys removed and state.* references resolved against the manifest state for
-// the given environment. Used to build the per-env matrix payload.
-func (g *PromoteGenerator) matrixDefaultInputs(deploy *config.DeployConfig) map[string]interface{} {
+// matrixDefaultInputs returns the default-inputs map with passthrough-expression
+// keys removed and state.* references held out (they resolve per-env into the
+// env-specific maps instead). Shared by the promote and hotfix generators so
+// both serialize the same payload for the same deploy.
+func matrixDefaultInputs(deploy *config.DeployConfig) map[string]interface{} {
 	out := make(map[string]interface{})
 	for k, v := range deploy.Inputs {
 		if s, ok := v.(string); ok {
@@ -469,18 +611,20 @@ func (g *PromoteGenerator) matrixDefaultInputs(deploy *config.DeployConfig) map[
 }
 
 // matrixEnvInputs returns env_inputs with passthrough keys removed and state.*
-// references resolved at generation time per environment.
-func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[string]map[string]interface{} {
+// references resolved at generation time per environment. envNames seeds the
+// environment set (the manifest's environments plus every env_inputs key) so
+// default-level state refs resolve into each env entry. Shared by the promote
+// and hotfix generators.
+func matrixEnvInputs(deploy *config.DeployConfig, envNames []string, state map[string]*config.EnvState) map[string]map[string]interface{} {
 	out := make(map[string]map[string]interface{})
-	// Seed every env so default-level state refs resolve into each env entry.
-	envNames := make(map[string]struct{})
+	seed := make(map[string]struct{})
 	for env := range deploy.EnvInputs {
-		envNames[env] = struct{}{}
+		seed[env] = struct{}{}
 	}
-	for _, env := range g.config.EnvironmentNames() {
-		envNames[env] = struct{}{}
+	for _, env := range envNames {
+		seed[env] = struct{}{}
 	}
-	for env := range envNames {
+	for env := range seed {
 		merged := make(map[string]interface{})
 		// Default-level state refs resolve per env. An unresolved ref keeps
 		// the raw expression: the deploy must not silently run without its
@@ -488,7 +632,7 @@ func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[stri
 		// loudly at workflow parse.
 		for k, v := range deploy.Inputs {
 			if s, ok := v.(string); ok && classifyInputValue(s) == inputStateRef {
-				if resolved, rerr := resolveInputValue(s, g.state); rerr == nil {
+				if resolved, rerr := resolveInputValue(s, state); rerr == nil {
 					merged[k] = resolved
 				} else {
 					merged[k] = s
@@ -501,7 +645,7 @@ func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[stri
 				case inputPassthrough:
 					continue
 				case inputStateRef:
-					if resolved, rerr := resolveInputValue(s, g.state); rerr == nil {
+					if resolved, rerr := resolveInputValue(s, state); rerr == nil {
 						merged[k] = resolved
 					} else {
 						// Keep the unresolved expression visible rather than
@@ -522,13 +666,14 @@ func (g *PromoteGenerator) matrixEnvInputs(deploy *config.DeployConfig) map[stri
 
 // matrixInputsJSON serializes a deploy's default inputs and env_inputs as
 // compact JSON (passthrough expressions excluded; state.* refs resolved
-// per-env into env_inputs).
-func (g *PromoteGenerator) matrixInputsJSON(deploy *config.DeployConfig) (string, string) {
-	defaultInputsJSON, err := json.Marshal(g.matrixDefaultInputs(deploy))
+// per-env into env_inputs). Shared by the promote and hotfix generators: both
+// route the same JSON through step env: indirection.
+func matrixInputsJSON(deploy *config.DeployConfig, envNames []string, state map[string]*config.EnvState) (string, string) {
+	defaultInputsJSON, err := json.Marshal(matrixDefaultInputs(deploy))
 	if err != nil {
 		defaultInputsJSON = []byte("{}")
 	}
-	envInputsJSON, err := json.Marshal(g.matrixEnvInputs(deploy))
+	envInputsJSON, err := json.Marshal(matrixEnvInputs(deploy, envNames, state))
 	if err != nil {
 		envInputsJSON = []byte("{}")
 	}
