@@ -39,7 +39,7 @@ type CallbackInfo struct {
 	OnFailure      string
 	Retries        int
 	Matrix         *config.MatrixConfig // Build fan-out; nil for deploys and validate
-	SupportsDryRun bool                 // When true, dry-run promotes invoke the callback with dry_run: true instead of skipping it
+	SupportsDryRun bool                 // The manifest's supports_dry_run opt-in. The promote generator reads it from the config directly to decide whether a dry-run promote runs a deploy job instead of skipping it; since #706 it no longer drives any orchestrate emission (the dry_run passthrough keys on the callee's declared inputs instead), so it is carried here as metadata only.
 
 	// Per-callback job attributes carried from config. GHA forbids
 	// runs-on/concurrency/timeout-minutes on a reusable-workflow uses: caller

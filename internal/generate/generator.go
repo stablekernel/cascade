@@ -793,9 +793,10 @@ func (g *Generator) discoverOutputsAndInputs() error {
 // validate/build/deploy callback declares the standard environment, sha, and
 // dry_run inputs, plus any inputs the operator wired explicitly in the manifest
 // (inputs:/env_inputs:). Returning these makes writeWithInputs emit the standard
-// with: wiring (environment, sha, dry_run when supported) for the caller job, so
-// the live cross-repo call receives the contract inputs the external workflow
-// expects. Names are de-duplicated; order is not significant to callers.
+// with: wiring (environment, sha, and the dry_run passthrough, each gated on
+// this declared set) for the caller job, so the live cross-repo call receives
+// the contract inputs the external workflow expects. Names are de-duplicated;
+// order is not significant to callers.
 func crossRepoInputs(callbackType string, operatorInputs map[string]interface{}) []string {
 	// Standard callback-contract inputs (see docs callback-contract.md).
 	names := []string{"environment", "sha", "dry_run"}
@@ -1503,8 +1504,8 @@ func withLineInputName(line string) (string, bool) {
 
 // standardWithInputLines builds the with: lines a callback receives before the
 // manifest-wired operator inputs: the environment contract input, sha when the
-// callee declares it, the dry_run passthrough for callbacks that opted in,
-// declared matrix dimensions, declared dispatch_inputs, and declared outputs of
+// callee declares it, the dry_run passthrough for callbacks that declare the
+// input, declared matrix dimensions, declared dispatch_inputs, and declared outputs of
 // direct dependencies. It is the single source of both the emission in
 // writeWithInputs and the skip set validateRequiredInputs feeds to
 // operatorInputLines, so the two can never drift on which inputs are standard.
@@ -1523,8 +1524,18 @@ func (g *Generator) standardWithInputLines(info CallbackInfo) []string {
 		inputs = append(inputs, "      sha: ${{ needs.setup.outputs.head_sha }}")
 	}
 
-	// When a callback opts in to dry-run emulation, pass the dry_run dispatch
-	// input through so the callback can emulate internally instead of being skipped.
+	// When a callback declares the dry_run input, pass the dry_run dispatch
+	// input through so the callback can emulate internally instead of being
+	// skipped. The passthrough follows the callee's declared workflow_call
+	// inputs (#706) - the same rule promote (#705) and the hotfix lanes (#696)
+	// follow - not the supports_dry_run opt-in, which keeps its own separate
+	// role of deciding whether a dry-run promote runs the deploy job instead of
+	// skipping it (the promote if: guards; orchestrate itself has no
+	// generator-side dry-run skip for a callback, so there the opt-in drives
+	// nothing and the callback's own emulation is the dry-run surface).
+	// supports_dry_run alone must never put an undeclared dry_run into the
+	// with: block, because GitHub rejects a reusable-workflow call that passes
+	// an input the callee does not declare.
 	// Use github.event.inputs.dry_run rather than the bare inputs.dry_run context:
 	// orchestrate is triggered by push/schedule/workflow_run as well as dispatch,
 	// and on the non-dispatch events the inputs context is null so ${{ inputs.dry_run }}
@@ -1534,7 +1545,7 @@ func (g *Generator) standardWithInputLines(info CallbackInfo) []string {
 	// it still forwards the operator's value. Compare against 'true' so the result is
 	// a real boolean: the callback input is type: boolean, and GitHub Actions rejects
 	// the empty string that github.event.inputs.dry_run yields on non-dispatch events.
-	if info.SupportsDryRun {
+	if g.jobHasInput(info.JobID, "dry_run") {
 		inputs = append(inputs, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 
