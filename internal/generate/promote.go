@@ -1637,15 +1637,20 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 // the standard job (deploy-<name>) and the prod job (deploy-<name>-prod). An
 // external-block deploy may reference a cross-repo workflow (the satellite's
 // own, org/repo/.github/workflows/file.yaml@ref) or a workflow that lives in
-// the primary repo (.github/...); both with: blocks gate the contract
-// environment and sha on the callee's declared workflow_call inputs through
-// the shared declaredCallbackInputs helper (#706) - the same rule every deploy
-// lane follows - so a local-workflow external deploy receives only the inputs
-// it declares, while a cross-repo callee (unreadable locally) falls back to
-// the standard contract (environment/sha/dry_run) and keeps receiving the pair
-// exactly as before. The external deploy jobs thread the contract pair alone:
-// they carry no dry_run passthrough of their own (their if: guards always skip
-// dry runs) and no image inputs.
+// the primary repo (.github/...); the with: blocks gate the contract
+// environment, sha, and dry_run inputs on the callee's declared workflow_call
+// inputs through the shared declaredCallbackInputs helper (#706) - the same
+// rule every deploy lane follows - so a local-workflow external deploy
+// receives only the inputs it declares, while a cross-repo callee (unreadable
+// locally) falls back to the standard contract (environment/sha/dry_run) and
+// keeps receiving the pair exactly as before, plus the dry_run passthrough.
+// The external deploy jobs carry no image inputs.
+//
+// The dry_run passthrough is the same null-safe line the rollback lanes
+// thread (#706): these jobs' if: guards always skip dry runs, so the line
+// renders a real false whenever one actually runs, which keeps a callee that
+// declares dry_run required satisfied on the deploy, prod, and rollback calls
+// alike.
 func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv string) {
 	// Skip if no external deploys configured
 	if len(g.config.External) == 0 {
@@ -1686,6 +1691,9 @@ func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv
 			if declared["sha"] {
 				withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.source_sha }}")
 			}
+			if declared["dry_run"] {
+				withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+			}
 			writeWith(withLines)
 			writeSecretsBlock(sb, d.Secrets)
 
@@ -1702,6 +1710,9 @@ func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv
 			}
 			if declared["sha"] {
 				prodLines = append(prodLines, "      sha: ${{ needs.preflight.outputs.prod_sha }}")
+			}
+			if declared["dry_run"] {
+				prodLines = append(prodLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 			}
 			writeWith(prodLines)
 			writeSecretsBlock(sb, d.Secrets)

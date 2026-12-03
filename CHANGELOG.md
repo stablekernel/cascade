@@ -52,22 +52,27 @@ A `Migration` section is added to any release that bumps `schema_version`.
 ### Fixed
 
 - **generate:** A deploy callback that declares `dry_run` now receives the
-  null-safe passthrough on the rollback lanes too: promote's `rollback-<name>`
-  jobs and the standalone rollback workflow's deploy jobs thread it exactly as
-  the deploy jobs and the hotfix rollback lanes do (#706). Previously only the
-  deploy jobs carried the passthrough, so a callee that declared `dry_run`
-  required passed promote's required-input validation (the exemption counts the
-  declared passthrough) and then failed the rollback call's dispatch for the
-  missing input. The rollback lanes' passthrough renders `false` whenever their
-  jobs actually run - the standalone rollback's deploy jobs are gated on
+  null-safe passthrough on every lane that previously lacked it: promote's
+  `rollback-<name>` jobs, the standalone rollback workflow's deploy jobs, and
+  promote's external-block deploy jobs (`deploy-<name>` and
+  `deploy-<name>-prod`) thread it exactly as the local deploy jobs and the
+  hotfix rollback lanes do (#706). Previously only the local deploy jobs
+  carried the passthrough, so a callee that declared `dry_run` required passed
+  promote's required-input validation (the exemption counts the declared
+  passthrough) and then failed the rollback call's dispatch for the missing
+  input - and the external-block deploy jobs never threaded it at all. These
+  lanes' passthrough renders `false` whenever their jobs actually run - the
+  standalone rollback's and the external deploy jobs are gated on
   not-dry-run, and a promote rollback that fires during a dry-run promote
   re-invokes a `supports_dry_run` callback in emulation - so a real rollback
-  still deploys. The promote `image_tag`/`image_digest` refusal stays
+  or deploy still runs. The promote `image_tag`/`image_digest` refusal stays
   rollback-only and unchanged (#664 tracks the rollback image source). The
   byte-identical baseline moved accordingly: its deploy callback stub declares
-  `dry_run`, so the promote rollback jobs (local and external-block alike, the
-  latter via the cross-repo contract) and the standalone rollback's deploy jobs
-  gain the passthrough line.
+  `dry_run` and its external-block deploys are cross-repo, so the promote
+  rollback jobs (local and external-block alike, via the cross-repo contract),
+  the standalone rollback's deploy jobs, and the six external deploy jobs
+  (`deploy-<name>` and `-prod` for each external deployable) gain the
+  passthrough line.
 
 - **generate:** The last deploy call sites that passed undeclared inputs now
   follow the same declared-inputs rule as every other lane (#706). Orchestrate

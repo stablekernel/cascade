@@ -385,7 +385,67 @@ func TestPromoteGenerator_ExternalDeployJob_InputGating(t *testing.T) {
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
 		assert.Equal(t, "${{ needs.preflight.outputs.source_sha }}", with["sha"])
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
+	})
+}
+
+// TestPromoteGenerator_ExternalDeployJob_ThreadsDeclaredDryRun extends the
+// declared-inputs rule to the external-block deploy jobs' dry_run passthrough
+// (#706): deploy-<name> and deploy-<name>-prod thread the same null-safe line
+// the rollback lanes use whenever the callee declares the input, through the
+// shared declaredCallbackInputs set with the cross-repo fallback. The jobs'
+// if: guards always skip dry runs, so the passthrough renders false whenever
+// one actually runs - the same shape the standalone rollback's deploy jobs
+// carry - which keeps a callee that declares dry_run required satisfied on
+// every external-block call (deploy, prod, and rollback alike).
+func TestPromoteGenerator_ExternalDeployJob_ThreadsDeclaredDryRun(t *testing.T) {
+	t.Run("declared dry_run threads the passthrough on both jobs", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha", "dry_run")
+		cfg := externalDeployInputGatingConfig(".github/workflows/deploy.yaml")
+
+		deploy := generatedJobFromDir(t, cfg, dir, "deploy-cdk")
+		with, ok := deploy["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+			"the external deploy job must thread the declared dry_run passthrough")
+
+		prod := generatedJobFromDir(t, cfg, dir, "deploy-cdk-prod")
+		prodWith, ok := prod["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
+		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", prodWith["dry_run"],
+			"the external prod deploy job must thread the declared dry_run passthrough")
+	})
+
+	t.Run("undeclared dry_run is not passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		job := generatedJobFromDir(t, externalDeployInputGatingConfig(".github/workflows/deploy.yaml"), dir, "deploy-cdk")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a callee declaring the contract inputs must receive a with: block")
 		assert.NotContains(t, with, "dry_run",
-			"the external deploy jobs thread the contract pair; dry_run passthrough is not their shape")
+			"the external deploy job must not pass the dry_run input a callee does not declare")
+	})
+
+	t.Run("required dry_run generates and every external-block call carries it", func(t *testing.T) {
+		// The required-no-default shape on an external-block local callee: the
+		// deploy, prod, and rollback calls must all satisfy the input, or one
+		// of them fails its dispatch after generation succeeds.
+		dir := writeCallbackStubRequiredInputs(t, "deploy.yaml", "Deploy", map[string]bool{
+			"environment": false,
+			"sha":         false,
+			"dry_run":     true,
+		})
+		content, err := NewPromoteGenerator(externalDeployInputGatingConfig(".github/workflows/deploy.yaml"), dir).Generate()
+		require.NoError(t, err,
+			"a required dry_run on a declaring callee is satisfied on every external-block lane and must not fail generation")
+
+		for _, jobID := range []string{"deploy-cdk", "deploy-cdk-prod", "rollback-cdk"} {
+			job := generatedJobFromContent(t, content, jobID)
+			with, ok := job["with"].(map[string]interface{})
+			require.Truef(t, ok, "%s must thread a with: block", jobID)
+			assert.Equalf(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
+				"%s must carry the required dry_run input", jobID)
+		}
 	})
 }

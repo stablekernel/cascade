@@ -219,6 +219,7 @@ jobs:
     with:
       environment: ${{ needs.preflight.outputs.target_env }}
       sha: ${{ needs.preflight.outputs.source_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   deploy-cdk-prod:
     name: Deploy cdk (canary, external)
@@ -228,6 +229,7 @@ jobs:
     with:
       environment: canary
       sha: ${{ needs.preflight.outputs.prod_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   deploy-dns:
     name: Deploy dns (external)
@@ -237,6 +239,7 @@ jobs:
     with:
       environment: ${{ needs.preflight.outputs.target_env }}
       sha: ${{ needs.preflight.outputs.source_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   deploy-dns-prod:
     name: Deploy dns (canary, external)
@@ -246,6 +249,7 @@ jobs:
     with:
       environment: canary
       sha: ${{ needs.preflight.outputs.prod_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   deploy-etl:
     name: Deploy etl (external)
@@ -255,6 +259,7 @@ jobs:
     with:
       environment: ${{ needs.preflight.outputs.target_env }}
       sha: ${{ needs.preflight.outputs.source_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   deploy-etl-prod:
     name: Deploy etl (canary, external)
@@ -264,6 +269,7 @@ jobs:
     with:
       environment: canary
       sha: ${{ needs.preflight.outputs.prod_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   # Rollback jobs - revert successful deploys if any deploy fails
   rollback-app:
