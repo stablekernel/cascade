@@ -145,7 +145,9 @@ func (g *PromoteGenerator) Generate() (string, error) {
 	g.writeHeader(&sb)
 	g.writeWorkflowTriggers(&sb)
 	g.writeConcurrency(&sb)
-	g.writeJobs(&sb)
+	if err := g.writeJobs(&sb); err != nil {
+		return "", err
+	}
 
 	return sb.String(), nil
 }
@@ -384,15 +386,32 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 		}
 
 		outputName := strings.ReplaceAll(d.Name, "-", "_")
+		upper := strings.ToUpper(outputName)
+
+		if g.perEnvFanOut(&d) {
+			// Retries declared (#626): emit the per-environment fan-out
+			// contract instead of a matrix — the promotion envs list the
+			// per-environment jobs gate on, plus each environment's resolved
+			// inputs.
+			fmt.Fprintf(sb, "          # Build per-environment deploy entries for deploy: %s\n", d.Name)
+			fmt.Fprintf(sb, "          ENVS_%s='['\n", upper)
+			g.writeMatrixBuildingLogic(sb, outputName, true)
+			fmt.Fprintf(sb, "          ENVS_%s=\"${ENVS_%s}]\"\n", upper, upper)
+			fmt.Fprintf(sb, "          echo \"deploy_%s_envs=$ENVS_%s\" >> \"$GITHUB_OUTPUT\"\n", outputName, upper)
+			fmt.Fprintf(sb, "          echo \"::notice::Deploy %s envs: $ENVS_%s\"\n", d.Name, upper)
+			sb.WriteString("          \n")
+			continue
+		}
+
 		fmt.Fprintf(sb, "          # Build matrix for deploy: %s\n", d.Name)
-		fmt.Fprintf(sb, "          MATRIX_%s='['\n", strings.ToUpper(outputName))
+		fmt.Fprintf(sb, "          MATRIX_%s='['\n", upper)
 
 		// The input JSON is env-routed on the step; the logic reads it back.
-		g.writeMatrixBuildingLogic(sb, outputName)
+		g.writeMatrixBuildingLogic(sb, outputName, false)
 
-		fmt.Fprintf(sb, "          MATRIX_%s=\"${MATRIX_%s}]\"\n", strings.ToUpper(outputName), strings.ToUpper(outputName))
-		fmt.Fprintf(sb, "          echo \"deploy_%s_matrix=$MATRIX_%s\" >> \"$GITHUB_OUTPUT\"\n", outputName, strings.ToUpper(outputName))
-		fmt.Fprintf(sb, "          echo \"::notice::Deploy %s matrix: $MATRIX_%s\"\n", d.Name, strings.ToUpper(outputName))
+		fmt.Fprintf(sb, "          MATRIX_%s=\"${MATRIX_%s}]\"\n", upper, upper)
+		fmt.Fprintf(sb, "          echo \"deploy_%s_matrix=$MATRIX_%s\" >> \"$GITHUB_OUTPUT\"\n", outputName, upper)
+		fmt.Fprintf(sb, "          echo \"::notice::Deploy %s matrix: $MATRIX_%s\"\n", d.Name, upper)
 		sb.WriteString("          \n")
 	}
 }
@@ -535,14 +554,21 @@ func (g *PromoteGenerator) matrixInputsJSON(deploy *config.DeployConfig) (string
 	return string(defaultInputsJSON), string(envInputsJSON)
 }
 
-// writeMatrixBuildingLogic generates the bash logic to build a matrix for a single deploy.
-// It iterates through promotions and builds matrix entries with resolved inputs.
-func (g *PromoteGenerator) writeMatrixBuildingLogic(sb *strings.Builder, outputName string) {
-	// The serialized input JSON carries operator-authored values verbatim, so
-	// it must never sit inside a shell quote literal in the script (a single
-	// quote in an ordinary value would break parsing; a crafted value would
-	// execute). The step env: map carries the JSON and the script reads it
-	// back through quoted variable references.
+// writeMatrixBuildingLogic generates the bash logic that resolves a deploy's
+// inputs for each promotion. It iterates through promotions and builds
+// resolved input entries (defaults merged with env-specific overrides, the
+// special variables substituted, and the promotion's environment and sha
+// carried on the entry). perEnv selects what happens to each resolved entry:
+// appended to the deploy's matrix array (the matrix mode, retries 0), or
+// written as a per-environment preflight output plus collected into the envs
+// list (the per-environment fan-out mode, retries > 0, #626).
+//
+// The serialized input JSON carries operator-authored values verbatim, so
+// it must never sit inside a shell quote literal in the script (a single
+// quote in an ordinary value would break parsing; a crafted value would
+// execute). The step env: map carries the JSON and the script reads it
+// back through quoted variable references.
+func (g *PromoteGenerator) writeMatrixBuildingLogic(sb *strings.Builder, outputName string, perEnv bool) {
 	upper := strings.ToUpper(outputName)
 	fmt.Fprintf(sb, "          DEFAULT_INPUTS=\"$DEFAULT_INPUTS_%s\"\n", upper)
 	fmt.Fprintf(sb, "          ENV_INPUTS=\"$ENV_INPUTS_%s\"\n", upper)
@@ -577,13 +603,31 @@ func (g *PromoteGenerator) writeMatrixBuildingLogic(sb *strings.Builder, outputN
 	sb.WriteString("              --arg sha \"$SHA\" \\\n")
 	sb.WriteString("              '. + {environment: $env, sha: $sha}')\n")
 	sb.WriteString("            \n")
-	sb.WriteString("            # Add to matrix (with comma separator)\n")
-	sb.WriteString("            if [ \"$FIRST\" = \"true\" ]; then\n")
-	fmt.Fprintf(sb, "              MATRIX_%s=\"${MATRIX_%s}${RESOLVED}\"\n", strings.ToUpper(outputName), strings.ToUpper(outputName))
-	sb.WriteString("              FIRST=false\n")
-	sb.WriteString("            else\n")
-	fmt.Fprintf(sb, "              MATRIX_%s=\"${MATRIX_%s},${RESOLVED}\"\n", strings.ToUpper(outputName), strings.ToUpper(outputName))
-	sb.WriteString("            fi\n")
+	if perEnv {
+		sb.WriteString("            # Emit the resolved inputs under this promotion's environment\n")
+		sb.WriteString("            # (hyphens folded to underscores in the output key, matching the\n")
+		sb.WriteString("            # deploy-name folding the preflight outputs use) and collect the\n")
+		sb.WriteString("            # environment into the fan-out list the per-environment jobs gate\n")
+		sb.WriteString("            # on. The publish \"release\" marker promotion is carried verbatim,\n")
+		sb.WriteString("            # mirroring the matrix: it is not a declared environment, so no\n")
+		sb.WriteString("            # job gates on it.\n")
+		sb.WriteString("            ENV_KEY=${ENV//-/_}\n")
+		fmt.Fprintf(sb, "            echo \"deploy_%s_inputs_${ENV_KEY}=$RESOLVED\" >> \"$GITHUB_OUTPUT\"\n", outputName)
+		sb.WriteString("            if [ \"$FIRST\" = \"true\" ]; then\n")
+		fmt.Fprintf(sb, "              ENVS_%s=\"${ENVS_%s}\\\"$ENV\\\"\"\n", upper, upper)
+		sb.WriteString("              FIRST=false\n")
+		sb.WriteString("            else\n")
+		fmt.Fprintf(sb, "              ENVS_%s=\"${ENVS_%s},\\\"$ENV\\\"\"\n", upper, upper)
+		sb.WriteString("            fi\n")
+	} else {
+		sb.WriteString("            # Add to matrix (with comma separator)\n")
+		sb.WriteString("            if [ \"$FIRST\" = \"true\" ]; then\n")
+		fmt.Fprintf(sb, "              MATRIX_%s=\"${MATRIX_%s}${RESOLVED}\"\n", upper, upper)
+		sb.WriteString("              FIRST=false\n")
+		sb.WriteString("            else\n")
+		fmt.Fprintf(sb, "              MATRIX_%s=\"${MATRIX_%s},${RESOLVED}\"\n", upper, upper)
+		sb.WriteString("            fi\n")
+	}
 	sb.WriteString("          done\n")
 	sb.WriteString("          \n")
 }
@@ -721,13 +765,16 @@ func (g *PromoteGenerator) writeWorkflowTriggers(sb *strings.Builder) {
 	writeTopLevelPermissions(sb, base)
 }
 
-func (g *PromoteGenerator) writeJobs(sb *strings.Builder) {
+func (g *PromoteGenerator) writeJobs(sb *strings.Builder) error {
 	sb.WriteString("jobs:\n")
 	g.writePreflightJob(sb)
 	g.writePromoteJob(sb)
-	g.writeDeployJobs(sb)
+	if err := g.writeDeployJobs(sb); err != nil {
+		return err
+	}
 	g.writeRollbackJobs(sb)
 	g.writeFinalizeJob(sb)
+	return nil
 }
 
 func (g *PromoteGenerator) writePreflightJob(sb *strings.Builder) {
@@ -760,10 +807,23 @@ func (g *PromoteGenerator) writePreflightJob(sb *strings.Builder) {
 	sb.WriteString("      can_proceed: ${{ steps.preflight.outputs.can_proceed }}\n")
 	sb.WriteString("      promotion_result: ${{ steps.preflight.outputs.promotion_result }}\n")
 
-	// Add matrix outputs for each deploy with inputs
+	// Add build-matrices outputs for each deploy with inputs: the matrix at
+	// retries 0, or (retries > 0, #626) the per-environment fan-out contract —
+	// the promotion-target envs list the jobs gate on, plus each target's
+	// resolved-input JSON.
 	for _, d := range g.config.Deploys {
-		if len(d.Inputs) > 0 {
-			outputName := strings.ReplaceAll(d.Name, "-", "_")
+		if len(d.Inputs) == 0 {
+			continue
+		}
+		outputName := strings.ReplaceAll(d.Name, "-", "_")
+		if g.perEnvFanOut(&d) {
+			fmt.Fprintf(sb, "      deploy_%s_envs: ${{ steps.build-matrices.outputs.deploy_%s_envs }}\n", outputName, outputName)
+			for _, env := range g.perEnvTargetEnvs() {
+				envKey := strings.ReplaceAll(env, "-", "_")
+				fmt.Fprintf(sb, "      deploy_%s_inputs_%s: ${{ steps.build-matrices.outputs.deploy_%s_inputs_%s }}\n",
+					outputName, envKey, outputName, envKey)
+			}
+		} else {
 			fmt.Fprintf(sb, "      deploy_%s_matrix: ${{ steps.build-matrices.outputs.deploy_%s_matrix }}\n", outputName, outputName)
 		}
 	}
@@ -870,10 +930,177 @@ func (g *PromoteGenerator) writeDeployStrategyOptions(sb *strings.Builder, rollo
 	}
 }
 
-func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
+// promoteJobChain is one retry-aware job chain a promote result sink reasons
+// about: a base job plus its retry shims. retryShimJobIDs is the single
+// source of truth for the shim ids, so a sink's needs: list and its if:
+// condition can never reference different ladders.
+type promoteJobChain struct {
+	jobID   string
+	retries int
+}
+
+// jobIDs returns the chain's job ids in ladder order (base first).
+func (c promoteJobChain) jobIDs() []string {
+	return append([]string{c.jobID}, retryShimJobIDs(c.jobID, c.retries)...)
+}
+
+// perEnvTargetEnvs returns the environments a promote deploy can be promoted
+// into: every declared environment except the first, which is the promotion
+// source and never a target.
+func (g *PromoteGenerator) perEnvTargetEnvs() []string {
+	envs := g.config.EnvironmentNames()
+	if len(envs) <= 1 {
+		return nil
+	}
+	return envs[1:]
+}
+
+// promotionChains returns the chains that carry a deploy's promotion legs —
+// the jobs whose aggregate result replaces the matrix/single job's result in
+// every promote result sink:
+//   - retries == 0: the matrix job (declared inputs) or the single deploy
+//     job, with no shims — today's shape;
+//   - retries > 0 with declared inputs and at least one promotion target:
+//     one chain per target;
+//   - retries > 0 without declared inputs: the single deploy job's chain.
+//
+// A single-environment manifest (reachable per component through an
+// environments: override) has no promotion target, so its inputs deploy keeps
+// the matrix form, whose chain carries no shims (a matrix aggregate cannot be
+// retried) and whose sinks keep the bare forms.
+//
+// The prod-deployment ladder is deliberately NOT a promotion chain: the
+// matrix result these chains replace never read it, and the DEPLOY_RESULT
+// aggregate keeps that scope.
+func (g *PromoteGenerator) promotionChains(d *config.DeployConfig) []promoteJobChain {
+	if !g.perEnvFanOut(d) {
+		chainRetries := d.Retries
+		if len(d.Inputs) > 0 {
+			// The matrix job carries no ladder, so its chain has no shims.
+			chainRetries = 0
+		}
+		return []promoteJobChain{{jobID: fmt.Sprintf("deploy-%s", d.Name), retries: chainRetries}}
+	}
+	envs := g.perEnvTargetEnvs()
+	chains := make([]promoteJobChain, 0, len(envs))
+	for _, env := range envs {
+		chains = append(chains, promoteJobChain{
+			jobID:   fmt.Sprintf("deploy-%s-to-%s", d.Name, env),
+			retries: d.Retries,
+		})
+	}
+	return chains
+}
+
+// perEnvFanOut reports whether deploy d's promote surface is the
+// per-environment fan-out: retries to scope per environment, declared inputs
+// to resolve per promotion, and at least one environment to promote into.
+// Single-environment manifests reach the promote generator only per component
+// (an environments: override); with no promotion target there is nothing a
+// retry can be scoped to, so the deploy keeps the matrix form and retries has
+// no per-environment surface there.
+func (g *PromoteGenerator) perEnvFanOut(d *config.DeployConfig) bool {
+	return d.Retries > 0 && len(d.Inputs) > 0 && len(g.perEnvTargetEnvs()) > 0
+}
+
+// prodChain returns the prod-deployment ladder chain for a local deploy: the
+// single source for the prod job's id and retry binding that deployChains,
+// finalize's needs: list, the native deployments status, and the prod retry
+// ladder all share.
+func prodChain(d *config.DeployConfig) promoteJobChain {
+	return promoteJobChain{
+		jobID:   fmt.Sprintf("deploy-%s-prod", d.Name),
+		retries: d.Retries,
+	}
+}
+
+// deployChains returns every chain emitted for a local deploy: its
+// promotion-leg chain(s) followed by the prod-deployment ladder, in the order
+// the jobs are emitted (and therefore the order needs: lists them).
+func (g *PromoteGenerator) deployChains(d *config.DeployConfig) []promoteJobChain {
+	return append(g.promotionChains(d), prodChain(d))
+}
+
+// chainsHaveLadder reports whether any of a deploy's promotion chains carry
+// retry shims. The sinks use it to pick the aggregate form (retries act on
+// this deploy's promotion legs) over the bare per-job form: promotionChains
+// encodes ladder presence per chain, so this is the single decision point.
+func chainsHaveLadder(chains []promoteJobChain) bool {
+	for _, c := range chains {
+		if c.retries > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// promoteChainFailedCond builds the condition that a chain terminally failed
+// for the ROLLBACK gate: the base job failed and no retry shim rescued it. It
+// anchors on 'failure' only — not 'cancelled' — because the retry-free gate
+// it replaces reads 'failure' only, and a cancelled promote run must not fire
+// rollbacks, exactly as before retries existed. Collapses to the bare base
+// result at retries 0, so a retry-free manifest emits byte-identical output.
+func promoteChainFailedCond(c promoteJobChain) string {
+	cond := fmt.Sprintf("needs.%s.result == 'failure'", c.jobID)
+	if rescued := retrySucceededCond(c.jobID, c.retries); rescued != "" {
+		cond = fmt.Sprintf("(%s && !(%s))", cond, rescued)
+	}
+	return cond
+}
+
+// orGroup joins conditions with " || " and parenthesizes the result whenever
+// it is a disjunction that will sit next to && or ||. A single condition that
+// is already a self-contained unit — parenthesized by its builder, or a
+// simple comparison — passes through bare.
+func orGroup(conds []string) string {
+	joined := strings.Join(conds, " || ")
+	if len(conds) > 1 || (!strings.HasPrefix(joined, "(") && strings.Contains(joined, " || ")) {
+		return "(" + joined + ")"
+	}
+	return joined
+}
+
+// promoteAggregateSuccessCond renders the matrix-'success' equivalent for a
+// deploy's promotion chains: at least one chain succeeded and none exhausted.
+// A chain a retry rescued counts as success; a chain that never ran (its
+// environment was not in the promotion) counts as neither. For a single chain
+// the exhaustion term is implied by success and omitted.
+func promoteAggregateSuccessCond(chains []promoteJobChain) string {
+	succs := make([]string, 0, len(chains))
+	for _, c := range chains {
+		succs = append(succs, effectiveSuccessCond(c.jobID, c.retries))
+	}
+	if len(chains) == 1 {
+		return orGroup(succs)
+	}
+	exhs := make([]string, 0, len(chains))
+	for _, c := range chains {
+		exhs = append(exhs, promoteChainFailedCond(c))
+	}
+	return fmt.Sprintf("%s && !%s", orGroup(succs), orGroup(exhs))
+}
+
+// promoteAggregateResultExpr renders DEPLOY_RESULT_<NAME> for a deploy with
+// retries: one value across every promotion chain and attempt. 'failure' when
+// any chain exhausted — anchored on failure OR cancelled, because the raw
+// per-job result this replaces could carry 'cancelled' and the finalize gate
+// holds the state write on both — else 'success' when any environment
+// succeeded, else 'skipped' (nothing ran).
+func promoteAggregateResultExpr(chains []promoteJobChain) string {
+	exhs := make([]string, 0, len(chains))
+	succs := make([]string, 0, len(chains))
+	for _, c := range chains {
+		exhs = append(exhs, effectiveFailureOrCancelledCond(c.jobID, c.retries))
+		succs = append(succs, effectiveSuccessCond(c.jobID, c.retries))
+	}
+	return fmt.Sprintf("${{ %s && 'failure' || %s && 'success' || 'skipped' }}",
+		orGroup(exhs), orGroup(succs))
+}
+
+func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 	// Skip deploy jobs if no environments
 	if len(g.config.Environments) == 0 {
-		return
+		return nil
 	}
 
 	// The prod deploy job targets the release environment, which is role-aware:
@@ -893,6 +1120,16 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 		// dry-run emulation, which still drives the if: skip guards) must not
 		// put an undeclared dry_run into the with: block.
 		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+
+		if g.perEnvFanOut(&d) {
+			// Retries declared on an inputs deploy (#626): replace the matrix
+			// with one job per promotion target, each with its own ladder. See
+			// writePerEnvDeployJobs for why the matrix cannot be retried.
+			if err := g.writePerEnvDeployJobs(sb, &d, outputName); err != nil {
+				return err
+			}
+			continue
+		}
 
 		fmt.Fprintf(sb, "  deploy-%s:\n", d.Name)
 
@@ -981,34 +1218,27 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 			// must be declared inside the reusable workflow's own job.
 			writeCallbackPermissions(sb, "    ", d.Permissions)
 			fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-			sb.WriteString("    with:\n")
-			sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
-			sb.WriteString("      sha: ${{ needs.preflight.outputs.source_sha }}\n")
-			// Pass image_tag if the deploy workflow accepts it
-			if g.deployHasInput(d.Name, "image_tag") {
-				sb.WriteString("      image_tag: ${{ needs.preflight.outputs.source_image_tag }}\n")
-			}
-			// Additively pass image_digest (the immutable artifact id) when the
-			// deploy workflow declares it. This is gated independently of image_tag
-			// so deploys that only want the digest, only the tag, or both all work.
-			if g.deployHasInput(d.Name, "image_digest") {
-				sb.WriteString("      image_digest: ${{ needs.preflight.outputs.source_image_digest }}\n")
-			}
-			// When the callback declares the dry_run input, forward the dispatch
-			// input so it can emulate internally. A cross-repo callee is assumed
-			// to declare it (the standard contract).
-			if declared["dry_run"] {
-				sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
-			}
+			g.writeSingleDeployWith(sb, &d)
 		}
 		writeSecretsBlock(sb, d.Secrets)
+
+		// A no-inputs deploy with retries gets a plain ladder on its single
+		// job: it already targets one environment (#626). An inputs deploy
+		// never takes a ladder here: with promotion targets it took the
+		// fan-out branch above, and without them it keeps the matrix form,
+		// whose aggregate result a ladder cannot soundly retry.
+		if !hasInputs && d.Retries > 0 {
+			if err := g.writeDeployRetryLadder(sb, &d,
+				fmt.Sprintf("deploy-%s", d.Name), fmt.Sprintf("Deploy %s", d.Name),
+				func(sb *strings.Builder) { g.writeSingleDeployWith(sb, &d) }); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Add prod deploy jobs for cascade mode (separate from intermediate promotions)
 	// These run in parallel with other deploy jobs when has_prod_deployment == 'true'
 	for _, d := range g.config.Deploys {
-		// Same declared-inputs gating as the non-prod deploy paths (#698).
-		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 		fmt.Fprintf(sb, "  deploy-%s-prod:\n", d.Name)
 		fmt.Fprintf(sb, "    name: Deploy %s (%s)\n", d.Name, finalEnv)
 		sb.WriteString("    needs: [preflight, promote]\n")
@@ -1026,27 +1256,201 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) {
 		// workflow's own job.
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		sb.WriteString("    with:\n")
-		fmt.Fprintf(sb, "      environment: %s\n", finalEnv)
-		sb.WriteString("      sha: ${{ needs.preflight.outputs.prod_sha }}\n")
-		// Pass image_tag if the deploy workflow accepts it
-		if g.deployHasInput(d.Name, "image_tag") {
-			sb.WriteString("      image_tag: ${{ needs.preflight.outputs.prod_version }}\n")
-		}
-		// image_digest is intentionally not threaded on the prod path: there is no
-		// prod_image_digest preflight output today, so prod-path digest pinning is
-		// not yet supported.
-		// When the callback declares the dry_run input, forward the dispatch
-		// input so it can emulate internally. A cross-repo callee is assumed
-		// to declare it (the standard contract).
-		if declared["dry_run"] {
-			sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
-		}
+		g.writeProdDeployWith(sb, &d, finalEnv)
 		writeSecretsBlock(sb, d.Secrets)
+
+		// The prod job is already single-environment, so retries attaches a
+		// plain ladder to it directly (#626).
+		if d.Retries > 0 {
+			if err := g.writeDeployRetryLadder(sb, &d,
+				prodChain(&d).jobID, fmt.Sprintf("Deploy %s (%s)", d.Name, finalEnv),
+				func(sb *strings.Builder) { g.writeProdDeployWith(sb, &d, finalEnv) }); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Write external deploy jobs (for multi-repo orchestration)
 	g.writeExternalDeployJobs(sb, finalEnv)
+	return nil
+}
+
+// writeSingleDeployWith emits the with: block of the single (no declared
+// inputs) deploy job: preflight's target environment and source sha, plus the
+// optional image inputs. The dry_run passthrough is gated on the callee's
+// declared workflow_call inputs (#705), the same rule every deploy lane
+// follows. Extracted so the job and its retry shims share one emission.
+func (g *PromoteGenerator) writeSingleDeployWith(sb *strings.Builder, d *config.DeployConfig) {
+	sb.WriteString("    with:\n")
+	sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
+	sb.WriteString("      sha: ${{ needs.preflight.outputs.source_sha }}\n")
+	// Pass image_tag if the deploy workflow accepts it
+	if g.deployHasInput(d.Name, "image_tag") {
+		sb.WriteString("      image_tag: ${{ needs.preflight.outputs.source_image_tag }}\n")
+	}
+	// Additively pass image_digest (the immutable artifact id) when the
+	// deploy workflow declares it. This is gated independently of image_tag
+	// so deploys that only want the digest, only the tag, or both all work.
+	if g.deployHasInput(d.Name, "image_digest") {
+		sb.WriteString("      image_digest: ${{ needs.preflight.outputs.source_image_digest }}\n")
+	}
+	// When the callback declares the dry_run input, forward the dispatch
+	// input so it can emulate internally. A cross-repo callee is assumed
+	// to declare it (the standard contract).
+	if g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
+		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+	}
+}
+
+// writeProdDeployWith emits the with: block of the prod deployment job, with
+// the dry_run passthrough gated on the callee's declared workflow_call inputs
+// (#705) like every deploy lane. Extracted so the job and its retry shims
+// share one emission.
+func (g *PromoteGenerator) writeProdDeployWith(sb *strings.Builder, d *config.DeployConfig, finalEnv string) {
+	sb.WriteString("    with:\n")
+	fmt.Fprintf(sb, "      environment: %s\n", finalEnv)
+	sb.WriteString("      sha: ${{ needs.preflight.outputs.prod_sha }}\n")
+	// Pass image_tag if the deploy workflow accepts it
+	if g.deployHasInput(d.Name, "image_tag") {
+		sb.WriteString("      image_tag: ${{ needs.preflight.outputs.prod_version }}\n")
+	}
+	// image_digest is intentionally not threaded on the prod path: there is no
+	// prod_image_digest preflight output today, so prod-path digest pinning is
+	// not yet supported.
+	// When the callback declares the dry_run input, forward the dispatch
+	// input so it can emulate internally. A cross-repo callee is assumed
+	// to declare it (the standard contract).
+	if g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
+		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+	}
+}
+
+// writeDeployRetryLadder emits the retry shims for one promote deploy job,
+// re-invoking the callback through the shared writeRetryShimJob so the gate
+// and chaining contract stay identical to orchestrate's ladders. The shims
+// need preflight directly (their with: reads preflight outputs, which GitHub
+// only exposes to direct needs) and chain on the attempt before them.
+func (g *PromoteGenerator) writeDeployRetryLadder(sb *strings.Builder, d *config.DeployConfig, baseJobID, displayName string, with func(*strings.Builder)) error {
+	for i := 1; i <= d.Retries; i++ {
+		if err := writeRetryShimJob(sb, retryShimJob{
+			BaseJobID:   baseJobID,
+			DisplayName: displayName,
+			RetryNum:    i,
+			NeedsBefore: []string{"preflight"},
+			Permissions: d.Permissions,
+			Secrets:     d.Secrets,
+			Workflow:    d.Workflow,
+			WriteWith: func(sb *strings.Builder) error {
+				with(sb)
+				return nil
+			},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writePerEnvDeployJobs emits the per-environment fan-out for a deploy with
+// declared inputs and retries > 0 (#626): one job per promotion target (every
+// declared environment except the first), each gated on preflight's
+// deploy_<name>_envs list and each with its own retry ladder.
+//
+// Why the matrix is replaced: a matrix job exposes ONE aggregate result —
+// 'failure' if any leg failed — so a caller-side shim gated on that aggregate
+// would re-invoke the callback for every leg, redeploying the environments
+// that already succeeded. GitHub Actions offers no caller-side way to re-run
+// only the failed legs of a dependency's matrix, so a retry must be scoped to
+// the one environment whose attempt failed, which requires one job per
+// environment. With no retries the matrix stays: a retry-free manifest keeps
+// byte-identical output.
+//
+// The job id carries a -to- infix (deploy-web-to-staging) because the
+// pre-existing prod deployment job is deploy-<name>-prod: a per-environment
+// job for an environment literally named "prod" would otherwise collide with
+// it, and GitHub rejects duplicate job keys at parse.
+func (g *PromoteGenerator) writePerEnvDeployJobs(sb *strings.Builder, d *config.DeployConfig, outputName string) error {
+	for _, env := range g.perEnvTargetEnvs() {
+		envKey := strings.ReplaceAll(env, "-", "_")
+		jobID := fmt.Sprintf("deploy-%s-to-%s", d.Name, env)
+		displayName := fmt.Sprintf("Deploy %s (%s)", d.Name, env)
+
+		fmt.Fprintf(sb, "  %s:\n", jobID)
+		fmt.Fprintf(sb, "    name: %s\n", displayName)
+		sb.WriteString("    needs: [preflight, promote]\n")
+		// The gate mirrors the matrix job's: run only when the promotion
+		// includes this environment, and not on a dry run unless the callback
+		// handles dry runs itself. An environment outside the promotion skips
+		// (result 'skipped'), which no sink counts as failure.
+		if d.SupportsDryRun {
+			fmt.Fprintf(sb, "    if: ${{ contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') }}\n", outputName, env)
+		} else {
+			fmt.Fprintf(sb, "    if: ${{ github.event.inputs.dry_run != 'true' && contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') }}\n", outputName, env)
+		}
+		writeCallbackPermissions(sb, "    ", d.Permissions)
+		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
+		g.writePerEnvWithInputs(sb, d, outputName, env, envKey)
+		writeSecretsBlock(sb, d.Secrets)
+
+		if err := g.writeDeployRetryLadder(sb, d, jobID, displayName, func(sb *strings.Builder) {
+			g.writePerEnvWithInputs(sb, d, outputName, env, envKey)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writePerEnvWithInputs emits the with: block of one per-environment deploy
+// job. It mirrors the matrix job's contract exactly — the environment and
+// (when the callback declares it) the sha from the promotion entry,
+// passthrough expressions verbatim, every other declared input resolved at
+// promotion time — but reads each value from the per-environment
+// resolved-input JSON preflight emitted instead of a matrix context.
+func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.DeployConfig, outputName, env, envKey string) {
+	sb.WriteString("    with:\n")
+	// The job stands for exactly this environment, which the gate already
+	// proved is in the promotion, so the environment input is the literal.
+	// Skip when the manifest wires environment explicitly so the with: block
+	// never emits a duplicate mapping key (the input loop below covers it).
+	if _, ok := d.Inputs["environment"]; !ok {
+		fmt.Fprintf(sb, "      environment: %s\n", env)
+	}
+	if _, ok := d.Inputs["sha"]; !ok && g.deployHasInput(d.Name, "sha") {
+		fmt.Fprintf(sb, "      sha: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).sha }}\n", outputName, envKey)
+	}
+	// When the callback declares the dry_run input, forward the dispatch
+	// input so it can emulate internally (#705's declared-inputs rule, the
+	// same one the matrix path applies). Skip when the manifest already wires
+	// dry_run as an explicit input, so the with: block never emits a duplicate
+	// mapping key (the input loop below threads it from the per-environment
+	// JSON, the fan-out's counterpart of the matrix entry).
+	if _, ok := d.Inputs["dry_run"]; !ok && g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
+		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+	}
+	// Passthrough-expression inputs (e.g. ${{ vars.X }}) survive verbatim, as
+	// on the matrix path.
+	passthrough := passthroughInputNames(d)
+	passSet := make(map[string]struct{}, len(passthrough))
+	for _, name := range passthrough {
+		passSet[name] = struct{}{}
+		fmt.Fprintf(sb, "      %s: %s\n", name, passthroughInputValue(d, name))
+	}
+	// Remaining inputs (literals, resolved state.* refs, and the values the
+	// matrix path keyed on matrix.*) read from the per-environment JSON.
+	// Sorted for deterministic output.
+	inputNames := make([]string, 0, len(d.Inputs))
+	for inputName := range d.Inputs {
+		if _, ok := passSet[inputName]; ok {
+			continue
+		}
+		inputNames = append(inputNames, inputName)
+	}
+	sort.Strings(inputNames)
+	for _, inputName := range inputNames {
+		fmt.Fprintf(sb, "      %s: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).%s }}\n",
+			inputName, outputName, envKey, inputName)
+	}
 }
 
 func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv string) {
@@ -1124,31 +1528,40 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 		return
 	}
 
-	// Collect all deploy job names for failure detection
-	var allDeployJobs []string
-	for _, d := range g.config.Deploys {
-		allDeployJobs = append(allDeployJobs, fmt.Sprintf("deploy-%s", d.Name))
-		allDeployJobs = append(allDeployJobs, fmt.Sprintf("deploy-%s-prod", d.Name))
+	// Collect every deploy chain (base job plus retry shims, #626) for the
+	// needs: lists and the failure conditions. A deploy with retries
+	// contributes one chain per promotion target plus the prod ladder; the
+	// failure condition for each chain is its exhaustion — the base failed and
+	// no retry shim rescued it — so a retry that saved an environment never
+	// triggers a rollback. At retries 0 every chain collapses to the bare job
+	// result, keeping a retry-free manifest byte-identical.
+	var allChains []promoteJobChain
+	for i := range g.config.Deploys {
+		allChains = append(allChains, g.deployChains(&g.config.Deploys[i])...)
 	}
 	for _, ext := range g.config.External {
 		for _, d := range ext.Deploys {
-			allDeployJobs = append(allDeployJobs, fmt.Sprintf("deploy-%s", d.Name))
-			allDeployJobs = append(allDeployJobs, fmt.Sprintf("deploy-%s-prod", d.Name))
+			// External deploys declare no retries (their config carries no
+			// such field), so each is a bare chain on its two jobs.
+			allChains = append(allChains,
+				promoteJobChain{jobID: fmt.Sprintf("deploy-%s", d.Name)},
+				promoteJobChain{jobID: fmt.Sprintf("deploy-%s-prod", d.Name)})
 		}
 	}
 
-	// Build the failure condition: any deploy job failed
+	var allDeployJobs []string
 	var failureConditions []string
-	for _, job := range allDeployJobs {
-		failureConditions = append(failureConditions, fmt.Sprintf("needs.%s.result == 'failure'", job))
+	for _, chain := range allChains {
+		allDeployJobs = append(allDeployJobs, chain.jobIDs()...)
+		failureConditions = append(failureConditions, promoteChainFailedCond(chain))
 	}
 	anyFailure := strings.Join(failureConditions, " || ")
 
 	sb.WriteString("  # Rollback jobs - revert successful deploys if any deploy fails\n")
 
 	// Write rollback jobs for local deploys
-	for _, d := range g.config.Deploys {
-		jobName := fmt.Sprintf("deploy-%s", d.Name)
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
 
 		fmt.Fprintf(sb, "  rollback-%s:\n", d.Name)
 		fmt.Fprintf(sb, "    name: Rollback %s\n", d.Name)
@@ -1157,7 +1570,19 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 		sb.WriteString("      always() &&\n")
 		sb.WriteString("      needs.preflight.outputs.rollback_on_failure == 'true' &&\n")
 		sb.WriteString("      needs.preflight.outputs.rollback_sha != '' &&\n")
-		fmt.Fprintf(sb, "      needs.%s.result == 'success' &&\n", jobName)
+		// The deploy's own success gate. Without a promotion ladder this is
+		// the bare job result (the matrix/single job). With one it is the
+		// aggregate across the deploy's promotion chains — matrix-'success'
+		// semantics: every chain that ran ended in success, and at least one
+		// ran — so a chain a retry rescued still counts as the deploy's
+		// success, and an exhausted chain in any environment means the deploy
+		// failed.
+		chains := g.promotionChains(d)
+		if chainsHaveLadder(chains) {
+			fmt.Fprintf(sb, "      %s &&\n", promoteAggregateSuccessCond(chains))
+		} else {
+			fmt.Fprintf(sb, "      needs.deploy-%s.result == 'success' &&\n", d.Name)
+		}
 		fmt.Fprintf(sb, "      (%s)\n", anyFailure)
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
@@ -1232,14 +1657,21 @@ func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
 	// writeDeployJobs). With no environments there are no deploy jobs, so
 	// referencing them in needs: would produce a "needs job X which does not
 	// exist" parse error on GitHub.
+	//
+	// A deploy with retries contributes its whole ladder — every promotion
+	// chain (per-environment jobs at retries > 0, #626) plus the prod ladder —
+	// because the DEPLOY_RESULT aggregate below reads each chain's result, and
+	// GitHub only exposes a needs: entry's result to direct dependents.
 	needs := []string{"preflight", "promote"}
 	if len(g.config.Environments) > 0 {
-		for _, d := range g.config.Deploys {
-			needs = append(needs, fmt.Sprintf("deploy-%s", d.Name))
+		for i := range g.config.Deploys {
+			for _, chain := range g.promotionChains(&g.config.Deploys[i]) {
+				needs = append(needs, chain.jobIDs()...)
+			}
 		}
 		// Add prod deploy jobs
-		for _, d := range g.config.Deploys {
-			needs = append(needs, fmt.Sprintf("deploy-%s-prod", d.Name))
+		for i := range g.config.Deploys {
+			needs = append(needs, prodChain(&g.config.Deploys[i]).jobIDs()...)
 		}
 		// Add external deploy jobs
 		for _, ext := range g.config.External {
@@ -1503,9 +1935,21 @@ func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
 	// deploy jobs exist.
 	if len(g.config.Environments) > 0 {
 		sb.WriteString("          DEPLOYS_TO_RUN: ${{ needs.preflight.outputs.deploys_to_run }}\n")
-		for _, d := range g.config.Deploys {
+		for i := range g.config.Deploys {
+			d := &g.config.Deploys[i]
 			envKey := "DEPLOY_RESULT_" + strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
-			fmt.Fprintf(sb, "          %s: ${{ needs.deploy-%s.result }}\n", envKey, d.Name)
+			chains := g.promotionChains(d)
+			if chainsHaveLadder(chains) {
+				// One aggregate value across the deploy's promotion chains and
+				// attempts (#626): 'failure' if any chain exhausted, 'success'
+				// if any environment succeeded, else 'skipped'. The finalize
+				// CLI gate consumes exactly these three behaviors: failure (or
+				// the cancelled it folds in) holds the env pointer, success
+				// records the per-deploy row, skipped does neither.
+				fmt.Fprintf(sb, "          %s: %s\n", envKey, promoteAggregateResultExpr(chains))
+			} else {
+				fmt.Fprintf(sb, "          %s: ${{ needs.deploy-%s.result }}\n", envKey, d.Name)
+			}
 		}
 	}
 	sb.WriteString("        run: |\n")
@@ -1549,7 +1993,8 @@ func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
 // writeNativeDeploymentSteps wires the GitHub Deployments API lifecycle into the
 // promote finalize job. A promotion targets a single environment resolved at run
 // time (needs.preflight.outputs.target_env), so the Deployment targets that
-// name. The terminal status reflects whether every deploy job succeeded.
+// name. The terminal status reflects whether every deploy chain (a job and its
+// retry shims, #626) succeeded.
 func (g *PromoteGenerator) writeNativeDeploymentSteps(sb *strings.Builder) {
 	if !nativeDeploymentsEnabled(g.config) {
 		return
@@ -1560,15 +2005,19 @@ func (g *PromoteGenerator) writeNativeDeploymentSteps(sb *strings.Builder) {
 	resultExpr := "success"
 	if len(g.config.Environments) > 0 && len(g.config.Deploys) > 0 {
 		var conds []string
-		for _, d := range g.config.Deploys {
+		for i := range g.config.Deploys {
+			d := &g.config.Deploys[i]
 			// A promotion runs a subset of deploys (only those whose scope
 			// includes the target env), and the prod deploy runs only in cascade
 			// mode, so a deploy job legitimately SKIPS. A skip is not a deploy
-			// failure, so success-or-skipped is the per-job success signal. The
-			// prod job is included so a failed prod deploy is not omitted from
-			// the Deployment's terminal status.
-			for _, job := range []string{fmt.Sprintf("deploy-%s", d.Name), fmt.Sprintf("deploy-%s-prod", d.Name)} {
-				conds = append(conds, fmt.Sprintf("(needs.%s.result == 'success' || needs.%s.result == 'skipped')", job, job))
+			// failure, so success-or-skipped is the per-chain success signal.
+			// The prod ladder is included so a failed prod deploy is not omitted
+			// from the Deployment's terminal status. With retries each chain's
+			// success is its effective result (any attempt succeeded), so a
+			// chain a retry rescued reports success here too.
+			for _, chain := range g.deployChains(d) {
+				conds = append(conds, fmt.Sprintf("(%s || needs.%s.result == 'skipped')",
+					effectiveSuccessCond(chain.jobID, chain.retries), chain.jobID))
 			}
 		}
 		resultExpr = fmt.Sprintf("${{ (%s) && 'success' || 'failure' }}", strings.Join(conds, " && "))

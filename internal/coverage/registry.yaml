@@ -23,6 +23,7 @@ kinds:
     scenarios:
       - 04-cascade-promotion.yaml
       - 50-component-promote-fanout.yaml
+      - promote/promote-retries-exhaustion.yaml
 
   external-update:
     summary: Primary-repo coordination workflow that adopts deploy updates from external repositories.
