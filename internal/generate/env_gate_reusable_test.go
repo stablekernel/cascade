@@ -286,9 +286,10 @@ func TestEnvGate_Actionlint_ExternalDeployWithGHAEnvironment(t *testing.T) {
 		// undeclared inputs unrelated to this regression.
 		writeDeployReusableStub(t, dir, tc.content)
 
-		// Disable shellcheck: the inline run: bodies trip SC2129 style nits that
-		// are orthogonal to this regression and exercised elsewhere.
-		cmd := exec.Command(bin, "-shellcheck=", wfPath)
+		// shellcheck stays enabled: the generated workflows group their
+		// redirects ({ ...; } >> file), so SC2129 stays quiet (#700), and
+		// actionlint degrades gracefully where shellcheck is not installed.
+		cmd := exec.Command(bin, wfPath)
 		cmd.Dir = dir
 		out, runErr := cmd.CombinedOutput()
 		// The regression: GitHub Actions forbids a job-level environment: key on a

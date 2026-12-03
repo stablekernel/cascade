@@ -1919,11 +1919,19 @@ func (g *Generator) writeNativeDeploymentSteps(sb *strings.Builder, sorted []str
 func (g *Generator) writeSummaryStep(sb *strings.Builder, sorted []string) {
 	sb.WriteString("      - name: Generate Summary\n")
 	sb.WriteString("        run: |\n")
-	sb.WriteString("          echo \"## Orchestration Complete\" >> \"$GITHUB_STEP_SUMMARY\"\n")
-	sb.WriteString("          echo \"\" >> \"$GITHUB_STEP_SUMMARY\"\n")
-	sb.WriteString("          echo \"### Callback Results\" >> \"$GITHUB_STEP_SUMMARY\"\n")
-	sb.WriteString("          echo \"| Callback | Result | On Failure |\" >> \"$GITHUB_STEP_SUMMARY\"\n")
-	sb.WriteString("          echo \"|----------|--------|------------|\" >> \"$GITHUB_STEP_SUMMARY\"\n")
+	// The summary block is one { ...; } >> group rather than a >> redirect per
+	// line, so shellcheck's SC2129 (grouped-redirect style) stays quiet in the
+	// generated script (#700). The header lines, the per-callback rows, and
+	// the outputs-section header are all consecutive writes to the same file,
+	// so they collapse into the single group; writes separated by other
+	// statements - the per-output table rows and the no-outputs notice - keep
+	// their individual redirects.
+	sb.WriteString("          {\n")
+	sb.WriteString("            echo \"## Orchestration Complete\"\n")
+	sb.WriteString("            echo \"\"\n")
+	sb.WriteString("            echo \"### Callback Results\"\n")
+	sb.WriteString("            echo \"| Callback | Result | On Failure |\"\n")
+	sb.WriteString("            echo \"|----------|--------|------------|\"\n")
 
 	for _, jobID := range sorted {
 		info := g.graph.Nodes[jobID]
@@ -1935,13 +1943,20 @@ func (g *Generator) writeSummaryStep(sb *strings.Builder, sorted []string) {
 		// callback with retries reports its ladder's effective result so the
 		// summary agrees with the run's verdict rather than reporting the
 		// immutable first-attempt failure of a deploy a retry went on to rescue.
-		fmt.Fprintf(sb, "          echo \"| %s | %s | %s |\" >> \"$GITHUB_STEP_SUMMARY\"\n", info.DisplayName, effectiveResultExpr(info.JobID, info.Retries), onFailure)
+		fmt.Fprintf(sb, "            echo \"| %s | %s | %s |\"\n", info.DisplayName, effectiveResultExpr(info.JobID, info.Retries), onFailure)
 	}
 
 	// Add outputs section to summary (only if there are outputs with values)
 	if len(g.outputs) > 0 {
-		sb.WriteString("          echo \"\" >> \"$GITHUB_STEP_SUMMARY\"\n")
-		sb.WriteString("          echo \"### Outputs\" >> \"$GITHUB_STEP_SUMMARY\"\n")
+		// These two header lines directly follow the last callback row, so
+		// they are still consecutive writes to the same file and join the
+		// group; the group closes before the first non-redirect statement.
+		sb.WriteString("            echo \"\"\n")
+		sb.WriteString("            echo \"### Outputs\"\n")
+	}
+	sb.WriteString("          } >> \"$GITHUB_STEP_SUMMARY\"\n")
+
+	if len(g.outputs) > 0 {
 		sb.WriteString("          HAS_OUTPUTS=false\n")
 
 		// Collect and sort outputs for deterministic order. Displayed keys
@@ -1973,8 +1988,12 @@ func (g *Generator) writeSummaryStep(sb *strings.Builder, sorted []string) {
 		for _, entry := range outputEntries {
 			fmt.Fprintf(sb, "          if [[ -n \"${{ needs.%s.outputs.%s }}\" ]]; then\n", entry.jobID, entry.out)
 			sb.WriteString("            if [[ \"$HAS_OUTPUTS\" == \"false\" ]]; then\n")
-			sb.WriteString("              echo \"| Output | Value |\" >> \"$GITHUB_STEP_SUMMARY\"\n")
-			sb.WriteString("              echo \"|--------|-------|\" >> \"$GITHUB_STEP_SUMMARY\"\n")
+			// The table-header pair is consecutive writes to the same file,
+			// so it forms its own group (#700).
+			sb.WriteString("              {\n")
+			sb.WriteString("                echo \"| Output | Value |\"\n")
+			sb.WriteString("                echo \"|--------|-------|\"\n")
+			sb.WriteString("              } >> \"$GITHUB_STEP_SUMMARY\"\n")
 			sb.WriteString("              HAS_OUTPUTS=true\n")
 			sb.WriteString("            fi\n")
 			fmt.Fprintf(sb, "            echo \"| %s_%s | ${{ needs.%s.outputs.%s }} |\" >> \"$GITHUB_STEP_SUMMARY\"\n",

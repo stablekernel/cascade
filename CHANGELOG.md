@@ -68,6 +68,21 @@ A `Migration` section is added to any release that bumps `schema_version`.
   a callback declaring `dry_run` required passes generation instead of being
   rejected as unprovidable while the emitted `with:` block satisfies it.
 
+- **generate:** The orchestrate and promote generators now group consecutive
+  `>>` redirects to the same file into one `{ ...; } >> file` block in the
+  generated scripts, so shellcheck's SC2129 (grouped-redirect style) no longer
+  fires in the emitted workflows (#700). The orchestrate summary step's header,
+  callback rows, and outputs header collapse into a single
+  `$GITHUB_STEP_SUMMARY` group, the per-output table-header pair gets its own
+  group, and the promote release-data step's `$GITHUB_OUTPUT` writes group per
+  branch. Only consecutive redirects to the same file are regrouped - the
+  per-output rows and the no-outputs notice keep their single redirects - and
+  the written bytes and statement order are unchanged. The dogfooded
+  `orchestrate.yaml` and `promote.yaml` are regenerated onto the new style, and
+  CI's workflow-lint and the cli-install selftest drop their `-e SC2129`
+  exclusions, which existed only to mask this generator style, so the rule is
+  now enforced.
+
 - **generate:** The hotfix workflow's `deploy-<name>` and `rollback-<name>` jobs
   now invoke the configured deploy workflow instead of printing the deploy they
   stand in for and succeeding (#678). Each deploy is a reusable-workflow call on

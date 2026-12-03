@@ -122,11 +122,6 @@ jobs:
           echo "binary-mode generation assertions passed"
 
       - name: Actionlint the generated workflow
-        env:
-          # SC2129 (grouped-redirect style) is a pre-existing, deliberately
-          # ignored finding in the emitted "Generate Summary" step; match the
-          # repo's own workflow lint so the self-test agrees with it.
-          SHELLCHECK_OPTS: -e SC2129
         run: go run "$ACTIONLINT" -no-color "$RUNNER_TEMP/gen/orchestrate.yaml"
 
       - name: Ensure yq

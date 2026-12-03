@@ -79,28 +79,34 @@ jobs:
           fetch-depth: 0
       - name: Generate Summary
         run: |
-          echo "## Orchestration Complete" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### Callback Results" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Callback | Result | On Failure |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|----------|--------|------------|" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Validate (validate) | ${{ needs.validate.result }} | abort |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Build (cli) | ${{ needs.build-cli.result }} | abort |" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### Outputs" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Orchestration Complete"
+            echo ""
+            echo "### Callback Results"
+            echo "| Callback | Result | On Failure |"
+            echo "|----------|--------|------------|"
+            echo "| Validate (validate) | ${{ needs.validate.result }} | abort |"
+            echo "| Build (cli) | ${{ needs.build-cli.result }} | abort |"
+            echo ""
+            echo "### Outputs"
+          } >> "$GITHUB_STEP_SUMMARY"
           HAS_OUTPUTS=false
           if [[ -n "${{ needs.build-cli.outputs.result }}" ]]; then
             if [[ "$HAS_OUTPUTS" == "false" ]]; then
-              echo "| Output | Value |" >> "$GITHUB_STEP_SUMMARY"
-              echo "|--------|-------|" >> "$GITHUB_STEP_SUMMARY"
+              {
+                echo "| Output | Value |"
+                echo "|--------|-------|"
+              } >> "$GITHUB_STEP_SUMMARY"
               HAS_OUTPUTS=true
             fi
             echo "| build_cli_result | ${{ needs.build-cli.outputs.result }} |" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ -n "${{ needs.validate.outputs.result }}" ]]; then
             if [[ "$HAS_OUTPUTS" == "false" ]]; then
-              echo "| Output | Value |" >> "$GITHUB_STEP_SUMMARY"
-              echo "|--------|-------|" >> "$GITHUB_STEP_SUMMARY"
+              {
+                echo "| Output | Value |"
+                echo "|--------|-------|"
+              } >> "$GITHUB_STEP_SUMMARY"
               HAS_OUTPUTS=true
             fi
             echo "| validate_result | ${{ needs.validate.outputs.result }} |" >> "$GITHUB_STEP_SUMMARY"
