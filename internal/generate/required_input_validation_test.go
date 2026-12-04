@@ -403,19 +403,16 @@ func TestGenerator_ValidateRequiredInputs_CountsMatrixDimensions(t *testing.T) {
 
 // TestGenerator_ValidateRequiredInputs_CountsDryRunPassthrough guards the
 // dry_run half of the validation/emission agreement (#684): a deploy callback
-// that opts into dry-run emulation (supports_dry_run: true) and declares
-// dry_run as required must pass generation, because standardWithInputLines
-// threads the dry_run passthrough -- and dry_run is a reserved dispatch-input
-// name, so no manifest wiring can satisfy it any other way. A callback that
-// has not opted in still fails with the unchanged message, because the
-// passthrough is not emitted for it.
+// that declares dry_run as required must pass generation, because
+// standardWithInputLines threads the dry_run passthrough for every declaring
+// callee (#706) -- and dry_run is a reserved dispatch-input name, so no
+// manifest wiring can satisfy it any other way. The supports_dry_run opt-in
+// no longer plays a role in the passthrough (it decides only whether a dry
+// run skips the callback), so a required dry_run is satisfied with or without
+// the opt-in, and the emitted with: block carries it either way.
 func TestGenerator_ValidateRequiredInputs_CountsDryRunPassthrough(t *testing.T) {
-	t.Run("required_dry_run_on_opted_in_deploy_passes_and_threads", func(t *testing.T) {
-		dir := writeDeployStubRequiredInputs(t, map[string]bool{
-			"environment": true,
-			"dry_run":     true,
-		})
-		cfg := &config.TrunkConfig{
+	declaringDeployCfg := func(supportsDryRun bool) *config.TrunkConfig {
+		return &config.TrunkConfig{
 			TrunkBranch:  "main",
 			Environments: config.EnvNames("dev", "prod"),
 			Deploys: []config.DeployConfig{
@@ -423,14 +420,21 @@ func TestGenerator_ValidateRequiredInputs_CountsDryRunPassthrough(t *testing.T) 
 					Name:           "app",
 					Workflow:       ".github/workflows/deploy.yaml",
 					Triggers:       []string{"src/**"},
-					SupportsDryRun: true,
+					SupportsDryRun: supportsDryRun,
 				},
 			},
 		}
+	}
 
-		content, err := NewGenerator(cfg, dir).Generate()
+	t.Run("required_dry_run_with_opt_in_passes_and_threads", func(t *testing.T) {
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"dry_run":     true,
+		})
+
+		content, err := NewGenerator(declaringDeployCfg(true), dir).Generate()
 		require.NoError(t, err,
-			"a required dry_run on a callback that opted into dry-run emulation is satisfied by the passthrough and must not fail generation")
+			"a required dry_run on a declaring callback is satisfied by the passthrough and must not fail generation")
 
 		deployJob := extractJobSection(t, content, "deploy-app:")
 		require.NotEmpty(t, deployJob, "deploy job section should be present")
@@ -438,33 +442,25 @@ func TestGenerator_ValidateRequiredInputs_CountsDryRunPassthrough(t *testing.T) 
 			"the dry_run passthrough must actually be threaded to the callback")
 	})
 
-	t.Run("required_dry_run_without_opt_in_fails_with_same_message", func(t *testing.T) {
+	t.Run("required_dry_run_without_opt_in_passes_and_threads", func(t *testing.T) {
 		// The callback requires dry_run but the deploy has not opted into
-		// dry-run emulation, so nothing threads dry_run; validation must fail
-		// exactly as before.
+		// dry-run emulation. The passthrough is emitted for a declaring
+		// callee (#706), so the required input is satisfied exactly as with
+		// the opt-in; the only difference the opt-in makes is whether a dry
+		// run skips the job entirely.
 		dir := writeDeployStubRequiredInputs(t, map[string]bool{
 			"environment": true,
 			"dry_run":     true,
 		})
-		cfg := &config.TrunkConfig{
-			TrunkBranch:  "main",
-			Environments: config.EnvNames("dev", "prod"),
-			Deploys: []config.DeployConfig{
-				{
-					Name:     "app",
-					Workflow: ".github/workflows/deploy.yaml",
-					Triggers: []string{"src/**"},
-				},
-			},
-		}
 
-		_, err := NewGenerator(cfg, dir).Generate()
-		require.Error(t, err,
-			"a required dry_run on a callback that has not opted into dry-run emulation must still fail")
-		assert.Equal(t,
-			"required input validation failed:\n  - Deploy (app) requires input 'dry_run' but it cannot be provided (not a standard input and no dependency outputs it)",
-			err.Error(),
-			"the dry_run counting must not widen validation beyond the passthrough's opt-in")
+		content, err := NewGenerator(declaringDeployCfg(false), dir).Generate()
+		require.NoError(t, err,
+			"a required dry_run on a declaring callback is satisfied by the passthrough with or without the opt-in")
+
+		deployJob := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deployJob, "deploy job section should be present")
+		assert.Contains(t, deployJob, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
+			"the dry_run passthrough must be threaded without the opt-in too")
 	})
 }
 
@@ -513,6 +509,72 @@ func TestGenerator_ValidateRequiredInputs_ZeroEnvironmentsRejectsRequiredEnviron
 		require.NotEmpty(t, buildJob, "build job section should be present")
 		assert.NotContains(t, buildJob, "environment:",
 			"no environment line is emitted with zero environments, matching the counting")
+	})
+}
+
+// TestGenerator_EnvironmentInput_FollowsDeclaredInputs guards the environment
+// half of orchestrate's declared-inputs rule (#706): standardWithInputLines
+// threads the environment contract input only when the callee declares it -
+// the same rule sha and the dry_run passthrough follow - so a local callback
+// that does not declare environment no longer receives an input GitHub rejects
+// at parse. A cross-repo callee is assumed to declare it under the standard
+// contract, so it receives the input too. Orchestrate has no unreadable-callee
+// fallback: discovery refuses to generate when a local callback cannot be
+// read, which the last subtest pins, so there is no silent no-with: path the
+// other generators have.
+func TestGenerator_EnvironmentInput_FollowsDeclaredInputs(t *testing.T) {
+	deployCfg := func(workflow string) *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			Deploys: []config.DeployConfig{
+				{Name: "app", Workflow: workflow, Triggers: []string{"src/**"}},
+			},
+		}
+	}
+
+	t.Run("undeclared environment is not passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "sha")
+		content, err := NewGenerator(deployCfg(".github/workflows/deploy.yaml"), dir).Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.NotContains(t, deploySection, "environment:",
+			"orchestrate must not pass the environment input a callee does not declare")
+	})
+
+	t.Run("declared environment is passed", func(t *testing.T) {
+		dir := writeHotfixDeployStub(t, "environment", "sha")
+		content, err := NewGenerator(deployCfg(".github/workflows/deploy.yaml"), dir).Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.Contains(t, deploySection, "environment: ${{ github.event.inputs.environment || 'dev' }}",
+			"a declaring callee still receives the environment contract input")
+	})
+
+	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
+		content, err := NewGenerator(deployCfg("org/satellite/.github/workflows/deploy.yaml@v1"), "").Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.Contains(t, deploySection, "environment: ${{ github.event.inputs.environment || 'dev' }}",
+			"a cross-repo callee is assumed to declare environment under the standard contract")
+	})
+
+	t.Run("unreadable local callee fails generation", func(t *testing.T) {
+		// Orchestrate's discovery reads every local callback up front and
+		// refuses to generate when one cannot be read, so an unreadable
+		// callee has no silent no-with: fallback here; the emission-side
+		// gating never sees it.
+		_, err := NewGenerator(deployCfg(".github/workflows/deploy.yaml"), t.TempDir()).Generate()
+		require.Error(t, err,
+			"orchestrate must refuse to generate when a local callback cannot be read")
+		assert.Contains(t, err.Error(), "reading workflow",
+			"the refusal must name the workflow it could not read")
 	})
 }
 

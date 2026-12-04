@@ -18,7 +18,10 @@ import (
 // deploy the release SHA to the wrong native environment.
 func TestPromote_ProdDeployJob_TargetsRoleReleaseEnv(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeStubWorkflow(t, tmpDir, "deploy.yaml")
+	// Declares environment so the with: input survives the declared-inputs
+	// gating (#706); the test's claim is which environment the prod job
+	// targets, not the gating.
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment")
 
 	cfg := &config.TrunkConfig{
 		TrunkBranch: "main",

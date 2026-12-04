@@ -87,7 +87,6 @@ jobs:
       attestations: write
     uses: ./.github/workflows/image-build.yaml
     with:
-      environment: ${{ github.event.inputs.environment || 'dev' }}
       arch: ${{ matrix.arch }}
       os: ${{ matrix.os }}
 
@@ -99,7 +98,6 @@ jobs:
       needs.build-image.result == 'success'
     uses: ./.github/workflows/bundle-build.yaml
     with:
-      environment: ${{ github.event.inputs.environment || 'dev' }}
       image: ${{ needs.build-image.outputs.image }}
 
   build-docs:
@@ -108,8 +106,6 @@ jobs:
     if: |
       needs.setup.outputs.run_build_docs == 'true'
     uses: ./.github/workflows/bundle-build.yaml
-    with:
-      environment: ${{ github.event.inputs.environment || 'dev' }}
 
   deploy-app:
     name: Deploy (app)
@@ -122,6 +118,7 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ github.event.inputs.environment || 'dev' }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
       bundle: ${{ needs.build-bundle.outputs.bundle }}
 
   deploy-sidecar:
@@ -132,6 +129,7 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ github.event.inputs.environment || 'dev' }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   finalize:
     name: Finalize

@@ -119,6 +119,12 @@ func TestEnvGate_Orchestrate_ExternalDeploy_NoJobLevelEnvironment(t *testing.T) 
 // the promote single-deploy path: an external deploy caller job must not carry
 // a job-level environment: key.
 func TestEnvGate_Promote_ExternalSingleDeploy_NoJobLevelEnvironment(t *testing.T) {
+	// The callee declares environment so the with: input survives the
+	// declared-inputs gating (#706); the test's claim is the absence of a
+	// job-level key, not the gating.
+	tmpDir := t.TempDir()
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment")
+
 	cfg := &config.TrunkConfig{
 		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
@@ -130,7 +136,7 @@ func TestEnvGate_Promote_ExternalSingleDeploy_NoJobLevelEnvironment(t *testing.T
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, tmpDir)
 	result, err := gen.Generate()
 	require.NoError(t, err)
 
@@ -149,6 +155,12 @@ func TestEnvGate_Promote_ExternalSingleDeploy_NoJobLevelEnvironment(t *testing.T
 // the promote prod-deploy path: the deploy-<n>-prod external caller job must not
 // carry a job-level environment: key.
 func TestEnvGate_Promote_ExternalProdDeploy_NoJobLevelEnvironment(t *testing.T) {
+	// The callee declares environment so the with: input survives the
+	// declared-inputs gating (#706); the test's claim is the absence of a
+	// job-level key, not the gating.
+	tmpDir := t.TempDir()
+	writeHotfixCallbackStub(t, tmpDir, "deploy.yaml", "environment")
+
 	cfg := &config.TrunkConfig{
 		TrunkBranch: "main",
 		Environments: []config.EnvironmentEntry{
@@ -160,7 +172,7 @@ func TestEnvGate_Promote_ExternalProdDeploy_NoJobLevelEnvironment(t *testing.T) 
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, tmpDir)
 	result, err := gen.Generate()
 	require.NoError(t, err)
 

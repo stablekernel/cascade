@@ -523,6 +523,12 @@ func (g *Generator) Validate() []string {
 	// must be declared on the internal job inside the reusable workflow itself.
 	g.warnings = append(g.warnings, g.externalDeployEnvironmentWarnings()...)
 
+	// Warn on the declared-input hazards #706 leaves visible: a callback that
+	// opts into dry-run emulation its callee cannot receive, and a rollback
+	// lane that cannot pass its target SHA.
+	g.warnings = append(g.warnings, g.dryRunOptInWithoutDeclaredInputWarnings()...)
+	g.warnings = append(g.warnings, g.rollbackLaneWithoutDeclaredShaWarnings()...)
+
 	return g.warnings
 }
 
@@ -555,6 +561,91 @@ func (g *Generator) externalDeployEnvironmentWarnings() []string {
 			"environment: on the job inside your reusable workflow to enforce "+
 			"protection rules.",
 		strings.Join(externalDeploys, ", "))}
+}
+
+// dryRunOptInWithoutDeclaredInputWarnings returns a warning for each callback
+// that opts into dry-run emulation (supports_dry_run) while its local
+// workflow does not declare the dry_run input (#706). The dry_run passthrough
+// threads only declared inputs - GitHub rejects an undeclared one - so such a
+// callback never receives the signal: a dry-run dispatch runs it exactly like
+// a real one (orchestrate does not skip callbacks on dry runs, and promote
+// deliberately keeps a supports_dry_run deploy job running through one).
+// Cross-repo callees are skipped: the standard contract assumes they declare
+// dry_run, and their workflows cannot be read locally.
+func (g *Generator) dryRunOptInWithoutDeclaredInputWarnings() []string {
+	var warnings []string
+	if g.config.Validate != nil && g.config.Validate.DryRunSupported() &&
+		!g.jobHasInput("validate", "dry_run") {
+		warnings = append(warnings, fmt.Sprintf(
+			"Warning: validate sets supports_dry_run: true but its workflow %s does not declare a dry_run input, so the callback cannot receive the dry-run signal and a dry-run dispatch runs it exactly like a real one; declare dry_run in the workflow or drop supports_dry_run",
+			g.config.Validate.Workflow))
+	}
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
+		if !d.SupportsDryRun {
+			continue
+		}
+		if g.jobHasInput(config.JobID(config.CallbackTypeDeploy, d.Name), "dry_run") {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"Warning: deploy %s sets supports_dry_run: true but its workflow %s does not declare a dry_run input, so the callback cannot receive the dry-run signal and a dry-run dispatch runs it exactly like a real one; declare dry_run in the workflow or drop supports_dry_run",
+			d.Name, d.Workflow))
+	}
+	return warnings
+}
+
+// rollbackLaneWithoutDeclaredShaWarnings returns a warning for each deploy
+// callback whose local workflow does not declare the sha input while a
+// rollback lane will call it (#706). The rollback with: blocks gate on the
+// callee's declared inputs, so a callee that does not declare sha cannot
+// receive the rollback target SHA: the promote rollback jobs and the
+// standalone rollback workflow re-invoke it with the environment alone, and
+// the callee redeploys whatever ref its own logic resolves. Cross-repo
+// callees are skipped: the standard contract assumes they declare sha, and
+// their workflows cannot be read locally. An external-block deploy that
+// references a workflow living in the primary repo gets a promote rollback
+// job, so the same hazard applies to it.
+func (g *Generator) rollbackLaneWithoutDeclaredShaWarnings() []string {
+	// Rollback jobs emit only when at least one environment is configured
+	// (promote's rollback jobs need one; the standalone rollback workflow
+	// additionally needs two, by which point the promote jobs already call
+	// every deploy). With no environments there is no rollback call to starve
+	// of the target SHA.
+	if len(g.config.Environments) == 0 {
+		return nil
+	}
+	var warnings []string
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
+		if config.IsExternalWorkflow(d.Workflow) {
+			continue
+		}
+		if declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs)["sha"] {
+			continue
+		}
+		warnings = append(warnings, rollbackShaHazardWarning("deploy "+d.Name, d.Workflow))
+	}
+	for _, ext := range g.config.External {
+		for _, d := range ext.Deploys {
+			if config.IsExternalWorkflow(d.Workflow) {
+				continue
+			}
+			if declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil)["sha"] {
+				continue
+			}
+			warnings = append(warnings, rollbackShaHazardWarning("deploy "+d.Name, d.Workflow))
+		}
+	}
+	return warnings
+}
+
+// rollbackShaHazardWarning is the shared message for a rollback-lane callee
+// that cannot receive the rollback target SHA.
+func rollbackShaHazardWarning(callback, workflow string) string {
+	return fmt.Sprintf(
+		"Warning: %s's workflow %s does not declare a sha input, so the rollback lanes (promote's rollback jobs and the standalone rollback workflow) cannot pass the rollback target SHA and the callback redeploys its own default ref; declare sha in the workflow to key rollbacks on the resolved target",
+		callback, workflow)
 }
 
 // unwrappedExpressionWarnings scans all callback inputs/env_inputs for literal
@@ -612,10 +703,12 @@ func (g *Generator) validateRequiredInputs() error {
 		// Standard inputs: counted from the exact with: lines writeWithInputs
 		// emits (standardWithInputLines), so the validator can never disagree
 		// with emission (#684). That covers, per callback: the environment
-		// contract input only when environments are configured (a
-		// zero-environment release-only manifest emits no environment line, so
-		// a callback requiring environment now fails generation instead of
-		// generating a call GitHub rejects at dispatch); sha, the dry_run
+		// contract input only when environments are configured and the
+		// callback declares it (a zero-environment release-only manifest emits
+		// no environment line, so a callback requiring environment now fails
+		// generation instead of generating a call GitHub rejects at dispatch;
+		// with environments configured the line is declared-gated, which a
+		// required environment satisfies by definition); sha, the dry_run
 		// passthrough, declared dispatch_inputs, and declared outputs of
 		// direct dependencies only when the callback declares them (a required
 		// input is necessarily declared, so the declared-gated lines cover
@@ -793,9 +886,10 @@ func (g *Generator) discoverOutputsAndInputs() error {
 // validate/build/deploy callback declares the standard environment, sha, and
 // dry_run inputs, plus any inputs the operator wired explicitly in the manifest
 // (inputs:/env_inputs:). Returning these makes writeWithInputs emit the standard
-// with: wiring (environment, sha, dry_run when supported) for the caller job, so
-// the live cross-repo call receives the contract inputs the external workflow
-// expects. Names are de-duplicated; order is not significant to callers.
+// with: wiring (environment, sha, and the dry_run passthrough, each gated on
+// this declared set) for the caller job, so the live cross-repo call receives
+// the contract inputs the external workflow expects. Names are de-duplicated;
+// order is not significant to callers.
 func crossRepoInputs(callbackType string, operatorInputs map[string]interface{}) []string {
 	// Standard callback-contract inputs (see docs callback-contract.md).
 	names := []string{"environment", "sha", "dry_run"}
@@ -1502,19 +1596,27 @@ func withLineInputName(line string) (string, bool) {
 }
 
 // standardWithInputLines builds the with: lines a callback receives before the
-// manifest-wired operator inputs: the environment contract input, sha when the
-// callee declares it, the dry_run passthrough for callbacks that opted in,
-// declared matrix dimensions, declared dispatch_inputs, and declared outputs of
-// direct dependencies. It is the single source of both the emission in
-// writeWithInputs and the skip set validateRequiredInputs feeds to
-// operatorInputLines, so the two can never drift on which inputs are standard.
+// manifest-wired operator inputs: the environment contract input when
+// environments are configured and the callee declares it, sha and the dry_run
+// passthrough when the callee declares them, declared matrix dimensions,
+// declared dispatch_inputs, and declared outputs of direct dependencies. It is
+// the single source of both the emission in writeWithInputs and the skip set
+// validateRequiredInputs feeds to operatorInputLines, so the two can never
+// drift on which inputs are standard.
 func (g *Generator) standardWithInputLines(info CallbackInfo) []string {
 	deps := g.graph.GetDirectDependencies(info.JobID)
 
 	var inputs []string
 
-	// Only pass environment if there are environments configured
-	if len(g.config.Environments) > 0 {
+	// Pass the environment contract input when the manifest configures
+	// environments AND the callback declares it (#706, the same declared-inputs
+	// rule sha and the dry_run passthrough follow): GitHub rejects a
+	// reusable-workflow call that passes an input the callee does not declare,
+	// so a local callback that never declares environment must not receive it.
+	// A zero-environment (release-only) manifest emits no line either way, and
+	// a cross-repo callee is assumed to declare it under the standard contract
+	// (crossRepoInputs seeds it), so it receives the input as before.
+	if len(g.config.Environments) > 0 && g.jobHasInput(info.JobID, "environment") {
 		inputs = append(inputs, fmt.Sprintf("      environment: ${{ github.event.inputs.environment || '%s' }}", g.config.Environments[0].Name))
 	}
 
@@ -1523,8 +1625,18 @@ func (g *Generator) standardWithInputLines(info CallbackInfo) []string {
 		inputs = append(inputs, "      sha: ${{ needs.setup.outputs.head_sha }}")
 	}
 
-	// When a callback opts in to dry-run emulation, pass the dry_run dispatch
-	// input through so the callback can emulate internally instead of being skipped.
+	// When a callback declares the dry_run input, pass the dry_run dispatch
+	// input through so the callback can emulate internally instead of being
+	// skipped. The passthrough follows the callee's declared workflow_call
+	// inputs (#706) - the same rule promote (#705) and the hotfix lanes (#696)
+	// follow - not the supports_dry_run opt-in, which keeps its own separate
+	// role of deciding whether a dry-run promote runs the deploy job instead of
+	// skipping it (the promote if: guards; orchestrate itself has no
+	// generator-side dry-run skip for a callback, so there the opt-in drives
+	// nothing and the callback's own emulation is the dry-run surface).
+	// supports_dry_run alone must never put an undeclared dry_run into the
+	// with: block, because GitHub rejects a reusable-workflow call that passes
+	// an input the callee does not declare.
 	// Use github.event.inputs.dry_run rather than the bare inputs.dry_run context:
 	// orchestrate is triggered by push/schedule/workflow_run as well as dispatch,
 	// and on the non-dispatch events the inputs context is null so ${{ inputs.dry_run }}
@@ -1534,7 +1646,7 @@ func (g *Generator) standardWithInputLines(info CallbackInfo) []string {
 	// it still forwards the operator's value. Compare against 'true' so the result is
 	// a real boolean: the callback input is type: boolean, and GitHub Actions rejects
 	// the empty string that github.event.inputs.dry_run yields on non-dispatch events.
-	if info.SupportsDryRun {
+	if g.jobHasInput(info.JobID, "dry_run") {
 		inputs = append(inputs, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 

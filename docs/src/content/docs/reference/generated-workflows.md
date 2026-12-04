@@ -97,6 +97,10 @@ Only `fail_fast` and `max_parallel` reach this block. `rollout.type`, `rollout.c
 
 A deploy that declares `retries` does not carry this block: with retries, the matrix is replaced by one `deploy-<name>-to-<env>` job per promotion target, each with its own retry ladder, so a retry re-invokes the callback for only the environment whose attempt failed (a matrix reports one aggregate result, and GitHub Actions cannot re-run only a dependency's failed legs). `fail_fast` and `max_parallel` apply to the matrix form only. See [Policy fields](/cascade/reference/manifest/#policy-fields).
 
+### The deploy `with:` block
+
+Every deploy job — matrix, per-environment, single, prod, and external-block alike — threads the callback contract's inputs (`environment`, `sha`, `image_tag`/`image_digest` where a source exists, and the `dry_run` passthrough) with each input gated on the inputs the callback's `workflow_call` block declares, so a call never passes an input GitHub would reject at parse. The rollback jobs follow the same rule for `environment`, `sha`, and `dry_run`; they have no image source (see [#664](https://github.com/stablekernel/cascade/issues/664)). A local callee that declares none of them gets no `with:` block at all, and a cross-repo callee (whose workflow cannot be read locally) is assumed to declare the standard contract (`environment`/`sha`/`dry_run`), so it receives those. See the [callback contract](/cascade/reference/callbacks/#standard-inputs) for the per-surface detail.
+
 ### Publish
 
 When the manifest has a `publish:` callback, promote adds a publish step that runs once per build at the prerelease-to-release boundary. It reads `artifact_id` from the source environment's build state and dispatches the publish workflow with `build_name`, `old_version`, `new_version`, `sha`, and `artifact_id`; the callback performs the registry operation (retag, copy, sign).
@@ -125,7 +129,7 @@ The deploy and rollback jobs are reusable-workflow (`uses:`) calls, so they cann
 | Job | Role |
 |-----|------|
 | preflight | Read-only: resolves the target version or SHA (defaults to N-1). |
-| deploy | Re-runs the configured deploy callbacks keyed on the resolved SHA. |
+| deploy | Re-runs the configured deploy callbacks keyed on the resolved SHA, threading the contract `environment`, `sha`, and `dry_run` inputs each gated on the inputs the callback declares (the same declared-inputs rule every deploy lane follows, with the standard cross-repo contract as the fallback for a callee whose workflow cannot be read locally). The deploy jobs never run on a dry run, so the `dry_run` passthrough they thread a declaring callee always carries `false`. |
 | finalize | Writes the rolled-back state to trunk, marking the environment diverged. |
 
 Baseline trigger is `workflow_dispatch` only, with inputs `environment`, `target`, `deployable`, `dry_run`. Setting `rollback.repository_dispatch` in the manifest adds a `repository_dispatch` trigger alongside it; every parameter read then coalesces `github.event.inputs.*` with `github.event.client_payload.*` so both paths resolve the same target. See [the rollback guide](/cascade/guides/rollback/#the-rollback-manifest-block) and the [manifest reference](/cascade/reference/manifest/) for the block's fields.

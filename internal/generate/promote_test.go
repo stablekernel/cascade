@@ -775,21 +775,30 @@ func TestPromoteGenerator_DeployNameWithSpecialChars(t *testing.T) {
 }
 
 func TestPromoteGenerator_DeployJobPassesEnvironmentAndSHA(t *testing.T) {
+	// The callee declares the contract pair so the single deploy job's with:
+	// block actually threads them (#706 gates every with: input on the
+	// callee's declared workflow_call inputs).
+	dir := writeHotfixDeployStub(t, "environment", "sha")
 	cfg := &config.TrunkConfig{
 		TrunkBranch:  "main",
 		Environments: config.EnvNames("dev", "test", "prod"),
 		Deploys: []config.DeployConfig{
-			{Name: "app", Workflow: ".github/workflows/deploy-app.yaml", Triggers: []string{"src/**"}},
+			{Name: "app", Workflow: ".github/workflows/deploy.yaml", Triggers: []string{"src/**"}},
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, dir)
 	content, err := gen.Generate()
 	require.NoError(t, err)
 
-	// Deploy job should pass environment and sha inputs
-	assert.Contains(t, content, "environment: ${{ needs.preflight.outputs.target_env }}")
-	assert.Contains(t, content, "sha: ${{ needs.preflight.outputs.source_sha }}")
+	// Deploy job should pass environment and sha inputs. Scoped to the
+	// deploy-app job block: the same two strings also appear in finalize's
+	// manage-release with: block, so a whole-document assertion would pass
+	// even if the deploy job threaded neither.
+	deploySection := extractJobSection(t, content, "deploy-app:")
+	require.NotEmpty(t, deploySection, "deploy-app section should be present")
+	assert.Contains(t, deploySection, "environment: ${{ needs.preflight.outputs.target_env }}")
+	assert.Contains(t, deploySection, "sha: ${{ needs.preflight.outputs.source_sha }}")
 }
 
 func TestPromoteGenerator_DeployResultEnvVars(t *testing.T) {
@@ -1092,6 +1101,7 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 	tests := []struct {
 		name           string
 		config         *config.TrunkConfig
+		stubInputs     []string // when set, stage deploy stubs declaring these inputs for every referenced local deploy workflow
 		wantContain    []string
 		wantNotContain []string
 		description    string
@@ -1116,6 +1126,10 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 					},
 				},
 			},
+			// The callee declares every wired input: the operator-input
+			// emission is gated on the callee's declared workflow_call inputs
+			// (#706).
+			stubInputs: []string{"environment", "sha", "cluster"},
 			wantContain: []string{
 				"deploy-app:",
 				"name: Deploy app (${{ matrix.environment }})",
@@ -1146,6 +1160,10 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 					},
 				},
 			},
+			// The single deploy job's with: inputs are gated on the callee's
+			// declared workflow_call inputs (#706), so the callee must declare
+			// the contract pair for the assertions below to hold.
+			stubInputs: []string{"environment", "sha"},
 			wantContain: []string{
 				"deploy-simple:",
 				"name: Deploy simple",
@@ -1181,6 +1199,10 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 					},
 				},
 			},
+			// deploy-simple takes the single path, so its with: inputs need a
+			// declaring callee (#706); deploy-app wires environment and sha as
+			// manifest inputs and threads them from the matrix entries.
+			stubInputs: []string{"environment", "sha"},
 			wantContain: []string{
 				// App with matrix
 				"deploy-app:",
@@ -1218,6 +1240,10 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 					},
 				},
 			},
+			// The callee declares every wired input: the operator-input
+			// emission is gated on the callee's declared workflow_call inputs
+			// (#706).
+			stubInputs: []string{"environment", "sha", "version", "stack_name", "region"},
 			wantContain: []string{
 				"deploy-infra:",
 				"name: Deploy infra (${{ matrix.environment }})",
@@ -1234,7 +1260,19 @@ func TestDeployJobsMatrixStrategy(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gen := NewPromoteGenerator(tt.config, "")
+			baseDir := ""
+			if tt.stubInputs != nil {
+				// Stage a declaring stub for every local deploy workflow the
+				// config references, so the single-path jobs thread their
+				// contract inputs (see the stubInputs notes above).
+				baseDir = t.TempDir()
+				for _, d := range tt.config.Deploys {
+					if !config.IsExternalWorkflow(d.Workflow) {
+						writeHotfixCallbackStub(t, baseDir, filepath.Base(d.Workflow), tt.stubInputs...)
+					}
+				}
+			}
+			gen := NewPromoteGenerator(tt.config, baseDir)
 			content, err := gen.Generate()
 			require.NoError(t, err)
 
