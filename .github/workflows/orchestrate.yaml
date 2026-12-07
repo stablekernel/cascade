@@ -51,6 +51,8 @@ jobs:
     name: Validate (validate)
     needs: [setup]
     uses: ./.github/workflows/validate.yaml
+    with:
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   build-cli:
     name: Build (cli)
