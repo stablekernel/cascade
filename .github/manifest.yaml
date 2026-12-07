@@ -27,7 +27,7 @@ ci:
       contributors: true
   state:
     prerelease:
-      sha: 3eeb063b3f39511635b6513a6ec19e6f2e81c5c4
-      version: v1.1.4-rc.5
-      committed_at: "2026-12-06T07:03:38Z"
+      sha: f2c666057ffa1a1eaa675db8317da8d029209e6a
+      version: v1.1.4-rc.6
+      committed_at: "2026-12-07T07:05:46Z"
       committed_by: joshua-temple
