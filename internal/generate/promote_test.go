@@ -1769,3 +1769,140 @@ func TestPromoteGenerator_SelectiveDeploysAndForcePassthrough(t *testing.T) {
 	assert.Contains(t, content, "contains(fromJSON(needs.preflight.outputs.deploys_to_run), 'infra')")
 	assert.Contains(t, content, "contains(fromJSON(needs.preflight.outputs.deploys_to_run), 'app')")
 }
+
+// TestPromoteGenerator_ValidateRequiredInputs_OperatorInputsThreadOnlyOnMatrixLane
+// guards the validation/emission agreement across promote's deploy lanes: an
+// operator input the manifest declares under a deploy's inputs: is threaded
+// only by the matrix deploy job (writeDeployJobs' hasInputs branch emits every
+// such key, passthrough expressions verbatim and the rest as matrix.<key>).
+// The prod deploy job, the rollback job, and the single-environment deploy
+// path call the same callback without operator inputs, and GitHub rejects a
+// reusable-workflow call that omits a required input - the exact shape
+// actionlint's [workflow-call] check refuses - so a callback that requires an
+// operator input must fail generation with a message naming the deploy, the
+// input, and the lane(s) that omit it, instead of generating dispatches that
+// can never run. A required input no lane threads at all keeps the unchanged
+// refusal, an inputs: key every lane threads via promote's contract wiring
+// (image_tag) still passes, and a manifest promoting no environments emits no
+// deploy lane at all, so nothing starves the callee there.
+func TestPromoteGenerator_ValidateRequiredInputs_OperatorInputsThreadOnlyOnMatrixLane(t *testing.T) {
+	t.Run("required operator input fails when the prod and rollback jobs are emitted", func(t *testing.T) {
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment":     true,
+			"release_channel": true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "test", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "service",
+					Workflow: ".github/workflows/deploy.yaml",
+					Inputs:   map[string]interface{}{"release_channel": "canary"},
+				},
+			},
+		}
+
+		_, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"the prod deploy job and the rollback job are emitted alongside the matrix deploy job and neither threads operator inputs, so the generated calls would fail the reusable-workflow dispatch")
+		assert.Contains(t, err.Error(), "deploy-service requires input 'release_channel'",
+			"the error must name the deploy and the input")
+		assert.Contains(t, err.Error(),
+			"the prod deploy job (deploy-service-prod) and the rollback job (rollback-service) do not pass it",
+			"the error must name every emitted lane that omits the input")
+		assert.Contains(t, err.Error(),
+			"operator inputs under the deploy's inputs: are threaded only by the matrix deploy job",
+			"the error must say why those lanes omit it")
+		assert.Contains(t, err.Error(), "required input validation failed",
+			"the error keeps the validation-failed framing")
+	})
+
+	t.Run("required input not passed still fails with the message naming it", func(t *testing.T) {
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"zone":        true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "test", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "service",
+					Workflow: ".github/workflows/deploy.yaml",
+					Inputs:   map[string]interface{}{"release_channel": "canary"},
+				},
+			},
+		}
+
+		_, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"a required input neither the contract nor the manifest passes must still fail generation")
+		assert.Contains(t, err.Error(), "deploy-service requires input 'zone' but it cannot be provided in promote workflow (available: environment, sha, image_tag, image_digest, release_channel)",
+			"the message must name the deploy and input, and list the manifest-passed inputs among the available set")
+	})
+
+	t.Run("required operator input generates when no deploy lane is emitted", func(t *testing.T) {
+		// With zero environments writeDeployJobs and writeRollbackJobs emit
+		// nothing, so no prod or rollback job exists to call the callee
+		// without the input. (With one or more environments the prod and
+		// rollback jobs are always emitted alongside the matrix deploy job -
+		// writeDeployJobs' and writeRollbackJobs' shared environments
+		// condition - which is why the multi-environment case above must
+		// refuse.)
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment":     true,
+			"release_channel": true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch: "main",
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "service",
+					Workflow: ".github/workflows/deploy.yaml",
+					Inputs:   map[string]interface{}{"release_channel": "canary"},
+				},
+			},
+		}
+
+		content, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.NoError(t, err,
+			"with no environments promote emits no job that calls the deploy callback, so a required operator input starves nothing")
+		assert.NotContains(t, content, "deploy-service:",
+			"with no environments no deploy, prod, or rollback job is emitted")
+	})
+
+	t.Run("required image_tag wired under inputs still hits the rollback refusal", func(t *testing.T) {
+		// image_tag is both an operator input and a contract name: the matrix
+		// deploy job threads the operator's value as matrix.image_tag and the
+		// prod deploy job threads promote's own wiring because the callee
+		// declares image_tag. But the rollback job threads neither anymore
+		// (#705): preflight resolves no image tag for the rollback target, so
+		// writeRollbackWith leaves image_tag out entirely, and a callee that
+		// requires it is refused at generate time regardless of the manifest
+		// wiring - the rollback-unsourced-input refusal, not the lane check,
+		// owns the image inputs (#664 tracks a real rollback source).
+		dir := writeDeployStubRequiredInputs(t, map[string]bool{
+			"environment": true,
+			"image_tag":   true,
+		})
+		cfg := &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "test", "prod"),
+			Deploys: []config.DeployConfig{
+				{
+					Name:     "service",
+					Workflow: ".github/workflows/deploy.yaml",
+					Inputs:   map[string]interface{}{"image_tag": "v1.0.0"},
+				},
+			},
+		}
+
+		_, err := NewPromoteGenerator(cfg, dir).Generate()
+		require.Error(t, err,
+			"the rollback job is emitted and cannot source a required image_tag, so the manifest must be refused (#705)")
+		assert.Contains(t, err.Error(),
+			"deploy-service requires input 'image_tag' but the promote rollback jobs have no source for it yet (#664)",
+			"the refusal is the rollback-unsourced-image-input error, not the lane-starvation message")
+	})
+}
