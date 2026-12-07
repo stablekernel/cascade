@@ -95,6 +95,8 @@ jobs:
 
 Only `fail_fast` and `max_parallel` reach this block. `rollout.type`, `rollout.canary`, and `rollout.blue_green` parse and validate but are reserved: they carry zero generator consumption today. See [Progressive rollout](/cascade/reference/versioning/#progressive-rollout) for the full reserved-field list.
 
+A deploy that declares `retries` does not carry this block: with retries, the matrix is replaced by one `deploy-<name>-to-<env>` job per promotion target, each with its own retry ladder, so a retry re-invokes the callback for only the environment whose attempt failed (a matrix reports one aggregate result, and GitHub Actions cannot re-run only a dependency's failed legs). `fail_fast` and `max_parallel` apply to the matrix form only. See [Policy fields](/cascade/reference/manifest/#policy-fields).
+
 ### Publish
 
 When the manifest has a `publish:` callback, promote adds a publish step that runs once per build at the prerelease-to-release boundary. It reads `artifact_id` from the source environment's build state and dispatches the publish workflow with `build_name`, `old_version`, `new_version`, `sha`, and `artifact_id`; the callback performs the registry operation (retag, copy, sign).

@@ -213,3 +213,122 @@ func TestFinalizeCommand_WithJobQuery(t *testing.T) {
 	// Should succeed even if job query fails (with warning)
 	require.NoError(t, err)
 }
+
+// TestFinalize_DeployResultAggregateDrivesGate pins the promote retry
+// fan-out's DEPLOY_RESULT contract against the CLI gates that consume it
+// (#626). A deploy with retries reports ONE aggregate across its
+// per-environment chains and attempts: 'failure' when any chain exhausted,
+// 'success' when any environment succeeded, and 'skipped' when every chain
+// skipped. Each value must drive the same CLI behavior the raw per-job result
+// always did — failure holds the env pointer, success records the per-deploy
+// row and advances, skipped neither holds the pointer nor counts as a deploy
+// that ran — because the aggregate is only sound if every gate treats it
+// exactly as the value it replaced.
+func TestFinalize_DeployResultAggregateDrivesGate(t *testing.T) {
+	writeManifest := func(t *testing.T) string {
+		t.Helper()
+		configPath := filepath.Join(t.TempDir(), "manifest.yaml")
+		initial := `ci:
+  config:
+    environments: [dev, test, prod]
+    deploys:
+      - name: web
+        workflow: .github/workflows/deploy.yaml
+      - name: edge
+        workflow: .github/workflows/deploy.yaml
+  state:
+    dev:
+      sha: abc123
+      version: v1.2.0
+    test: {}
+`
+		require.NoError(t, os.WriteFile(configPath, []byte(initial), 0o644))
+		return configPath
+	}
+
+	promotion := &PromotionResult{
+		Promotions: []EnvPromotion{{Environment: "test", SHA: "abc123", Version: "v1.2.0"}},
+	}
+
+	t.Run("aggregate failure holds the pointer but still proceeds", func(t *testing.T) {
+		configPath := writeManifest(t)
+		// The generated finalize step forwards the aggregate through the
+		// DEPLOY_RESULT_<NAME> env var; the reader must carry it verbatim.
+		t.Setenv("DEPLOY_RESULT_WEB", "failure")
+		t.Setenv("DEPLOY_RESULT_EDGE", "success")
+
+		results := readDeployResultsFromEnv([]string{"web", "edge"})
+		require.Equal(t, "failure", results["web"])
+
+		// A reported failure is a result, so the silent-skip gate proceeds:
+		// the per-deploy success rows are still worth recording.
+		require.NoError(t, gateOnExpectedDeploys([]string{"web", "edge"}, results))
+
+		fin, err := NewFinalizer(configPath, "test")
+		require.NoError(t, err)
+		for name, conclusion := range results {
+			fin.SetDeployResult(name, conclusion)
+		}
+		fin.SetPromotionResult(promotion)
+		require.NoError(t, fin.Run())
+
+		cicdFile, err := config.ParseManifestFile(configPath, config.DefaultManifestKey)
+		require.NoError(t, err)
+		testState := cicdFile.State["test"]
+		require.NotNil(t, testState)
+		require.Equal(t, "", testState.SHA, "an exhausted chain holds the env pointer")
+		require.Equal(t, "", testState.Version, "an exhausted chain holds the env version")
+		// The sibling's success row is still recorded (partial success is not
+		// lost), exactly as it was when the value came from one job's result.
+		require.NotNil(t, testState.Deploys["edge"])
+	})
+
+	t.Run("aggregate success records the deploy and advances", func(t *testing.T) {
+		configPath := writeManifest(t)
+		t.Setenv("DEPLOY_RESULT_WEB", "success")
+		t.Setenv("DEPLOY_RESULT_EDGE", "skipped")
+
+		results := readDeployResultsFromEnv([]string{"web", "edge"})
+		require.NoError(t, gateOnExpectedDeploys([]string{"web", "edge"}, results))
+
+		fin, err := NewFinalizer(configPath, "test")
+		require.NoError(t, err)
+		for name, conclusion := range results {
+			fin.SetDeployResult(name, conclusion)
+		}
+		fin.SetPromotionResult(promotion)
+		require.NoError(t, fin.Run())
+
+		cicdFile, err := config.ParseManifestFile(configPath, config.DefaultManifestKey)
+		require.NoError(t, err)
+		testState := cicdFile.State["test"]
+		require.NotNil(t, testState)
+		require.Equal(t, "abc123", testState.SHA, "a chain that succeeded (directly or via rescue) advances the pointer")
+		require.Equal(t, "v1.2.0", testState.Version)
+		require.NotNil(t, testState.Deploys["web"], "the aggregate success records the per-deploy row")
+	})
+
+	t.Run("all skipped neither holds the pointer nor counts as ran", func(t *testing.T) {
+		configPath := writeManifest(t)
+		t.Setenv("DEPLOY_RESULT_WEB", "skipped")
+		t.Setenv("DEPLOY_RESULT_EDGE", "skipped")
+
+		results := readDeployResultsFromEnv([]string{"web", "edge"})
+
+		// Preflight planned both deploys, but every chain skipped: the state
+		// write is refused rather than advancing env state over a no-op.
+		err := gateOnExpectedDeploys([]string{"web", "edge"}, results)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "none reported a result")
+
+		fin, err := NewFinalizer(configPath, "test")
+		require.NoError(t, err)
+		for name, conclusion := range results {
+			fin.SetDeployResult(name, conclusion)
+		}
+		fin.SetPromotionResult(promotion)
+		failed, held := fin.inScopeDeployFailed()
+		require.False(t, held, "a skipped chain must not hold the env pointer")
+		require.Empty(t, failed)
+	})
+}

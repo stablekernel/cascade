@@ -1710,16 +1710,55 @@ func renderOperatorInputs(declared map[string]interface{}, declaredByCallee func
 	return lines, nil
 }
 
-func (g *Generator) writeRetryJob(sb *strings.Builder, info CallbackInfo, workflow string, retryNum int) error {
-	retryJobName := fmt.Sprintf("%s-retry-%d", info.JobID, retryNum)
-	prevJobName := info.JobID
-	if retryNum > 1 {
-		prevJobName = fmt.Sprintf("%s-retry-%d", info.JobID, retryNum-1)
-	}
+// retryShimJob carries the surface-independent facts of one retry shim job:
+// a job that re-invokes the same reusable workflow when the attempt before it
+// failed. Both the orchestrate generator (writeRetryJob) and the promote
+// generator (the per-environment deploy chains and the single/prod deploy
+// jobs, #626) emit their shims through writeRetryShimJob so the gate, name,
+// needs:, uses: and secrets contract cannot drift between the surfaces.
+type retryShimJob struct {
+	// BaseJobID is the ladder's base job (deploy-web, deploy-web-to-staging).
+	BaseJobID string
+	// DisplayName is the base job's display name; the shim appends
+	// " - Retry <n>".
+	DisplayName string
+	// RetryNum is the attempt number, 1-based.
+	RetryNum int
+	// NeedsBefore carries needs: entries that precede the predecessor job:
+	// orchestrate threads "setup", promote threads "preflight" (the shims
+	// read preflight outputs, which GitHub only exposes to direct needs).
+	NeedsBefore []string
+	// Permissions and Secrets are the callback's, re-emitted on the shim so
+	// the re-invocation carries the same least-privilege scopes and secrets.
+	Permissions map[string]string
+	Secrets     *config.SecretsConfig
+	// Workflow is the uses: target: the same reusable workflow as the base.
+	Workflow string
+	// WriteWith emits the shim's with: block (surface-specific input wiring;
+	// the shim re-invokes the callback with the same inputs as the base).
+	WriteWith func(sb *strings.Builder) error
+	// Matrix, when non-nil, re-emits the strategy block so ${{ matrix.* }}
+	// references in the reusable workflow's inputs stay bound (orchestrate
+	// builds only; a promote fan-out has no matrix).
+	Matrix *config.MatrixConfig
+}
 
-	fmt.Fprintf(sb, "  %s:\n", retryJobName)
-	fmt.Fprintf(sb, "    name: %s - Retry %d\n", info.DisplayName, retryNum)
-	fmt.Fprintf(sb, "    needs: [setup, %s]\n", prevJobName)
+// writeRetryShimJob emits one retry shim job. It is the single copy of the
+// shim emission logic: the gate, the name shape, the needs: construction and
+// the uses:/with:/secrets ordering all live here.
+func writeRetryShimJob(sb *strings.Builder, shim retryShimJob) error {
+	retryJobID := fmt.Sprintf("%s-retry-%d", shim.BaseJobID, shim.RetryNum)
+	prevJobID := shim.BaseJobID
+	if shim.RetryNum > 1 {
+		prevJobID = fmt.Sprintf("%s-retry-%d", shim.BaseJobID, shim.RetryNum-1)
+	}
+	needs := make([]string, 0, len(shim.NeedsBefore)+1)
+	needs = append(needs, shim.NeedsBefore...)
+	needs = append(needs, prevJobID)
+
+	fmt.Fprintf(sb, "  %s:\n", retryJobID)
+	fmt.Fprintf(sb, "    name: %s - Retry %d\n", shim.DisplayName, shim.RetryNum)
+	fmt.Fprintf(sb, "    needs: [%s]\n", strings.Join(needs, ", "))
 	// The gate must carry a status-check function. GitHub applies an implicit
 	// needs-success requirement to any job whose if: has no status function, so a
 	// BARE "needs.<prev>.result == 'failure'" is skipped exactly when the
@@ -1736,7 +1775,7 @@ func (g *Generator) writeRetryJob(sb *strings.Builder, info CallbackInfo, workfl
 	// "!" is a YAML tag indicator and the "&&" trips the anchor parser, both of
 	// which actionlint and GitHub reject. The wrapper keeps the "!" inside the
 	// expression context where it is the boolean-negation operator.
-	fmt.Fprintf(sb, "    if: ${{ !cancelled() && needs.%s.result == 'failure' }}\n", prevJobName)
+	fmt.Fprintf(sb, "    if: ${{ !cancelled() && needs.%s.result == 'failure' }}\n", prevJobID)
 	// timeout-minutes is forbidden on a reusable-workflow caller job
 	// (jobs.<id>.uses): GitHub rejects the workflow at parse time. A retry shim
 	// re-invokes the reusable workflow via uses:, so no timeout is emitted here.
@@ -1747,20 +1786,38 @@ func (g *Generator) writeRetryJob(sb *strings.Builder, info CallbackInfo, workfl
 	// references in the reusable workflow's inputs remain bound. Without this,
 	// the retry job runs in a matrix-less context and GHA treats the expressions
 	// as unresolved empty strings.
-	if info.Matrix != nil && len(info.Matrix.Dimensions) > 0 {
-		writeStrategyBlock(sb, info.Matrix)
+	if shim.Matrix != nil && len(shim.Matrix.Dimensions) > 0 {
+		writeStrategyBlock(sb, shim.Matrix)
 	}
 
 	// The retry shim re-invokes the same reusable workflow, so it needs the same
 	// least-privilege job-level permissions: as the original callback.
-	writeCallbackPermissions(sb, "    ", info.Permissions)
+	writeCallbackPermissions(sb, "    ", shim.Permissions)
 
-	fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(workflow))
-	if err := g.writeWithInputs(sb, info); err != nil {
+	fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(shim.Workflow))
+	if err := shim.WriteWith(sb); err != nil {
 		return err
 	}
-	writeSecretsBlock(sb, info.Secrets)
+	writeSecretsBlock(sb, shim.Secrets)
 	return nil
+}
+
+// writeRetryJob emits retry <retryNum> for an orchestrate callback through the
+// shared writeRetryShimJob, threading the callback's own with: wiring.
+func (g *Generator) writeRetryJob(sb *strings.Builder, info CallbackInfo, workflow string, retryNum int) error {
+	return writeRetryShimJob(sb, retryShimJob{
+		BaseJobID:   info.JobID,
+		DisplayName: info.DisplayName,
+		RetryNum:    retryNum,
+		NeedsBefore: []string{"setup"},
+		Permissions: info.Permissions,
+		Secrets:     info.Secrets,
+		Workflow:    workflow,
+		WriteWith: func(sb *strings.Builder) error {
+			return g.writeWithInputs(sb, info)
+		},
+		Matrix: info.Matrix,
+	})
 }
 
 func (g *Generator) writeFinalizeJob(sb *strings.Builder, sorted []string) {

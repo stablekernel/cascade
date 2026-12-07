@@ -42,7 +42,9 @@ With `rollback_on_failure: true` (the default), a promotion is all-or-nothing. P
 
 Either way, finalize holds the environment's recorded pointer (`state.<env>.sha` and `state.<env>.version`) at its prior value when any in-scope deploy failed or was cancelled, so recorded state matches what the environment is actually running. The per-deployable rows for the deploys that did succeed are still recorded, so a re-run re-plans and retries only the failed deploy. The environment pointer advances only when every in-scope deploy succeeds.
 
-This is a different knob from `rollout.fail_fast` and `rollout.max_parallel` on a `deploys[].rollout` entry in the manifest. Those two control the GitHub Actions `strategy:` block on that one deploy's matrix job (whether one failed matrix leg cancels the rest, and how many legs run in parallel); `rollback_on_failure` controls what promote does across deploys after a failure. See [the deploy strategy block](/cascade/reference/generated-workflows/#the-deploy-strategy-block) for the manifest-to-YAML mapping. Everything else under `rollout` (`type`, `canary`, `blue_green`) is reserved and has no effect on generated output.
+This is a different knob from `rollout.fail_fast` and `rollout.max_parallel` on a `deploys[].rollout` entry in the manifest. Those two control the GitHub Actions `strategy:` block on that one deploy's matrix job (whether one failed matrix leg cancels the rest, and how many legs run in parallel); `rollback_on_failure` controls what promote does across deploys after a failure. A deploy that declares `retries` has no matrix job to tune: it fans out to one job per environment instead, so `fail_fast` and `max_parallel` do not apply to it. See [the deploy strategy block](/cascade/reference/generated-workflows/#the-deploy-strategy-block) for the manifest-to-YAML mapping. Everything else under `rollout` (`type`, `canary`, `blue_green`) is reserved and has no effect on generated output.
+
+A deploy that declares `retries` is retried per environment inside the same run: each per-environment job carries its own retry ladder, and a ladder that rescues an environment does not fire the rollback — only an exhausted ladder does. Finalize still holds the environment pointer when any ladder is exhausted.
 
 ## Selective deploys
 
@@ -64,7 +66,7 @@ For the release stage, version is the latest semver tag auto-incremented from co
 ## What to watch
 
 - **Preflight** fails fast on a bad source/target pair, a non-ancestor SHA, or the breaking-change gate; the run log names which one.
-- **Deploy jobs** run as a matrix; check each deployable's own job for its callback's output, not just the aggregate status.
+- **Deploy jobs** run as a matrix (or, when the deploy declares `retries`, as one job per environment, each with its own retry ladder); check each deployable's own job for its callback's output, not just the aggregate status.
 - **Rollback jobs** only appear when `rollback_on_failure: true` and a deploy actually failed; their presence in the run means something needed reverting.
 - **Finalize** is where state, changelog, and release actually get written. A promotion that finishes deploy but fails finalize has redeployed without updating recorded state; rerun finalize rather than the whole promotion.
 

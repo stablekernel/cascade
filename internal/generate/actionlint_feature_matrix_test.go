@@ -479,6 +479,34 @@ deploys:
 			stubs: contractStubs(),
 		},
 		{
+			// #626: a deploy with declared inputs and retries replaces the
+			// promote matrix with one job per promotion target (every declared
+			// environment except the first), each with its own retry chain. This
+			// case proves real GitHub would accept the fan-out at parse: the
+			// contains() gates on preflight's deploy_<name>_envs output, the
+			// fromJSON(needs.preflight.outputs.deploy_<name>_inputs_<env>) with:
+			// reads, the shims chained on their predecessor, and the needs:/if:
+			// agreement across the rollback and finalize jobs that read every
+			// chain's result for the aggregate DEPLOY_RESULT and rollback gates.
+			name: "promote_per_env_retries",
+			manifest: wrap(`trunk_branch: main
+environments: [dev, staging, prod]
+deploys:
+  - name: cdk
+    workflow: deploy.yaml
+    triggers: ["cdk/**"]
+    retries: 2
+    inputs:
+      cluster: dev-cluster
+    env_inputs:
+      prod:
+        cluster: prod-cluster
+`),
+			stubs: map[string]string{
+				"deploy.yaml": callbackStub("environment", "sha", "dry_run", "cluster"),
+			},
+		},
+		{
 			name: "cancel_in_progress_true",
 			manifest: wrap(buildDeploy + `concurrency:
   group: orchestrate-${{ github.ref }}

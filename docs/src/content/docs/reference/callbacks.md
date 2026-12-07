@@ -529,7 +529,7 @@ Callback failures are handled by the `on_failure` policy:
 
 With `retries: N`, a failed callback is retried up to N times before it counts as a final failure. Each retry is a separate job that re-invokes the same reusable workflow, and the chain stops at the first attempt that succeeds. A callback that fails and is then rescued by a retry counts as a success: the run stays green and the deploy is recorded in state.
 
-`run_policy`, `on_failure`, and `retries` apply to trunk runs (`orchestrate.yaml`). They are not emitted into `promote.yaml`; see [Policy fields](/reference/manifest/#policy-fields).
+`run_policy` and `on_failure` apply to trunk runs (`orchestrate.yaml`) only; see [Policy fields](/reference/manifest/#policy-fields) for why a promotion has nothing to bind them to. `retries` applies to trunk runs and promotions alike: in a promotion, a deploy with declared inputs fans out to one job per environment so each retry is scoped to the one environment whose attempt failed.
 
 ## Migrating from inline `run:`/`shell:` callbacks
 
