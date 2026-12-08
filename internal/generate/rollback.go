@@ -402,8 +402,9 @@ func (g *RollbackGenerator) notDryRunExpr() string {
 // writeDeployJobs emits one deploy job per configured deploy, re-running the same
 // callback the promote workflow uses but sourced from the resolved rollback
 // target SHA. Each deploy is a reusable (uses:) workflow call that threads the
-// resolved env and SHA via the with: input. With no environments configured, no
-// deploy jobs emit.
+// resolved env and SHA via the with: input, each gated on the callee's
+// declared workflow_call inputs (writeRollbackDeployWith, #706). With no
+// environments configured, no deploy jobs emit.
 func (g *RollbackGenerator) writeDeployJobs(sb *strings.Builder) {
 	if len(g.config.Environments) == 0 {
 		return
@@ -420,10 +421,49 @@ func (g *RollbackGenerator) writeDeployJobs(sb *strings.Builder) {
 		// must be declared inside the reusable workflow's own job.
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		sb.WriteString("    with:\n")
-		sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
-		sb.WriteString("      sha: ${{ needs.preflight.outputs.target_sha }}\n")
+		g.writeRollbackDeployWith(sb, d)
 		writeSecretsBlock(sb, d.Secrets)
+	}
+}
+
+// writeRollbackDeployWith emits the with: block a rollback deploy job threads
+// into its deploy callback: the callback-contract environment and sha inputs,
+// each gated on the callee's declared workflow_call inputs through the shared
+// declaredCallbackInputs helper (#706) - the same rule the hotfix deploy and
+// rollback lanes (#696) and the promote rollback jobs (#705) follow, with the
+// standard cross-repo contract (environment/sha/dry_run) as the fallback for a
+// callee whose workflow cannot be read locally. GitHub rejects a
+// reusable-workflow call that passes an input the callee does not declare, so
+// a local callee declaring no contract inputs gets no with: block rather than
+// a call that fails at parse.
+//
+// dry_run threads the same null-safe passthrough the hotfix rollback lanes
+// use whenever the callee declares it (#706): the deploy jobs are gated on
+// not-dry-run (rollbackDeployGuard), so the passthrough renders a real false
+// whenever a job actually runs - which keeps a declaring callee's required
+// dry_run satisfied on the rollback call too. The plain github.event.inputs
+// read (not the guard's client_payload coalescing) is correct here: on the
+// repository_dispatch trigger the coalesced dry_run signal skips the deploy
+// job entirely, so the only values the passthrough can carry to a running job
+// are real falses.
+func (g *RollbackGenerator) writeRollbackDeployWith(sb *strings.Builder, d config.DeployConfig) {
+	declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")
+	}
+	if declared["sha"] {
+		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.target_sha }}")
+	}
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 

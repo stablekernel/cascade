@@ -30,16 +30,15 @@ type DependencyGraph struct {
 
 // CallbackInfo holds information about a callback
 type CallbackInfo struct {
-	Name           string // Original name from config (e.g., "app")
-	JobID          string // Prefixed job ID (e.g., "build-app")
-	DisplayName    string // Display name (e.g., "Build (app)")
-	Type           string // "build" or "deploy" or "validate"
-	Workflow       string
-	RunPolicy      string
-	OnFailure      string
-	Retries        int
-	Matrix         *config.MatrixConfig // Build fan-out; nil for deploys and validate
-	SupportsDryRun bool                 // When true, dry-run promotes invoke the callback with dry_run: true instead of skipping it
+	Name        string // Original name from config (e.g., "app")
+	JobID       string // Prefixed job ID (e.g., "build-app")
+	DisplayName string // Display name (e.g., "Build (app)")
+	Type        string // "build" or "deploy" or "validate"
+	Workflow    string
+	RunPolicy   string
+	OnFailure   string
+	Retries     int
+	Matrix      *config.MatrixConfig // Build fan-out; nil for deploys and validate
 
 	// Per-callback job attributes carried from config. GHA forbids
 	// runs-on/concurrency/timeout-minutes on a reusable-workflow uses: caller
@@ -94,7 +93,6 @@ func BuildDependencyGraph(cfg *config.TrunkConfig) *DependencyGraph {
 			RunsOn:         cfg.Validate.RunsOn,
 			Permissions:    cfg.Validate.Permissions,
 			Concurrency:    cfg.Validate.Concurrency,
-			SupportsDryRun: cfg.Validate.DryRunSupported(),
 			Secrets:        cfg.Validate.Secrets,
 		}
 		g.Edges[jobID] = nil
@@ -163,7 +161,6 @@ func BuildDependencyGraph(cfg *config.TrunkConfig) *DependencyGraph {
 			Permissions:         d.Permissions,
 			Concurrency:         d.Concurrency,
 			PassthroughArtifact: d.PassthroughArtifact,
-			SupportsDryRun:      d.SupportsDryRun,
 			Secrets:             d.Secrets,
 		}
 		g.Order = append(g.Order, jobID)

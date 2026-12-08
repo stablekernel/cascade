@@ -108,15 +108,18 @@ on:
 
 // TestPromoteVarsExpressionPassthrough verifies a vars.* input is emitted
 // verbatim in the promote deploy job with: block and is NOT trapped as a dead
-// literal inside the matrix JSON.
+// literal inside the matrix JSON. The callee declares every wired input: the
+// operator-input emission is gated on the callee's declared workflow_call
+// inputs (#706), so an undeclaring callee would drop them.
 func TestPromoteVarsExpressionPassthrough(t *testing.T) {
+	dir := writeHotfixDeployStub(t, "environment", "sha", "bucket", "region")
 	cfg := &config.TrunkConfig{
 		TrunkBranch:  "main",
 		Environments: config.EnvNames("dev", "prod"),
 		Deploys: []config.DeployConfig{
 			{
 				Name:     "app",
-				Workflow: ".github/workflows/deploy-app.yaml",
+				Workflow: ".github/workflows/deploy.yaml",
 				Inputs: map[string]interface{}{
 					"environment": "${{ matrix.environment }}",
 					"bucket":      "${{ vars.DEPLOY_BUCKET }}",
@@ -126,7 +129,7 @@ func TestPromoteVarsExpressionPassthrough(t *testing.T) {
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, dir)
 	result, err := gen.Generate()
 	require.NoError(t, err)
 
@@ -174,15 +177,18 @@ func TestPromoteStateReferenceResolves(t *testing.T) {
 }
 
 // TestPromoteLiteralInputsUnchanged guards that plain literal inputs keep their
-// existing matrix-routed behavior.
+// existing matrix-routed behavior. The callee declares the wired input, since
+// the operator-input emission is gated on the callee's declared workflow_call
+// inputs (#706).
 func TestPromoteLiteralInputsUnchanged(t *testing.T) {
+	dir := writeHotfixDeployStub(t, "cluster")
 	cfg := &config.TrunkConfig{
 		TrunkBranch:  "main",
 		Environments: config.EnvNames("dev", "prod"),
 		Deploys: []config.DeployConfig{
 			{
 				Name:     "app",
-				Workflow: ".github/workflows/deploy-app.yaml",
+				Workflow: ".github/workflows/deploy.yaml",
 				Inputs: map[string]interface{}{
 					"cluster": "dev-eks",
 				},
@@ -193,7 +199,7 @@ func TestPromoteLiteralInputsUnchanged(t *testing.T) {
 		},
 	}
 
-	gen := NewPromoteGenerator(cfg, "")
+	gen := NewPromoteGenerator(cfg, dir)
 	result, err := gen.Generate()
 	require.NoError(t, err)
 

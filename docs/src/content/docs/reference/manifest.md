@@ -345,7 +345,7 @@ ci:
 | Field | Status | Type | Default | Description |
 |-------|--------|------|---------|-------------|
 | `workflow` | emitted | string | - | Path to the validation workflow. |
-| `supports_dry_run` | emitted | bool | false | Whether the callback handles the `dry_run` input. |
+| `supports_dry_run` | emitted | bool | false | Whether the validate callback emulates dry runs. Currently advisory: the `dry_run` input is passed whenever the callback declares it (see the [callback contract](/cascade/reference/callbacks/)), the validate job always runs when defined, and orchestrate applies no dry-run skip to it, so this field does not change generated output. |
 | `triggers` | emitted | list | - | File patterns that trigger validation. |
 | `inputs` | emitted | map | {} | Static inputs passed to the workflow. |
 | `env_inputs` | emitted | map | {} | Per-environment input overrides. |
@@ -490,7 +490,7 @@ ci:
 | `triggers` | emitted | list | No | Glob patterns that trigger this deploy. |
 | `depends_on` | emitted | list | No | Other callbacks to wait for. |
 | `optional_depends_on` | emitted (ordering) | list | No | Soft dependency, as for builds. |
-| `supports_dry_run` | emitted | bool | No | Whether the callback emulates dry runs. Orchestrate invokes a `supports_dry_run` callback (instead of skipping it) during a dry run and passes it the `dry_run` input; promote keeps the deploy job running during a dry-run promote and passes `dry_run` when the callback declares it (see the [callback contract](/cascade/reference/callbacks/)). |
+| `supports_dry_run` | emitted | bool | No | Whether the callback emulates dry runs. Promote keeps the deploy job running during a dry-run promote instead of skipping it when this is set; the `dry_run` input itself is passed whenever the callback declares it, on every caller (see the [callback contract](/cascade/reference/callbacks/)). Orchestrate has no generator-side dry-run skip for a callback, so this field does not change the orchestrate call. |
 | `inputs` | emitted | map | No | Static inputs. |
 | `env_inputs` | emitted | map | No | Per-environment overrides. |
 | `permissions` | emitted | map | No | Job-level `permissions:` for the caller job. See [Permissions](#permissions). |

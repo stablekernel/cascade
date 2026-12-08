@@ -14,9 +14,15 @@ import (
 // PromoteGenerator handles promote workflow generation
 type PromoteGenerator struct {
 	installModeHolder
-	config         *config.TrunkConfig
-	baseDir        string
-	inputs         map[string][]string // deploy name -> input names
+	config  *config.TrunkConfig
+	baseDir string
+	// requiredInputs maps a local deploy name to the workflow_call inputs its
+	// callee marks required (required: true, no default), discovered at
+	// generation start so validateRequiredInputs can refuse shapes whose
+	// rollback calls GitHub would reject at dispatch. The declared-input
+	// lookups the with: blocks use go through the shared declaredCallbackInputs
+	// helper instead, which also carries the cross-repo contract fallback a
+	// name-keyed local parse cannot express (#706).
 	requiredInputs map[string][]string // deploy name -> required input names
 	// state is the manifest state block, used to resolve cascade-owned
 	// ${{ state.<env>.<field> }} references in deploy inputs at generation
@@ -68,7 +74,6 @@ func NewPromoteGenerator(cfg *config.TrunkConfig, baseDir string, opts ...Promot
 	g := &PromoteGenerator{
 		config:         cfg,
 		baseDir:        baseDir,
-		inputs:         make(map[string][]string),
 		requiredInputs: make(map[string][]string),
 	}
 	for _, opt := range opts {
@@ -131,7 +136,7 @@ func (g *PromoteGenerator) writeComponentFlag(sb *strings.Builder, indent string
 // Generate creates the promote workflow content
 func (g *PromoteGenerator) Generate() (string, error) {
 	// Discover inputs and required inputs for deploy workflows
-	if err := g.discoverDeployInputs(); err != nil {
+	if err := g.discoverDeployRequiredInputs(); err != nil {
 		return "", err
 	}
 
@@ -152,13 +157,19 @@ func (g *PromoteGenerator) Generate() (string, error) {
 	return sb.String(), nil
 }
 
-// discoverDeployInputs parses deploy workflow files to discover their inputs
-func (g *PromoteGenerator) discoverDeployInputs() error {
+// discoverDeployRequiredInputs parses the local deploy workflow files to
+// discover the workflow_call inputs each callee marks required (required: true
+// with no default), for validateRequiredInputs. The declared-input lookups the
+// with: blocks use go through the shared declaredCallbackInputs helper instead
+// (#706), which resolves the same normalized location, carries the cross-repo
+// contract fallback, and treats an unreadable local callee as declaring
+// nothing; this pass exists only for the required-input refusal.
+func (g *PromoteGenerator) discoverDeployRequiredInputs() error {
 	for _, d := range g.config.Deploys {
 		// Cross-repo callbacks reference a reusable workflow in another
 		// repository (org/repo/.github/workflows/file.yaml@ref); there is no
-		// local file to parse, and external deploys thread environment/sha
-		// directly rather than through declared-input detection.
+		// local file to parse, and requiredDeployInputs skips them the same
+		// way.
 		if config.IsExternalWorkflow(d.Workflow) {
 			continue
 		}
@@ -166,19 +177,13 @@ func (g *PromoteGenerator) discoverDeployInputs() error {
 		// (deploy.yaml) resolves to .github/workflows/deploy.yaml, matching the
 		// emitted uses: reference and the orchestrate generator. Reading the raw
 		// d.Workflow silently missed a canonically-located file, which dropped
-		// declared-input detection (for example the sha a matrix deploy threads).
+		// required-input discovery.
 		workflowPath := filepath.Join(g.baseDir, normalizeWorkflowPath(d.Workflow))
 		data, err := os.ReadFile(workflowPath)
 		if err != nil {
 			// Skip if workflow doesn't exist yet
 			continue
 		}
-
-		inputs, err := ParseWorkflowInputs(data)
-		if err != nil {
-			return fmt.Errorf("failed to parse inputs from %s: %w", d.Workflow, err)
-		}
-		g.inputs[d.Name] = inputs
 
 		requiredInputs, err := ParseWorkflowRequiredInputs(data)
 		if err != nil {
@@ -307,11 +312,13 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 
 		// The dry_run passthrough threads github.event.inputs.dry_run, not a
 		// preflight output, so it is counted separately: it is providable
-		// exactly when the callee declares the input, which is when the deploy
-		// jobs emit the passthrough (#698). This mirrors the orchestrate
-		// generator's validation/emission agreement for dry_run (#684), so a
-		// required dry_run on a declaring callee passes instead of being
-		// rejected as unprovidable while the emitted with: block satisfies it.
+		// exactly when the callee declares the input, which is when every
+		// promote lane - the deploy jobs and the rollback jobs alike, the
+		// latter since #706 - emits the passthrough. This mirrors the
+		// orchestrate generator's validation/emission agreement for dry_run
+		// (#684), so a required dry_run on a declaring callee passes instead
+		// of being rejected as unprovidable while the emitted with: blocks
+		// satisfy it.
 		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 
 		// The contract names are available on every lane; the manifest
@@ -376,12 +383,12 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		}
 	}
 
-	// External-block deploys get rollback jobs too, but discoverDeployInputs
-	// parses only config.Deploys, so their callees' required inputs are read
-	// here. A cross-repo callee cannot be read locally; the standard contract
-	// it is assumed to declare (environment/sha/dry_run) carries no image
-	// input, so there is nothing to refuse and the contract pair threads
-	// exactly as before.
+	// External-block deploys get rollback jobs too, but
+	// discoverDeployRequiredInputs parses only config.Deploys, so their
+	// callees' required inputs are read here. A cross-repo callee cannot be
+	// read locally; the standard contract it is assumed to declare
+	// (environment/sha/dry_run) carries no image input, so there is nothing to
+	// refuse and the contract pair threads exactly as before.
 	if rollbackEmitted {
 		for _, ext := range g.config.External {
 			for _, d := range ext.Deploys {
@@ -453,22 +460,12 @@ func (g *PromoteGenerator) requiredDeployInputs(workflow string) []string {
 	return required
 }
 
-// deployHasInput checks if a deploy workflow accepts a specific input
-func (g *PromoteGenerator) deployHasInput(deployName, inputName string) bool {
-	for _, input := range g.inputs[deployName] {
-		if input == inputName {
-			return true
-		}
-	}
-	return false
-}
-
 // declaredDeployInputs returns the workflow_call inputs a deploy callback
 // declares, delegating to the shared declaredCallbackInputs helper the hotfix
 // lanes use (#696): a local callee is parsed from disk, and a cross-repo callee
 // falls back to the standard callback contract (environment/sha/dry_run plus
-// operator-declared inputs) because its workflow cannot be read locally. The
-// promote rollback jobs and the dry_run pass-through gate on this set (#698),
+// operator-declared inputs) because its workflow cannot be read locally. Every
+// promote deploy and rollback with: block gates on this set (#698, #706),
 // following the same declared-inputs rule as the hotfix lanes.
 func (g *PromoteGenerator) declaredDeployInputs(workflow string, operatorInputs map[string]interface{}) map[string]bool {
 	return declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, workflow, operatorInputs)
@@ -1296,19 +1293,19 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 			fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
 			sb.WriteString("    with:\n")
 
-			// Thread the per-promotion environment and (when the callback
-			// declares it) sha from the matrix entry. Orchestrate auto-passes
-			// both to the same callback; without them here a promote deploys to
-			// an empty environment while the job name (Deploy X (${{
-			// matrix.environment }})) references a key the matrix would not carry.
-			// environment mirrors orchestrate's contract that every deploy
-			// callback accepts it; sha is gated on declaration. Skip either when
-			// the manifest already wires it as an explicit input, so the with:
-			// block never emits a duplicate mapping key.
-			if _, ok := d.Inputs["environment"]; !ok {
+			// Thread the per-promotion environment and sha from the matrix
+			// entry, each gated on the callee's declared workflow_call inputs
+			// (#706, the same rule every deploy lane follows; previously
+			// environment was auto-passed whenever the manifest did not wire
+			// it, and sha was keyed on the local parse that never saw a
+			// cross-repo callee, so a cross-repo matrix deploy silently lost
+			// sha). Skip either when the manifest already wires it as an
+			// explicit input, so the with: block never emits a duplicate
+			// mapping key.
+			if _, ok := d.Inputs["environment"]; !ok && declared["environment"] {
 				sb.WriteString("      environment: ${{ matrix.environment }}\n")
 			}
-			if _, ok := d.Inputs["sha"]; !ok && g.deployHasInput(d.Name, "sha") {
+			if _, ok := d.Inputs["sha"]; !ok && declared["sha"] {
 				sb.WriteString("      sha: ${{ matrix.sha }}\n")
 			}
 
@@ -1322,22 +1319,32 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 				sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 			}
 
-			// Passthrough-expression inputs (e.g. ${{ vars.X }}) are excluded
-			// from the matrix JSON and emitted verbatim so GitHub Actions
-			// evaluates them at run time.
+			// Operator-wired manifest inputs are gated on the callee's
+			// declared workflow_call inputs (#706), the way orchestrate's
+			// renderOperatorInputs gates them: GitHub rejects a
+			// reusable-workflow call that passes an input the callee does not
+			// declare. Passthrough expressions are excluded from the matrix
+			// JSON and emitted verbatim for GitHub Actions to evaluate at run
+			// time; an undeclared one is dropped with the rest.
 			passthrough := passthroughInputNames(&d)
 			passSet := make(map[string]struct{}, len(passthrough))
 			for _, name := range passthrough {
 				passSet[name] = struct{}{}
+				if !declared[name] {
+					continue
+				}
 				fmt.Fprintf(sb, "      %s: %s\n", name, passthroughInputValue(&d, name))
 			}
 
 			// Remaining inputs (literals, matrix.* placeholders, resolved
-			// state.* refs) come from the per-promotion matrix entry. Sorted
-			// for deterministic output.
+			// state.* refs) come from the per-promotion matrix entry, under
+			// the same declared-inputs gate. Sorted for deterministic output.
 			matrixNames := make([]string, 0, len(d.Inputs))
 			for inputName := range d.Inputs {
 				if _, ok := passSet[inputName]; ok {
+					continue
+				}
+				if !declared[inputName] {
 					continue
 				}
 				matrixNames = append(matrixNames, inputName)
@@ -1422,42 +1429,69 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 
 // writeSingleDeployWith emits the with: block of the single (no declared
 // inputs) deploy job: preflight's target environment and source sha, plus the
-// optional image inputs. The dry_run passthrough is gated on the callee's
-// declared workflow_call inputs (#705), the same rule every deploy lane
-// follows. Extracted so the job and its retry shims share one emission.
+// optional image inputs. Every input is gated on the callee's declared
+// workflow_call inputs through the shared declaredCallbackInputs helper
+// (#706) - the same rule the promote rollback jobs (#705) and the hotfix
+// lanes (#696) follow, with the standard cross-repo contract
+// (environment/sha/dry_run) as the fallback for a callee whose workflow
+// cannot be read locally. GitHub rejects a reusable-workflow call that passes
+// an input the callee does not declare, so a local callee declaring none of
+// the contract inputs gets no with: block, and one that declares only some of
+// them receives those alone. Extracted so the job and its retry shims share
+// one emission.
 func (g *PromoteGenerator) writeSingleDeployWith(sb *strings.Builder, d *config.DeployConfig) {
-	sb.WriteString("    with:\n")
-	sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
-	sb.WriteString("      sha: ${{ needs.preflight.outputs.source_sha }}\n")
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")
+	}
+	if declared["sha"] {
+		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.source_sha }}")
+	}
 	// Pass image_tag if the deploy workflow accepts it
-	if g.deployHasInput(d.Name, "image_tag") {
-		sb.WriteString("      image_tag: ${{ needs.preflight.outputs.source_image_tag }}\n")
+	if declared["image_tag"] {
+		withLines = append(withLines, "      image_tag: ${{ needs.preflight.outputs.source_image_tag }}")
 	}
 	// Additively pass image_digest (the immutable artifact id) when the
 	// deploy workflow declares it. This is gated independently of image_tag
 	// so deploys that only want the digest, only the tag, or both all work.
-	if g.deployHasInput(d.Name, "image_digest") {
-		sb.WriteString("      image_digest: ${{ needs.preflight.outputs.source_image_digest }}\n")
+	if declared["image_digest"] {
+		withLines = append(withLines, "      image_digest: ${{ needs.preflight.outputs.source_image_digest }}")
 	}
 	// When the callback declares the dry_run input, forward the dispatch
 	// input so it can emulate internally. A cross-repo callee is assumed
 	// to declare it (the standard contract).
-	if g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
-		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 
 // writeProdDeployWith emits the with: block of the prod deployment job, with
-// the dry_run passthrough gated on the callee's declared workflow_call inputs
-// (#705) like every deploy lane. Extracted so the job and its retry shims
-// share one emission.
+// every input gated on the callee's declared workflow_call inputs through the
+// shared declaredCallbackInputs helper (#706) - the same rule the single
+// deploy job, the promote rollback jobs (#705), and the hotfix lanes (#696)
+// follow, with the standard cross-repo contract as the fallback for a callee
+// whose workflow cannot be read locally. Extracted so the job and its retry
+// shims share one emission.
 func (g *PromoteGenerator) writeProdDeployWith(sb *strings.Builder, d *config.DeployConfig, finalEnv string) {
-	sb.WriteString("    with:\n")
-	fmt.Fprintf(sb, "      environment: %s\n", finalEnv)
-	sb.WriteString("      sha: ${{ needs.preflight.outputs.prod_sha }}\n")
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, fmt.Sprintf("      environment: %s", finalEnv))
+	}
+	if declared["sha"] {
+		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.prod_sha }}")
+	}
 	// Pass image_tag if the deploy workflow accepts it
-	if g.deployHasInput(d.Name, "image_tag") {
-		sb.WriteString("      image_tag: ${{ needs.preflight.outputs.prod_version }}\n")
+	if declared["image_tag"] {
+		withLines = append(withLines, "      image_tag: ${{ needs.preflight.outputs.prod_version }}")
 	}
 	// image_digest is intentionally not threaded on the prod path: there is no
 	// prod_image_digest preflight output today, so prod-path digest pinning is
@@ -1465,8 +1499,15 @@ func (g *PromoteGenerator) writeProdDeployWith(sb *strings.Builder, d *config.De
 	// When the callback declares the dry_run input, forward the dispatch
 	// input so it can emulate internally. A cross-repo callee is assumed
 	// to declare it (the standard contract).
-	if g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
-		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 
@@ -1547,21 +1588,25 @@ func (g *PromoteGenerator) writePerEnvDeployJobs(sb *strings.Builder, d *config.
 }
 
 // writePerEnvWithInputs emits the with: block of one per-environment deploy
-// job. It mirrors the matrix job's contract exactly — the environment and
-// (when the callback declares it) the sha from the promotion entry,
-// passthrough expressions verbatim, every other declared input resolved at
-// promotion time — but reads each value from the per-environment
-// resolved-input JSON preflight emitted instead of a matrix context.
+// job. It mirrors the matrix job's contract exactly — the environment and sha
+// from the promotion entry, each gated on the callee's declared workflow_call
+// inputs (#706, the same rule every deploy lane follows), passthrough
+// expressions verbatim, every other declared input resolved at promotion
+// time — but reads each value from the per-environment resolved-input JSON
+// preflight emitted instead of a matrix context.
 func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.DeployConfig, outputName, env, envKey string) {
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
 	sb.WriteString("    with:\n")
 	// The job stands for exactly this environment, which the gate already
-	// proved is in the promotion, so the environment input is the literal.
-	// Skip when the manifest wires environment explicitly so the with: block
-	// never emits a duplicate mapping key (the input loop below covers it).
-	if _, ok := d.Inputs["environment"]; !ok {
+	// proved is in the promotion, so the environment input is the literal -
+	// but only for a callee that declares it, so the with: block never passes
+	// an input GitHub would reject at parse (#706). Skip when the manifest
+	// wires environment explicitly so the block never emits a duplicate
+	// mapping key (the input loop below covers it).
+	if _, ok := d.Inputs["environment"]; !ok && declared["environment"] {
 		fmt.Fprintf(sb, "      environment: %s\n", env)
 	}
-	if _, ok := d.Inputs["sha"]; !ok && g.deployHasInput(d.Name, "sha") {
+	if _, ok := d.Inputs["sha"]; !ok && declared["sha"] {
 		fmt.Fprintf(sb, "      sha: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).sha }}\n", outputName, envKey)
 	}
 	// When the callback declares the dry_run input, forward the dispatch
@@ -1570,23 +1615,32 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	// dry_run as an explicit input, so the with: block never emits a duplicate
 	// mapping key (the input loop below threads it from the per-environment
 	// JSON, the fan-out's counterpart of the matrix entry).
-	if _, ok := d.Inputs["dry_run"]; !ok && g.declaredDeployInputs(d.Workflow, d.Inputs)["dry_run"] {
+	if _, ok := d.Inputs["dry_run"]; !ok && declared["dry_run"] {
 		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
 	}
 	// Passthrough-expression inputs (e.g. ${{ vars.X }}) survive verbatim, as
-	// on the matrix path.
+	// on the matrix path - and, like every operator-wired input on both paths,
+	// only for a callee that declares them (#706, the same gate orchestrate's
+	// renderOperatorInputs applies). An undeclared passthrough is dropped
+	// rather than passed as an input GitHub would reject at parse.
 	passthrough := passthroughInputNames(d)
 	passSet := make(map[string]struct{}, len(passthrough))
 	for _, name := range passthrough {
 		passSet[name] = struct{}{}
+		if !declared[name] {
+			continue
+		}
 		fmt.Fprintf(sb, "      %s: %s\n", name, passthroughInputValue(d, name))
 	}
 	// Remaining inputs (literals, resolved state.* refs, and the values the
-	// matrix path keyed on matrix.*) read from the per-environment JSON.
-	// Sorted for deterministic output.
+	// matrix path keyed on matrix.*) read from the per-environment JSON,
+	// under the same declared-inputs gate. Sorted for deterministic output.
 	inputNames := make([]string, 0, len(d.Inputs))
 	for inputName := range d.Inputs {
 		if _, ok := passSet[inputName]; ok {
+			continue
+		}
+		if !declared[inputName] {
 			continue
 		}
 		inputNames = append(inputNames, inputName)
@@ -1598,14 +1652,48 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	}
 }
 
+// writeExternalDeployJobs emits the deploy jobs for external-block deploys:
+// the standard job (deploy-<name>) and the prod job (deploy-<name>-prod). An
+// external-block deploy may reference a cross-repo workflow (the satellite's
+// own, org/repo/.github/workflows/file.yaml@ref) or a workflow that lives in
+// the primary repo (.github/...); the with: blocks gate the contract
+// environment, sha, and dry_run inputs on the callee's declared workflow_call
+// inputs through the shared declaredCallbackInputs helper (#706) - the same
+// rule every deploy lane follows - so a local-workflow external deploy
+// receives only the inputs it declares, while a cross-repo callee (unreadable
+// locally) falls back to the standard contract (environment/sha/dry_run) and
+// keeps receiving the pair exactly as before, plus the dry_run passthrough.
+// The external deploy jobs carry no image inputs.
+//
+// The dry_run passthrough is the same null-safe line the rollback lanes
+// thread (#706): these jobs' if: guards always skip dry runs, so the line
+// renders a real false whenever one actually runs, which keeps a callee that
+// declares dry_run required satisfied on the deploy, prod, and rollback calls
+// alike.
 func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv string) {
 	// Skip if no external deploys configured
 	if len(g.config.External) == 0 {
 		return
 	}
 
+	writeWith := func(withLines []string) {
+		if len(withLines) == 0 {
+			return
+		}
+		sb.WriteString("    with:\n")
+		for _, line := range withLines {
+			sb.WriteString(line + "\n")
+		}
+	}
+
 	for _, ext := range g.config.External {
 		for _, d := range ext.Deploys {
+			// An external-block deploy carries no manifest inputs, so the
+			// declared set is the callee's own workflow_call inputs (parsed
+			// locally for a .github/ path, the standard contract for a
+			// cross-repo path).
+			declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil)
+
 			// Standard external deploy job
 			fmt.Fprintf(sb, "  deploy-%s:\n", d.Name)
 			fmt.Fprintf(sb, "    name: Deploy %s (external)\n", d.Name)
@@ -1613,11 +1701,19 @@ func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv
 			fmt.Fprintf(sb, "    if: ${{ github.event.inputs.dry_run != 'true' && contains(fromJSON(needs.preflight.outputs.external_deploys_to_run), '%s') }}\n", d.Name)
 			writeCallbackPermissions(sb, "    ", d.Permissions)
 			fmt.Fprintf(sb, "    uses: %s\n", g.resolveExternalWorkflow(ext, d.Workflow))
-			sb.WriteString("    with:\n")
-			sb.WriteString("      environment: ${{ needs.preflight.outputs.target_env }}\n")
+			var withLines []string
+			if declared["environment"] {
+				withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")
+			}
 			// For external deploys, we pass the external deploy's SHA from state
 			// The workflow will receive this via inputs
-			sb.WriteString("      sha: ${{ needs.preflight.outputs.source_sha }}\n")
+			if declared["sha"] {
+				withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.source_sha }}")
+			}
+			if declared["dry_run"] {
+				withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+			}
+			writeWith(withLines)
 			writeSecretsBlock(sb, d.Secrets)
 
 			// Prod deploy job for cascade mode
@@ -1627,9 +1723,17 @@ func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv
 			sb.WriteString("    if: ${{ github.event.inputs.dry_run != 'true' && needs.preflight.outputs.has_prod_deployment == 'true' }}\n")
 			writeCallbackPermissions(sb, "    ", d.Permissions)
 			fmt.Fprintf(sb, "    uses: %s\n", g.resolveExternalWorkflow(ext, d.Workflow))
-			sb.WriteString("    with:\n")
-			fmt.Fprintf(sb, "      environment: %s\n", finalEnv)
-			sb.WriteString("      sha: ${{ needs.preflight.outputs.prod_sha }}\n")
+			var prodLines []string
+			if declared["environment"] {
+				prodLines = append(prodLines, fmt.Sprintf("      environment: %s", finalEnv))
+			}
+			if declared["sha"] {
+				prodLines = append(prodLines, "      sha: ${{ needs.preflight.outputs.prod_sha }}")
+			}
+			if declared["dry_run"] {
+				prodLines = append(prodLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+			}
+			writeWith(prodLines)
 			writeSecretsBlock(sb, d.Secrets)
 		}
 	}
@@ -1777,6 +1881,15 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 // would therefore get a rollback call GitHub rejects for the missing required
 // input, so validateRequiredInputs refuses that shape at generate time (#698;
 // #664 tracks giving rollback a real image-tag source).
+//
+// dry_run threads the same null-safe passthrough the deploy jobs use whenever
+// the callee declares it (#706): a rollback that fires during a dry-run promote
+// (a supports_dry_run deploy failing its emulation) re-invokes the callback in
+// emulation too, and a rollback on a real promote passes a real false. This is
+// what backs validateRequiredInputs' dry_run exemption on the rollback lane -
+// previously the exemption counted only the deploy jobs' passthrough, so a
+// callee declaring dry_run required passed generation and then failed the
+// rollback call's dispatch for the missing input.
 func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}) {
 	declared := g.declaredDeployInputs(workflow, operatorInputs)
 	var withLines []string
@@ -1785,6 +1898,9 @@ func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow strin
 	}
 	if declared["sha"] {
 		withLines = append(withLines, "      sha: ${{ needs.preflight.outputs.rollback_sha }}")
+	}
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 	if len(withLines) == 0 {
 		return

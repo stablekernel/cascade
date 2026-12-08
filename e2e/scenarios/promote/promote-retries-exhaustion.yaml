@@ -69,82 +69,93 @@ config:
         prod:
           message: "deploying via promote to prod"
 
+# Both deploy callbacks are staged via setup_workflows rather than a step's
+# commit.files: the harness generates the workflows from the setup commit
+# (StageRepoFromConfig runs generate-workflow before the first step), so a
+# callee that only arrives via a later step's commit is read as the generic
+# auto-stub, which declares the standard contract but not `message` - and the
+# generator wires a manifest input only when the callee declares it (#706),
+# so app's message would be silently dropped from every with: block. Staging
+# the real bodies makes them the files the generator reads.
+setup_workflows:
+  # infra deploy: always succeeds. Declares the environment/sha inputs
+  # the generated promote workflow threads. Its inner job is named
+  # infradeploy so act keys it distinctly from the app deploy and from
+  # build-app.
+  ".github/workflows/deploy-infra.yaml": |
+    name: deploy-infra
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: false
+            type: string
+          sha:
+            required: false
+            type: string
+    jobs:
+      infradeploy:
+        runs-on: ubuntu-latest
+        steps:
+          - run: echo "infra deployed env=${{ inputs.environment }} sha=${{ inputs.sha }}"
+  # app deploy: probes the marker from the public repo at the promoted
+  # SHA over the internal gitea alias (no checkout step, no auth), and
+  # fails when the marker is present at that SHA and the target is
+  # test. The marker is committed after the first promote, so the first
+  # promote to test (SHA without the marker) succeeds and the second
+  # (SHA with the marker) fails. The environment guard keeps the
+  # orchestrate deploys (which target dev) green even after the marker
+  # SHA exists. Declares the message input the manifest wires, plus the
+  # callback contract's environment/sha, so the generator threads
+  # message into the fan-out's with: blocks. Its inner job is named
+  # appdeploy so act keys it distinctly.
+  ".github/workflows/deploy-app.yaml": |
+    name: deploy-app
+    on:
+      workflow_call:
+        inputs:
+          environment:
+            required: false
+            type: string
+          sha:
+            required: false
+            type: string
+          message:
+            required: false
+            type: string
+    jobs:
+      appdeploy:
+        runs-on: ubuntu-latest
+        steps:
+          - name: Fail when marker present for a test deploy
+            env:
+              DEPLOY_ENV: ${{ inputs.environment }}
+              DEPLOY_SHA: ${{ inputs.sha }}
+            run: |
+              set -eu
+              # No actions/checkout: act resolves a reusable callback's
+              # actions/checkout by cloning the action from the per-scenario
+              # gitea, which rejects the unauthenticated clone. Instead probe
+              # the marker straight from the public repo at the promoted SHA
+              # over the internal gitea alias, which needs no auth.
+              git clone --quiet --no-checkout "http://gitea:3000/${GITHUB_REPOSITORY}.git" /tmp/markerchk
+              git -C /tmp/markerchk fetch --quiet origin "$DEPLOY_SHA"
+              if [ "$DEPLOY_ENV" = "test" ] && git -C /tmp/markerchk cat-file -e "$DEPLOY_SHA:deploy/fail-marker" 2>/dev/null; then
+                echo "cascade-e2e-retry-probe: marker present at $DEPLOY_SHA and target is test: deploy-app failing on purpose"
+                exit 1
+              fi
+              echo "cascade-e2e-retry-probe: app deployed env=$DEPLOY_ENV sha=$DEPLOY_SHA message=${{ inputs.message }}"
+
 steps:
-  - name: "Commit app source and custom deploy workflows"
+  - name: "Commit app source; assert the fan-out wires per-environment inputs"
     action: commit
     commit:
-      message: "feat: add app source and deploy callbacks"
+      message: "feat: add app source"
       files:
         src/app.go: |
           package main
 
           func main() {}
-        # infra deploy: always succeeds. Declares the environment/sha inputs
-        # the generated promote workflow threads. Its inner job is named
-        # infradeploy so act keys it distinctly from the app deploy and from
-        # build-app.
-        .github/workflows/deploy-infra.yaml: |
-          name: deploy-infra
-          on:
-            workflow_call:
-              inputs:
-                environment:
-                  required: false
-                  type: string
-                sha:
-                  required: false
-                  type: string
-          jobs:
-            infradeploy:
-              runs-on: ubuntu-latest
-              steps:
-                - run: echo "infra deployed env=${{ inputs.environment }} sha=${{ inputs.sha }}"
-        # app deploy: probes the marker from the public repo at the promoted
-        # SHA over the internal gitea alias (no checkout step, no auth), and
-        # fails when the marker is present at that SHA and the target is
-        # test. The marker is committed after the first promote, so the first
-        # promote to test (SHA without the marker) succeeds and the second
-        # (SHA with the marker) fails. The environment guard keeps the
-        # orchestrate deploys (which target dev) green even after the marker
-        # SHA exists. Declares the message input the manifest wires, plus the
-        # callback contract's environment/sha. Its inner job is named
-        # appdeploy so act keys it distinctly.
-        .github/workflows/deploy-app.yaml: |
-          name: deploy-app
-          on:
-            workflow_call:
-              inputs:
-                environment:
-                  required: false
-                  type: string
-                sha:
-                  required: false
-                  type: string
-                message:
-                  required: false
-                  type: string
-          jobs:
-            appdeploy:
-              runs-on: ubuntu-latest
-              steps:
-                - name: Fail when marker present for a test deploy
-                  env:
-                    DEPLOY_ENV: ${{ inputs.environment }}
-                    DEPLOY_SHA: ${{ inputs.sha }}
-                  run: |
-                    set -eu
-                    # No actions/checkout: act resolves a reusable callback's
-                    # actions/checkout by cloning the action from the per-scenario
-                    # gitea, which rejects the unauthenticated clone. Instead probe
-                    # the marker straight from the public repo at the promoted SHA
-                    # over the internal gitea alias, which needs no auth.
-                    git clone --quiet --no-checkout "http://gitea:3000/${GITHUB_REPOSITORY}.git" /tmp/markerchk
-                    git -C /tmp/markerchk fetch --quiet origin "$DEPLOY_SHA"
-                    if [ "$DEPLOY_ENV" = "test" ] && git -C /tmp/markerchk cat-file -e "$DEPLOY_SHA:deploy/fail-marker" 2>/dev/null; then
-                      echo "cascade-e2e-retry-probe: marker present at $DEPLOY_SHA and target is test: deploy-app failing on purpose"
-                      exit 1
-                    fi
-                    echo "cascade-e2e-retry-probe: app deployed env=$DEPLOY_ENV sha=$DEPLOY_SHA message=${{ inputs.message }}"
     expect:
       workflow_files:
         - path: ".github/workflows/promote.yaml"

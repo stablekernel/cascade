@@ -93,7 +93,7 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ needs.preflight.outputs.target_env }}
-      sha: ${{ needs.preflight.outputs.target_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   deploy-sidecar:
     name: Deploy sidecar
@@ -102,7 +102,7 @@ jobs:
     uses: ./.github/workflows/deploy.yaml
     with:
       environment: ${{ needs.preflight.outputs.target_env }}
-      sha: ${{ needs.preflight.outputs.target_sha }}
+      dry_run: ${{ github.event.inputs.dry_run == 'true' }}
 
   finalize:
     name: Finalize
