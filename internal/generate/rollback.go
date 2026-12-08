@@ -145,6 +145,10 @@ func (g *RollbackGenerator) getManifestFilePath() string {
 
 // Generate renders the cascade-rollback workflow.
 func (g *RollbackGenerator) Generate() (string, error) {
+	if err := g.validateRequiredInputs(); err != nil {
+		return "", err
+	}
+
 	var sb strings.Builder
 
 	g.writeHeader(&sb)
@@ -424,6 +428,35 @@ func (g *RollbackGenerator) writeDeployJobs(sb *strings.Builder) {
 		g.writeRollbackDeployWith(sb, d)
 		writeSecretsBlock(sb, d.Secrets)
 	}
+}
+
+// validateRequiredInputs refuses a deploy callee that requires an input the
+// rollback deploy jobs cannot pass (#710). Each job threads only the callback
+// contract - environment, sha and, when declared, dry_run - through
+// writeRollbackDeployWith, and never an operator or image input, so a callee
+// that requires anything else gets a call GitHub rejects at dispatch. The
+// check mirrors writeDeployJobs: with no environments no deploy job emits, so
+// nothing is refused. A cross-repo callee cannot be read locally and is
+// assumed to declare the standard contract.
+func (g *RollbackGenerator) validateRequiredInputs() error {
+	if len(g.config.Environments) == 0 {
+		return nil
+	}
+	var errs []string
+	for _, d := range g.config.Deploys {
+		for _, required := range requiredCallbackInputs(g.baseDir, d.Workflow) {
+			if isPassedContractInput(required) {
+				continue
+			}
+			errs = append(errs, fmt.Sprintf(
+				"deploy-%s requires input '%s' but the rollback workflow's deploy jobs pass only environment, sha and dry_run",
+				d.Name, required))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("required input validation failed:\n  - %s", strings.Join(errs, "\n  - "))
+	}
+	return nil
 }
 
 // writeRollbackDeployWith emits the with: block a rollback deploy job threads

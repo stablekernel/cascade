@@ -68,6 +68,16 @@ A `Migration` section is added to any release that bumps `schema_version`.
   output doesn't depend on network access or a callee's current ref;
   `cascade lint --check-callees` checks the assumption against the real callee.
 
+- **generate:** Every lane that calls a deploy callback now goes through a
+  required-input check (#710). External-block deploys and the standalone
+  rollback workflow pass only `environment`, `sha` and `dry_run`, so a local
+  callee that requires any other input (an operator input such as `cluster`,
+  or `image_tag` / `image_digest`) now fails `generate-workflow`, naming the
+  deploy and the input, instead of generating a call GitHub rejects at
+  dispatch. External-block deploys were checked only for the image inputs and
+  only when rollback jobs were emitted; the standalone rollback workflow had no
+  check. A cross-repo callee is unchanged.
+
 - **generate:** Promote's matrix and per-environment deploy jobs now gate the
   manifest-wired operator inputs on the callee's declared `workflow_call`
   inputs (#706), the way orchestrate's operator-input threading always has:
