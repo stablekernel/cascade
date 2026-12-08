@@ -58,7 +58,10 @@ func TestValidateCheckGenerator_Steps(t *testing.T) {
 	// Checkout + setup-cli + the lint validity gate.
 	assert.Contains(t, content, "uses: actions/checkout@")
 	assert.Contains(t, content, "uses: stablekernel/cascade/.github/actions/setup-cli@")
-	assert.Contains(t, content, "cascade lint --json --config")
+	assert.Contains(t, content, "cascade lint --json --check-callees --config")
+	// --check-callees reads cross-repo callee workflows through gh, so the
+	// step carries the job token.
+	assert.Contains(t, content, "        env:\n          GH_TOKEN: ${{ github.token }}\n        run: |")
 
 	// lint --json reports validity in JSON (valid: false), not via exit code,
 	// so the workflow must gate on the parsed result.

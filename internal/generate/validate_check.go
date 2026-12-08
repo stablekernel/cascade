@@ -64,10 +64,10 @@ func (g *ValidateCheckGenerator) writeHeader(sb *strings.Builder) {
 	fmt.Fprintf(sb, "# Regenerate with: cascade generate-workflow --config %s\n", g.getManifestFilePath())
 	sb.WriteString("#\n")
 	sb.WriteString("# Manifest-validation PR check (opt-in via validate_check.enabled).\n")
-	sb.WriteString("# Runs `cascade lint` against the manifest on pull_request and\n")
-	sb.WriteString("# fails when the configuration is invalid, so a malformed manifest cannot\n")
-	sb.WriteString("# merge. Validates cascade's own configuration only; it does not run the\n")
-	sb.WriteString("# repository's build or test suites.\n")
+	sb.WriteString("# Runs `cascade lint --check-callees` against the manifest on pull_request\n")
+	sb.WriteString("# and fails when the configuration is invalid, or when a cross-repo callback\n")
+	sb.WriteString("# workflow's inputs don't match what the generated call passes, so neither\n")
+	sb.WriteString("# can merge. It does not run the repository's build or test suites.\n")
 	sb.WriteString("\n")
 }
 
@@ -105,7 +105,17 @@ func (g *ValidateCheckGenerator) writeJob(sb *strings.Builder) {
 		token:       "${{ github.token }}",
 	})
 
+	// --check-callees fetches every cross-repo callback workflow at its ref and
+	// fails on an input the generated call passes but the callee does not
+	// declare, or one the callee requires but the call does not pass: GitHub
+	// rejects the run at startup for either, and generation cannot see it
+	// because it never reads another repository. A callee the token cannot
+	// read is a warning, not a failure. github.token reads public callees and
+	// this repository; a private callee in another repository needs a token
+	// with access to it.
 	sb.WriteString("      - name: Validate Manifest\n")
+	sb.WriteString("        env:\n")
+	sb.WriteString("          GH_TOKEN: ${{ github.token }}\n")
 	sb.WriteString("        run: |\n")
 	fmt.Fprintf(sb, "          MANIFEST_FILE=\"%s\"\n", g.getManifestFilePath())
 	sb.WriteString("          if [[ ! -f \"$MANIFEST_FILE\" ]]; then\n")
@@ -114,7 +124,7 @@ func (g *ValidateCheckGenerator) writeJob(sb *strings.Builder) {
 	sb.WriteString("          fi\n")
 	sb.WriteString("          # lint --json reports validity in its JSON output (valid: false on\n")
 	sb.WriteString("          # parse or schema errors), so gate on the parsed result.\n")
-	sb.WriteString("          RESULT=$(cascade lint --json --config \"$MANIFEST_FILE\")\n")
+	sb.WriteString("          RESULT=$(cascade lint --json --check-callees --config \"$MANIFEST_FILE\")\n")
 	sb.WriteString("          echo \"$RESULT\"\n")
 	sb.WriteString("          VALID=$(echo \"$RESULT\" | jq -r '.valid // false')\n")
 	sb.WriteString("          if [[ \"$VALID\" != \"true\" ]]; then\n")

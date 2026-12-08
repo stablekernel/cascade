@@ -4,9 +4,13 @@ description: |
   in another repository (org/repo/.github/workflows/file.yaml@ref) is generated
   without attempting a local read of the unreachable @ref path, and that the
   generated orchestrate.yaml wires the cross-repo caller job with the standard
-  callback-contract inputs plus the artifact_id output.
+  callback-contract inputs plus the artifact_id output, and without dry_run:
+  a cross-repo callee gets dry_run only when the callback opts in with
+  supports_dry_run, and builds cannot.
 
-  Generator-output verification only.
+  Generator-output verification only. GitHub rejects an undeclared input at
+  startup, which act does not enforce; `cascade lint --check-callees` is the
+  check that reads the real callee.
 
   The harness intentionally does NOT seed a local stub for the cross-repo
   callback (normalizeCallbackStubPath skips @ref paths), so generation runs
@@ -53,3 +57,16 @@ steps:
           not_contains:
             # The literal @ref must never leak into a local-path read or job id.
             - "build-shared.yaml@main:"
+            # No dry_run for the cross-repo build. build-shared.yaml in
+            # cascade-example-artifact-a declares environment, sha and version
+            # but not dry_run, and a build has no supports_dry_run to opt in
+            # with, so the generator must not assume it. Under #711 the call
+            # passed dry_run and GitHub rejected the fleet's primary
+            # orchestrate run at startup (12-08). Anchored on this job's with:
+            # block, because the local build-app job does receive dry_run.
+            - |-
+              uses: stablekernel/cascade-example-artifact-a/.github/workflows/build-shared.yaml@main
+                  with:
+                    environment: ${{ github.event.inputs.environment || 'staging' }}
+                    sha: ${{ needs.setup.outputs.head_sha }}
+                    dry_run:

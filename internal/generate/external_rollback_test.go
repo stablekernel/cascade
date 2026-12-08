@@ -301,6 +301,18 @@ func TestPromoteGenerator_RollbackJob_ThreadsDeclaredDryRun(t *testing.T) {
 
 		with, ok := job["with"].(map[string]interface{})
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.NotContains(t, with, "dry_run",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		cfg := rollbackRequiredInputConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		cfg.Deploys[0].SupportsDryRun = true
+		job := generatedJobFromDir(t, cfg, "", "rollback-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
 			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
 	})

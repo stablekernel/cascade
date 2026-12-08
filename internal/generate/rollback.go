@@ -447,7 +447,7 @@ func (g *RollbackGenerator) writeDeployJobs(sb *strings.Builder) {
 // job entirely, so the only values the passthrough can carry to a running job
 // are real falses.
 func (g *RollbackGenerator) writeRollbackDeployWith(sb *strings.Builder, d config.DeployConfig) {
-	declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs)
+	declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs, d.SupportsDryRun)
 	var withLines []string
 	if declared["environment"] {
 		withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")

@@ -256,6 +256,19 @@ func TestPromote_DryRunPassthrough_FollowsDeclaredInputs(t *testing.T) {
 		for _, jobKey := range []string{"deploy-app:", "deploy-app-prod:"} {
 			section := extractJobSection(t, content, jobKey)
 			require.NotEmptyf(t, section, "%s section should be present", jobKey)
+			assert.NotContainsf(t, section, "dry_run: ${{",
+				"%s must not pass dry_run to a cross-repo callee that has not opted in with supports_dry_run", jobKey)
+		}
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		content, err := NewPromoteGenerator(
+			newCfg("org/satellite/.github/workflows/deploy.yaml@v1", true), "").Generate()
+		require.NoError(t, err)
+
+		for _, jobKey := range []string{"deploy-app:", "deploy-app-prod:"} {
+			section := extractJobSection(t, content, jobKey)
+			require.NotEmptyf(t, section, "%s section should be present", jobKey)
 			assert.Containsf(t, section, "dry_run: ${{ github.event.inputs.dry_run == 'true' }}",
 				"%s must thread the contract dry_run input a cross-repo callee is assumed to declare", jobKey)
 		}
@@ -407,6 +420,17 @@ func TestOrchestrate_DryRunPassthrough_FollowsDeclaredInputs(t *testing.T) {
 	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
 		content, err := NewGenerator(
 			newCfg("org/satellite/.github/workflows/deploy.yaml@v1", false), "").Generate()
+		require.NoError(t, err)
+
+		deploySection := extractJobSection(t, content, "deploy-app:")
+		require.NotEmpty(t, deploySection, "deploy-app section should be present")
+		assert.NotContains(t, deploySection, "dry_run: ${{",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		content, err := NewGenerator(
+			newCfg("org/satellite/.github/workflows/deploy.yaml@v1", true), "").Generate()
 		require.NoError(t, err)
 
 		deploySection := extractJobSection(t, content, "deploy-app:")

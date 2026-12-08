@@ -19,6 +19,14 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Added
 
+- **lint:** `cascade lint --check-callees` fetches every cross-repo callback
+  workflow at its ref through the `gh` CLI and fails on any input the
+  generated call passes that the callee doesn't declare, or requires that the
+  call doesn't pass, since GitHub rejects the run at startup for either. A
+  callee it can't read is a warning. The generated Validate Manifest check now
+  runs it with the job's token, so a mismatch fails the PR instead of the
+  first orchestrate run.
+
 - **generate:** `retries` now applies to promote deploys (#626). A promote
   deploy that declares `inputs` and `retries` replaces its matrix with one job
   per promotion target (`deploy-<name>-to-<env>`, every declared environment
@@ -50,6 +58,15 @@ A `Migration` section is added to any release that bumps `schema_version`.
   and the `force` dispatch input is promote's continue-past-failure control.
 
 ### Fixed
+
+- **generate:** a cross-repo callback receives `dry_run` again only when it
+  opts in with `supports_dry_run`, as it did before #711. #711 assumed every
+  cross-repo callee declares `dry_run`, so a cross-repo build whose workflow
+  doesn't declare it (cascade-example-artifact-a's `build-shared.yaml`) got the
+  input, and GitHub rejected the fleet's primary orchestrate run at startup
+  from v1.2.0-rc.0. Generation still never reads another repository, so its
+  output doesn't depend on network access or a callee's current ref;
+  `cascade lint --check-callees` checks the assumption against the real callee.
 
 - **generate:** Promote's matrix and per-environment deploy jobs now gate the
   manifest-wired operator inputs on the callee's declared `workflow_call`

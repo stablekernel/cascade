@@ -869,7 +869,7 @@ func (g *HotfixGenerator) writeBuildJobs(sb *strings.Builder) error {
 			// the callee does not declare, so gate each with: input on the callback's
 			// declared workflow_call inputs (mirroring the orchestrate writeWithInputs
 			// path). A callee that declares none of these inputs gets no with: block.
-			declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeBuild, b.Workflow, b.Inputs)
+			declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeBuild, b.Workflow, b.Inputs, false)
 			var withLines []string
 			// environment threads the resolved target environment, the same input
 			// orchestrate passes to the same callback; a callee that declares it as
@@ -988,19 +988,20 @@ func hotfixBuildOperatorInputLines(b *config.BuildConfig, declared map[string]bo
 // deploy callback's reusable workflow declares, so a caller emits only inputs
 // the callee accepts. A local workflow is parsed from disk under baseDir; a
 // cross-repo workflow (org/repo/.github/workflows/file.yaml@ref) cannot be read
-// locally, so it falls back to the standard callback contract
-// (environment/sha/dry_run) plus any operator-declared inputs, mirroring the
-// orchestrate generator's crossRepoInputs. An unreadable or unparsable local
+// locally, so it falls back to the standard callback contract (environment and
+// sha, plus dry_run only when the callback opts in with supports_dry_run) and
+// any operator-declared inputs, mirroring the orchestrate generator's
+// crossRepoInputs. An unreadable or unparsable local
 // callee yields an empty set, so no with: block is emitted rather than an input
 // the callee might reject.
 //
 // The hotfix build and deploy lanes (writeBuildJobs, writeHotfixDeployWith)
 // and the promote generator's rollback and dry_run pass-through (#698) share
 // this helper so every call site follows one declared-inputs rule.
-func declaredCallbackInputs(baseDir string, callbackType string, workflow string, operatorInputs map[string]interface{}) map[string]bool {
+func declaredCallbackInputs(baseDir string, callbackType string, workflow string, operatorInputs map[string]interface{}, supportsDryRun bool) map[string]bool {
 	set := make(map[string]bool)
 	if config.IsExternalWorkflow(workflow) {
-		for _, name := range crossRepoInputs(callbackType, operatorInputs) {
+		for _, name := range crossRepoInputs(callbackType, operatorInputs, supportsDryRun) {
 			set[name] = true
 		}
 		return set
@@ -1172,7 +1173,7 @@ func (g *HotfixGenerator) deployPlans() []*hotfixDeployPlan {
 //   - every other key from inputs: or env_inputs: rides the matrix.
 func (g *HotfixGenerator) newHotfixDeployPlan(d *config.DeployConfig) *hotfixDeployPlan {
 	plan := &hotfixDeployPlan{
-		declared: declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs),
+		declared: declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs, d.SupportsDryRun),
 	}
 
 	// Collect every declared value per key across the default inputs and all

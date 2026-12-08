@@ -10,13 +10,22 @@ import (
 	"github.com/stablekernel/cascade/internal/log"
 )
 
+// CalleeChecker verifies a parsed manifest's cross-repo reusable-workflow
+// calls against the callees' real inputs, returning errors (calls GitHub would
+// reject) and warnings (callees it could not read). It is injected by the CLI
+// entry point because the check depends on the generator, which depends on
+// this package.
+type CalleeChecker func(cfg *TrunkConfig) (errs, warnings []string)
+
 // NewCommand creates the lint command, which parses and validates a manifest.
 // By default it prints a human-readable report and exits non-zero when the
 // manifest is invalid. With --json it emits the machine-readable ParseResult
 // (the valid/errors/warnings surface the generated workflow lanes gate on).
-func NewCommand() *cobra.Command {
+// checkCallees backs --check-callees; nil leaves the flag unavailable.
+func NewCommand(checkCallees CalleeChecker) *cobra.Command {
 	var configPath string
 	var jsonOutput bool
+	var checkCalleesFlag bool
 
 	cmd := &cobra.Command{
 		Use:   "lint",
@@ -26,20 +35,35 @@ Unknown or misspelled keys are rejected with a "did you mean" suggestion.
 
 By default the report is human-readable and the command exits non-zero when the
 manifest is invalid. Use --json to emit the parsed config and validation result
-as JSON (valid/errors/warnings), which the generated validation lanes consume.`,
+as JSON (valid/errors/warnings), which the generated validation lanes consume.
+
+Use --check-callees to also fetch every cross-repo callback workflow at its
+ref and check its workflow_call inputs against what the generated call passes:
+an input passed but not declared, or required but not passed, is an error,
+because GitHub rejects the run at startup. A callee it cannot read is a warning.
+It reads through the gh CLI, so it needs gh and a token that can read the
+callee repositories.`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runLint(configPath, jsonOutput)
+			var checker CalleeChecker
+			if checkCalleesFlag {
+				if checkCallees == nil {
+					return fmt.Errorf("--check-callees is not available in this build")
+				}
+				checker = checkCallees
+			}
+			return runLint(configPath, jsonOutput, checker)
 		},
 	}
 
 	cmd.Flags().StringVarP(&configPath, "config", "c", "cicd-config.yaml", "Path to the manifest file")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the parsed config and validation result as JSON")
+	cmd.Flags().BoolVar(&checkCalleesFlag, "check-callees", false, "Fetch each cross-repo callback workflow and check its inputs against the generated call")
 
 	return cmd
 }
 
-func runLint(configPath string, jsonOutput bool) error {
+func runLint(configPath string, jsonOutput bool, checkCallees CalleeChecker) error {
 	cfg, err := Parse(configPath)
 	if err != nil {
 		if jsonOutput {
@@ -53,6 +77,11 @@ func runLint(configPath string, jsonOutput bool) error {
 
 	errors := Validate(cfg)
 	warnings, _ := cfg.ValidateSchemaVersion()
+	if checkCallees != nil {
+		calleeErrs, calleeWarnings := checkCallees(cfg)
+		errors = append(errors, calleeErrs...)
+		warnings = append(warnings, calleeWarnings...)
+	}
 
 	if jsonOutput {
 		for _, w := range warnings {

@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/stablekernel/cascade/internal/branchprotection"
+	"github.com/stablekernel/cascade/internal/calleecheck"
 	"github.com/stablekernel/cascade/internal/changelog"
 	"github.com/stablekernel/cascade/internal/changes"
 	"github.com/stablekernel/cascade/internal/config"
@@ -86,7 +87,9 @@ off-ramps.`,
 
 	// Add subcommands
 	rootCmd.AddCommand(branchprotection.NewCommand())
-	rootCmd.AddCommand(config.NewCommand())
+	rootCmd.AddCommand(config.NewCommand(func(cfg *config.TrunkConfig) ([]string, []string) {
+		return calleecheck.Check(cfg, calleecheck.GHFetcher)
+	}))
 	rootCmd.AddCommand(changes.NewCommand())
 	rootCmd.AddCommand(changelog.NewCommand())
 	rootCmd.AddCommand(environments.NewCommand())
