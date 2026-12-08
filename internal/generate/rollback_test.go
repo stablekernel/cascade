@@ -211,6 +211,20 @@ func TestRollbackGenerator_DeployJob_InputGating(t *testing.T) {
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
 		assert.Equal(t, "${{ needs.preflight.outputs.target_sha }}", with["sha"])
+		assert.NotContains(t, with, "dry_run",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		cfg := rollbackTestConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		cfg.Deploys[0].SupportsDryRun = true
+		job := rollbackGeneratedJob(t, cfg, "", "deploy-services")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.target_sha }}", with["sha"])
 		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
 			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
 	})

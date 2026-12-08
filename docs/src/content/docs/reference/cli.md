@@ -456,9 +456,20 @@ surface the generated validation lanes consume. This command defaults `--config`
 literal `cicd-config.yaml` path and does NOT auto-detect `.github/manifest.yaml`; pass
 `--config` to point it at another file.
 
+Pass `--check-callees` to also check every cross-repo callback. Generation never reads a
+workflow in another repository, so it assumes the callee accepts `environment`, `sha`,
+`dry_run` only when the callback sets `supports_dry_run`, and the inputs the manifest wires.
+`--check-callees` fetches each cross-repo callee at its ref through the `gh` CLI and reports
+an error for any input the generated call passes that the callee doesn't declare, and any
+input the callee requires that the call doesn't pass, since GitHub rejects the run at startup
+for either. A callee it can't read (a private repository, no token, a network error) is a
+warning, not an error. The generated Validate Manifest check (`validate_check.enabled`) runs
+it with the job's token.
+
 ```bash
 cascade lint --config .github/manifest.yaml
 cascade lint --json --config .github/manifest.yaml
+cascade lint --check-callees --config .github/manifest.yaml
 ```
 
 #### Flags
@@ -467,6 +478,7 @@ cascade lint --json --config .github/manifest.yaml
 |------|------|---------|-------------|
 | `--config`, `-c` | string | `cicd-config.yaml` | Path to the manifest file (no auto-detection) |
 | `--json` | bool | `false` | Emit the parsed config and validation result as JSON |
+| `--check-callees` | bool | `false` | Fetch each cross-repo callback workflow and check its inputs against the generated call |
 
 ### detect-changes
 

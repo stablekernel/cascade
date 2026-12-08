@@ -744,7 +744,27 @@ func TestHotfixGenerator_DeployInputGating(t *testing.T) {
 		cfg := threeEnvHotfixConfig()
 		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
 		// A cross-repo callee cannot be parsed locally, so the caller falls
-		// back to the standard callback contract (environment/sha/dry_run).
+		// back to the standard callback contract: environment and sha, and
+		// dry_run only when the manifest opts in with supports_dry_run.
+		content, err := NewHotfixGenerator(cfg, "").Generate()
+		require.NoError(t, err)
+
+		deploy := jobBlock(t, content, "deploy-service")
+		assert.Contains(t, deploy, "uses: org/satellite/.github/workflows/deploy.yaml@v1")
+		assert.Contains(t, deploy, "environment: ${{ needs.context.outputs.target_env }}")
+		assert.Contains(t, deploy, "sha: ${{ github.event.pull_request.merge_commit_sha }}")
+		assert.NotContains(t, deploy, "dry_run:", "a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+
+		rollback := jobBlock(t, content, "rollback-service")
+		assert.Contains(t, rollback, "uses: org/satellite/.github/workflows/deploy.yaml@v1")
+		assert.Contains(t, rollback, "sha: ${{ needs.context.outputs.rollback_sha }}")
+		assert.NotContains(t, rollback, "dry_run:", "a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		cfg := threeEnvHotfixConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		cfg.Deploys[0].SupportsDryRun = true
 		content, err := NewHotfixGenerator(cfg, "").Generate()
 		require.NoError(t, err)
 

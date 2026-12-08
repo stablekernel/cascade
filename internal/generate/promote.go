@@ -319,7 +319,7 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		// (#684), so a required dry_run on a declaring callee passes instead
 		// of being rejected as unprovidable while the emitted with: blocks
 		// satisfy it.
-		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+		declared := g.declaredDeployInputs(d.Workflow, d.Inputs, d.SupportsDryRun)
 
 		// The contract names are available on every lane; the manifest
 		// operator inputs are available on the matrix deploy job. The list is
@@ -463,12 +463,13 @@ func (g *PromoteGenerator) requiredDeployInputs(workflow string) []string {
 // declaredDeployInputs returns the workflow_call inputs a deploy callback
 // declares, delegating to the shared declaredCallbackInputs helper the hotfix
 // lanes use (#696): a local callee is parsed from disk, and a cross-repo callee
-// falls back to the standard callback contract (environment/sha/dry_run plus
-// operator-declared inputs) because its workflow cannot be read locally. Every
+// falls back to the standard callback contract (environment and sha, dry_run
+// only when supportsDryRun, plus operator-declared inputs) because its
+// workflow cannot be read locally. Every
 // promote deploy and rollback with: block gates on this set (#698, #706),
 // following the same declared-inputs rule as the hotfix lanes.
-func (g *PromoteGenerator) declaredDeployInputs(workflow string, operatorInputs map[string]interface{}) map[string]bool {
-	return declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, workflow, operatorInputs)
+func (g *PromoteGenerator) declaredDeployInputs(workflow string, operatorInputs map[string]interface{}, supportsDryRun bool) map[string]bool {
+	return declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, workflow, operatorInputs, supportsDryRun)
 }
 
 // writeMatrixBuildingStep generates the bash step that builds deploy matrices from promotion result.
@@ -1261,7 +1262,7 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 		// declare, so supports_dry_run alone (an operator assertion about
 		// dry-run emulation, which still drives the if: skip guards) must not
 		// put an undeclared dry_run into the with: block.
-		declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+		declared := g.declaredDeployInputs(d.Workflow, d.Inputs, d.SupportsDryRun)
 
 		if g.perEnvFanOut(&d) {
 			// Retries declared on an inputs deploy (#626): replace the matrix
@@ -1440,7 +1441,7 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 // them receives those alone. Extracted so the job and its retry shims share
 // one emission.
 func (g *PromoteGenerator) writeSingleDeployWith(sb *strings.Builder, d *config.DeployConfig) {
-	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs, d.SupportsDryRun)
 	var withLines []string
 	if declared["environment"] {
 		withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")
@@ -1481,7 +1482,7 @@ func (g *PromoteGenerator) writeSingleDeployWith(sb *strings.Builder, d *config.
 // whose workflow cannot be read locally. Extracted so the job and its retry
 // shims share one emission.
 func (g *PromoteGenerator) writeProdDeployWith(sb *strings.Builder, d *config.DeployConfig, finalEnv string) {
-	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs, d.SupportsDryRun)
 	var withLines []string
 	if declared["environment"] {
 		withLines = append(withLines, fmt.Sprintf("      environment: %s", finalEnv))
@@ -1595,7 +1596,7 @@ func (g *PromoteGenerator) writePerEnvDeployJobs(sb *strings.Builder, d *config.
 // time — but reads each value from the per-environment resolved-input JSON
 // preflight emitted instead of a matrix context.
 func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.DeployConfig, outputName, env, envKey string) {
-	declared := g.declaredDeployInputs(d.Workflow, d.Inputs)
+	declared := g.declaredDeployInputs(d.Workflow, d.Inputs, d.SupportsDryRun)
 	sb.WriteString("    with:\n")
 	// The job stands for exactly this environment, which the gate already
 	// proved is in the promotion, so the environment input is the literal -
@@ -1692,7 +1693,7 @@ func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv
 			// declared set is the callee's own workflow_call inputs (parsed
 			// locally for a .github/ path, the standard contract for a
 			// cross-repo path).
-			declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil)
+			declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil, false)
 
 			// Standard external deploy job
 			fmt.Fprintf(sb, "  deploy-%s:\n", d.Name)
@@ -1835,7 +1836,7 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 		fmt.Fprintf(sb, "      (%s)\n", anyFailure)
 		writeCallbackPermissions(sb, "    ", d.Permissions)
 		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		g.writeRollbackWith(sb, d.Workflow, d.Inputs)
+		g.writeRollbackWith(sb, d.Workflow, d.Inputs, d.SupportsDryRun)
 		writeSecretsBlock(sb, d.Secrets)
 	}
 
@@ -1857,7 +1858,7 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 			fmt.Fprintf(sb, "    uses: %s\n", g.resolveExternalWorkflow(ext, d.Workflow))
 			// An external-block deploy carries no manifest inputs; the with:
 			// block is the gated contract pair alone.
-			g.writeRollbackWith(sb, d.Workflow, nil)
+			g.writeRollbackWith(sb, d.Workflow, nil, false)
 			writeSecretsBlock(sb, d.Secrets)
 		}
 	}
@@ -1890,8 +1891,8 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 // previously the exemption counted only the deploy jobs' passthrough, so a
 // callee declaring dry_run required passed generation and then failed the
 // rollback call's dispatch for the missing input.
-func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}) {
-	declared := g.declaredDeployInputs(workflow, operatorInputs)
+func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}, supportsDryRun bool) {
+	declared := g.declaredDeployInputs(workflow, operatorInputs, supportsDryRun)
 	var withLines []string
 	if declared["environment"] {
 		withLines = append(withLines, "      environment: ${{ needs.preflight.outputs.target_env }}")

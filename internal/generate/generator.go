@@ -621,7 +621,7 @@ func (g *Generator) rollbackLaneWithoutDeclaredShaWarnings() []string {
 		if config.IsExternalWorkflow(d.Workflow) {
 			continue
 		}
-		if declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs)["sha"] {
+		if declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, d.Inputs, d.SupportsDryRun)["sha"] {
 			continue
 		}
 		warnings = append(warnings, rollbackShaHazardWarning("deploy "+d.Name, d.Workflow))
@@ -631,7 +631,7 @@ func (g *Generator) rollbackLaneWithoutDeclaredShaWarnings() []string {
 			if config.IsExternalWorkflow(d.Workflow) {
 				continue
 			}
-			if declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil)["sha"] {
+			if declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil, false)["sha"] {
 				continue
 			}
 			warnings = append(warnings, rollbackShaHazardWarning("deploy "+d.Name, d.Workflow))
@@ -800,6 +800,7 @@ func (g *Generator) discoverOutputsAndInputs() error {
 		cbType   string
 		workflow string
 		inputs   map[string]interface{}
+		dryRun   bool
 	}{}
 
 	if g.config.Validate != nil {
@@ -809,7 +810,8 @@ func (g *Generator) discoverOutputsAndInputs() error {
 			cbType   string
 			workflow string
 			inputs   map[string]interface{}
-		}{"validate", "validate", config.CallbackTypeValidate, g.config.Validate.Workflow, g.config.Validate.Inputs})
+			dryRun   bool
+		}{"validate", "validate", config.CallbackTypeValidate, g.config.Validate.Workflow, g.config.Validate.Inputs, g.config.Validate.DryRunSupported()})
 	}
 	for _, b := range g.config.Builds {
 		jobID := config.JobID(config.CallbackTypeBuild, b.Name)
@@ -819,7 +821,8 @@ func (g *Generator) discoverOutputsAndInputs() error {
 			cbType   string
 			workflow string
 			inputs   map[string]interface{}
-		}{jobID, b.Name, config.CallbackTypeBuild, b.Workflow, b.Inputs})
+			dryRun   bool
+		}{jobID, b.Name, config.CallbackTypeBuild, b.Workflow, b.Inputs, false})
 	}
 	for _, d := range g.config.Deploys {
 		jobID := config.JobID(config.CallbackTypeDeploy, d.Name)
@@ -829,7 +832,8 @@ func (g *Generator) discoverOutputsAndInputs() error {
 			cbType   string
 			workflow string
 			inputs   map[string]interface{}
-		}{jobID, d.Name, config.CallbackTypeDeploy, d.Workflow, d.Inputs})
+			dryRun   bool
+		}{jobID, d.Name, config.CallbackTypeDeploy, d.Workflow, d.Inputs, d.SupportsDryRun})
 	}
 
 	for _, cb := range allCallbacks {
@@ -839,7 +843,7 @@ func (g *Generator) discoverOutputsAndInputs() error {
 		// and outputs. Seed the callback's contract surface instead of doing a
 		// local read that would always fail on the literal "@ref" path.
 		if config.IsExternalWorkflow(cb.workflow) {
-			g.inputs[cb.jobID] = crossRepoInputs(cb.cbType, cb.inputs)
+			g.inputs[cb.jobID] = crossRepoInputs(cb.cbType, cb.inputs, cb.dryRun)
 			g.outputs[cb.jobID] = crossRepoOutputs(cb.cbType)
 			// The framework always provides environment/sha/dry_run, so a
 			// cross-repo callback has no required input cascade cannot satisfy
@@ -883,17 +887,32 @@ func (g *Generator) discoverOutputsAndInputs() error {
 // crossRepoInputs returns the set of input names a cross-repo callback is
 // assumed to declare. Because the external workflow is in another repository and
 // cannot be parsed locally, this falls back to the callback contract: every
-// validate/build/deploy callback declares the standard environment, sha, and
-// dry_run inputs, plus any inputs the operator wired explicitly in the manifest
-// (inputs:/env_inputs:). Returning these makes writeWithInputs emit the standard
-// with: wiring (environment, sha, and the dry_run passthrough, each gated on
-// this declared set) for the caller job, so the live cross-repo call receives
-// the contract inputs the external workflow expects. Names are de-duplicated;
-// order is not significant to callers.
-func crossRepoInputs(callbackType string, operatorInputs map[string]interface{}) []string {
+// validate/build/deploy callback declares the standard environment and sha
+// inputs, plus any inputs the operator wired explicitly in the manifest
+// (inputs:/env_inputs:). dry_run is assumed only when the callback opts in with
+// supports_dry_run: it is the one standard input a callee may leave out, and
+// GitHub rejects the whole run at startup when a call passes an input the
+// callee does not declare, so a cross-repo callee gets it only on the
+// manifest's word. `cascade lint --check-callees` reads the callee to
+// confirm. Returning these makes writeWithInputs emit the standard with: wiring
+// (environment, sha, and the dry_run passthrough, each gated on this declared
+// set) for the caller job. Names are de-duplicated; order is not significant to
+// callers.
+// CrossRepoInputs exports crossRepoInputs for `cascade lint --check-callees`,
+// so the check compares a cross-repo callee against exactly the inputs the
+// generator passes it.
+func CrossRepoInputs(callbackType string, operatorInputs map[string]interface{}, supportsDryRun bool) []string {
+	return crossRepoInputs(callbackType, operatorInputs, supportsDryRun)
+}
+
+func crossRepoInputs(callbackType string, operatorInputs map[string]interface{}, supportsDryRun bool) []string {
 	// Standard callback-contract inputs (see docs callback-contract.md).
-	names := []string{"environment", "sha", "dry_run"}
-	seen := map[string]struct{}{"environment": {}, "sha": {}, "dry_run": {}}
+	names := []string{"environment", "sha"}
+	seen := map[string]struct{}{"environment": {}, "sha": {}}
+	if supportsDryRun {
+		names = append(names, "dry_run")
+		seen["dry_run"] = struct{}{}
+	}
 
 	// Operator-declared manifest inputs are passed through by writeWithInputs
 	// only when the callback declares them, so surface them here too.

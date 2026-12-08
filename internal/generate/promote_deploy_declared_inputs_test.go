@@ -104,6 +104,20 @@ func TestPromoteGenerator_SingleDeployJob_InputGating(t *testing.T) {
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
 		assert.Equal(t, "${{ needs.preflight.outputs.source_sha }}", with["sha"])
+		assert.NotContains(t, with, "dry_run",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		cfg := declaredInputDeployConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		cfg.Deploys[0].SupportsDryRun = true
+		job := generatedJobFromDir(t, cfg, "", "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.source_sha }}", with["sha"])
 		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
 			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
 	})
@@ -187,6 +201,20 @@ func TestPromoteGenerator_ProdDeployJob_InputGating(t *testing.T) {
 	t.Run("cross-repo callee falls back to the standard contract", func(t *testing.T) {
 		cfg := declaredInputDeployConfig()
 		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		job := generatedJobFromDir(t, cfg, "", "deploy-app-prod")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "prod", with["environment"])
+		assert.Equal(t, "${{ needs.preflight.outputs.prod_sha }}", with["sha"])
+		assert.NotContains(t, with, "dry_run",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		cfg := declaredInputDeployConfig()
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		cfg.Deploys[0].SupportsDryRun = true
 		job := generatedJobFromDir(t, cfg, "", "deploy-app-prod")
 
 		with, ok := job["with"].(map[string]interface{})
@@ -297,6 +325,23 @@ func TestPromoteGenerator_MatrixDeployJob_InputGating(t *testing.T) {
 			"a cross-repo callee is assumed to declare environment")
 		assert.Equal(t, "${{ matrix.sha }}", with["sha"],
 			"a cross-repo callee is assumed to declare sha; the local-parse lookup never saw it")
+		assert.NotContains(t, with, "dry_run",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+		assert.Equal(t, "${{ matrix.cluster }}", with["cluster"])
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		cfg := declaredInputMatrixDeployConfig(0)
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		cfg.Deploys[0].SupportsDryRun = true
+		job := generatedJobFromDir(t, cfg, "", "deploy-app")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "${{ matrix.environment }}", with["environment"],
+			"a cross-repo callee is assumed to declare environment")
+		assert.Equal(t, "${{ matrix.sha }}", with["sha"],
+			"a cross-repo callee is assumed to declare sha; the local-parse lookup never saw it")
 		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
 			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
 		assert.Equal(t, "${{ matrix.cluster }}", with["cluster"])
@@ -364,6 +409,24 @@ func TestPromoteGenerator_PerEnvDeployJob_InputGating(t *testing.T) {
 	t.Run("cross-repo callee receives the contract pair", func(t *testing.T) {
 		cfg := declaredInputMatrixDeployConfig(1)
 		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		job := generatedJobFromDir(t, cfg, "", "deploy-app-to-staging")
+
+		with, ok := job["with"].(map[string]interface{})
+		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
+		assert.Equal(t, "staging", with["environment"],
+			"a cross-repo callee is assumed to declare environment")
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).sha }}", with["sha"],
+			"a cross-repo callee is assumed to declare sha; the local-parse lookup never saw it")
+		assert.NotContains(t, with, "dry_run",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
+		assert.Equal(t, "${{ fromJSON(needs.preflight.outputs.deploy_app_inputs_staging).cluster }}", with["cluster"],
+			"the cross-repo fallback seeds the manifest-wired inputs as declared, so cross-repo wiring is unchanged")
+	})
+
+	t.Run("cross-repo callee opted in with supports_dry_run receives dry_run", func(t *testing.T) {
+		cfg := declaredInputMatrixDeployConfig(1)
+		cfg.Deploys[0].Workflow = "org/satellite/.github/workflows/deploy.yaml@v1"
+		cfg.Deploys[0].SupportsDryRun = true
 		job := generatedJobFromDir(t, cfg, "", "deploy-app-to-staging")
 
 		with, ok := job["with"].(map[string]interface{})
@@ -451,8 +514,8 @@ func TestPromoteGenerator_ExternalDeployJob_InputGating(t *testing.T) {
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.Equal(t, "${{ needs.preflight.outputs.target_env }}", with["environment"])
 		assert.Equal(t, "${{ needs.preflight.outputs.source_sha }}", with["sha"])
-		assert.Equal(t, "${{ github.event.inputs.dry_run == 'true' }}", with["dry_run"],
-			"a cross-repo callee is assumed to declare dry_run and receives the passthrough")
+		assert.NotContains(t, with, "dry_run",
+			"a cross-repo callee gets dry_run only when the manifest opts in with supports_dry_run")
 	})
 }
 
