@@ -383,23 +383,23 @@ func (g *PromoteGenerator) validateRequiredInputs() error {
 		}
 	}
 
-	// External-block deploys get rollback jobs too, but
-	// discoverDeployRequiredInputs parses only config.Deploys, so their
-	// callees' required inputs are read here. A cross-repo callee cannot be
-	// read locally; the standard contract it is assumed to declare
-	// (environment/sha/dry_run) carries no image input, so there is nothing to
-	// refuse and the contract pair threads exactly as before.
-	if rollbackEmitted {
-		for _, ext := range g.config.External {
-			for _, d := range ext.Deploys {
-				if config.IsExternalWorkflow(d.Workflow) {
+	// External-block deploys: discoverDeployRequiredInputs parses only
+	// config.Deploys, so their callees' required inputs are read here. The
+	// external deploy jobs (emitted whenever an external block exists) and
+	// their rollback jobs pass only the callback contract - environment, sha
+	// and, when the callee declares it, dry_run - and never an operator or
+	// image input, so a callee that requires anything else gets calls GitHub
+	// rejects at dispatch (#710). A cross-repo callee cannot be read locally;
+	// it is assumed to declare the standard contract, so nothing is refused.
+	for _, ext := range g.config.External {
+		for _, d := range ext.Deploys {
+			for _, required := range g.requiredDeployInputs(d.Workflow) {
+				if isPassedContractInput(required) {
 					continue
 				}
-				for _, required := range g.requiredDeployInputs(d.Workflow) {
-					if isRollbackUnsourcedImageInput(required) {
-						errs = append(errs, rollbackUnsourcedImageInputError(d.Name, required))
-					}
-				}
+				errs = append(errs, fmt.Sprintf(
+					"deploy-%s requires input '%s' but the external-block deploy and rollback jobs pass only environment, sha and dry_run",
+					d.Name, required))
 			}
 		}
 	}
@@ -446,10 +446,18 @@ func rollbackUnsourcedImageInputError(deployName, input string) string {
 // declaredCallbackInputs: nothing is known about the callee, so nothing is
 // threaded and nothing is refused.
 func (g *PromoteGenerator) requiredDeployInputs(workflow string) []string {
+	return requiredCallbackInputs(g.baseDir, workflow)
+}
+
+// requiredCallbackInputs returns the workflow_call inputs a callback marks
+// required (required: true with no default), parsed from the local workflow
+// file under baseDir. A cross-repo callee, or an unreadable or unparsable
+// one, yields nothing: nothing is known about it, so nothing is refused.
+func requiredCallbackInputs(baseDir, workflow string) []string {
 	if config.IsExternalWorkflow(workflow) {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(g.baseDir, normalizeWorkflowPath(workflow)))
+	data, err := os.ReadFile(filepath.Join(baseDir, normalizeWorkflowPath(workflow)))
 	if err != nil {
 		return nil
 	}
@@ -458,6 +466,14 @@ func (g *PromoteGenerator) requiredDeployInputs(workflow string) []string {
 		return nil
 	}
 	return required
+}
+
+// isPassedContractInput reports whether a required input is one the external
+// deploy jobs and the rollback jobs always satisfy: environment and sha are
+// threaded whenever the callee declares them, and dry_run whenever it is
+// declared, which a required input always is.
+func isPassedContractInput(input string) bool {
+	return input == "environment" || input == "sha" || input == "dry_run"
 }
 
 // declaredDeployInputs returns the workflow_call inputs a deploy callback

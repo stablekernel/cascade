@@ -54,6 +54,8 @@ Any other input your callback needs must come from one of:
 
 Cascade parses your workflow files to discover declared `outputs:` and forwards them to dependents as inputs by name.
 
+Two deploy lanes pass none of those: external-block deploys (their deploy and rollback jobs in promote) and the standalone rollback workflow call the callback with `environment`, `sha` and `dry_run` only. A local callback on either lane that requires any other input, such as an operator input like `cluster` or `image_tag`, fails `generate-workflow` with a message naming the deploy and the input, instead of generating a call GitHub rejects at dispatch. Give such an input a default, or make it optional, to use the callback there.
+
 ## Build workflow contract
 
 Build workflows produce artifacts (Docker images, binaries).

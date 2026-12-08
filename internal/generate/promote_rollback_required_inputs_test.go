@@ -114,8 +114,9 @@ func TestPromoteGenerator_RollbackRejectsRequiredImageInputs(t *testing.T) {
 
 	t.Run("external-block deploy with a local workflow requiring image_tag fails", func(t *testing.T) {
 		// An external-block deploy may reference a workflow that lives in the
-		// primary repo (.github/...); that callee is readable locally and
-		// gets a rollback job like any other, so its required inputs count.
+		// primary repo (.github/...); that callee is readable locally, and
+		// neither its deploy jobs nor its rollback job pass image_tag, so its
+		// required inputs count (#710).
 		dir := writePromoteDeployStubRequired(t, map[string]bool{
 			"environment": false,
 			"image_tag":   true,
@@ -135,7 +136,7 @@ func TestPromoteGenerator_RollbackRejectsRequiredImageInputs(t *testing.T) {
 		_, err := NewPromoteGenerator(cfg, dir).Generate()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(),
-			"deploy-cdk requires input 'image_tag' but the promote rollback jobs have no source for it yet (#664)")
+			"deploy-cdk requires input 'image_tag' but the external-block deploy and rollback jobs pass only environment, sha and dry_run")
 	})
 
 	t.Run("cross-repo callee cannot be inspected, so it generates", func(t *testing.T) {
@@ -150,5 +151,79 @@ func TestPromoteGenerator_RollbackRejectsRequiredImageInputs(t *testing.T) {
 		with, ok := job["with"].(map[string]interface{})
 		require.True(t, ok, "a cross-repo callee is assumed to declare the contract inputs")
 		assert.NotContains(t, with, "image_tag")
+	})
+}
+
+// externalBlockRequiredInputConfig is a manifest with one external-block
+// deploy whose callee lives in the primary repo, so it is read locally.
+func externalBlockRequiredInputConfig(envs ...string) *config.TrunkConfig {
+	return &config.TrunkConfig{
+		TrunkBranch:  "main",
+		Environments: config.EnvNames(envs...),
+		External: []config.ExternalRepoConfig{{
+			Repo: "example/satellite-cdk",
+			Ref:  "main",
+			Deploys: []config.ExternalDeployConfig{
+				{Name: "cdk", Workflow: ".github/workflows/deploy.yaml"},
+			},
+		}},
+	}
+}
+
+// TestPromoteGenerator_ExternalBlockRejectsUnpassableRequiredInputs guards
+// #710: external-block deploy jobs pass only environment, sha and dry_run, so
+// a local callee that requires any other input, an operator input such as
+// cluster or an image input, must fail generation instead of producing a
+// deploy call GitHub rejects at dispatch.
+func TestPromoteGenerator_ExternalBlockRejectsUnpassableRequiredInputs(t *testing.T) {
+	t.Run("required operator input fails, naming the deploy and the input", func(t *testing.T) {
+		dir := writePromoteDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"sha":         true,
+			"cluster":     true,
+		})
+
+		_, err := NewPromoteGenerator(externalBlockRequiredInputConfig("dev", "prod"), dir).Generate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(),
+			"deploy-cdk requires input 'cluster' but the external-block deploy and rollback jobs pass only environment, sha and dry_run")
+	})
+
+	t.Run("deploy jobs emit without environments, so the refusal still applies", func(t *testing.T) {
+		// writeExternalDeployJobs emits whenever an external block exists,
+		// unlike the rollback jobs, so the check does not depend on them.
+		dir := writePromoteDeployStubRequired(t, map[string]bool{"cluster": true})
+
+		_, err := NewPromoteGenerator(externalBlockRequiredInputConfig(), dir).Generate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "deploy-cdk requires input 'cluster'")
+	})
+
+	t.Run("required contract inputs generate and are passed", func(t *testing.T) {
+		dir := writePromoteDeployStubRequired(t, map[string]bool{
+			"environment": true,
+			"sha":         true,
+			"dry_run":     true,
+			"cluster":     false,
+		})
+
+		content, err := NewPromoteGenerator(externalBlockRequiredInputConfig("dev", "prod"), dir).Generate()
+		require.NoError(t, err)
+		for _, job := range []string{"deploy-cdk", "deploy-cdk-prod", "rollback-cdk"} {
+			with, ok := generatedJobFromContent(t, content, job)["with"].(map[string]interface{})
+			require.True(t, ok, "%s must pass a with: block", job)
+			for _, input := range []string{"environment", "sha", "dry_run"} {
+				assert.Contains(t, with, input, "%s must pass the required %s", job, input)
+			}
+			assert.NotContains(t, with, "cluster", "%s passes no operator inputs", job)
+		}
+	})
+
+	t.Run("cross-repo callee cannot be read, so it generates", func(t *testing.T) {
+		cfg := externalBlockRequiredInputConfig("dev", "prod")
+		cfg.External[0].Deploys[0].Workflow = "example/satellite-cdk/.github/workflows/deploy.yaml"
+
+		_, err := NewPromoteGenerator(cfg, t.TempDir()).Generate()
+		require.NoError(t, err)
 	})
 }
