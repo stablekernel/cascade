@@ -59,6 +59,13 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **git:** a push the remote refuses (a GH013 rule violation, a protected
+  branch) now fails fast whatever digits its output carries. The retry
+  classifier treated any "429" in the output as a rate limit, so a temp path
+  or a commit hash containing those digits turned a permanent refusal into ten
+  retries with backoff (#713). It now matches a 429 only as an HTTP status,
+  as the state-write classifiers already did.
+
 - **generate:** a cross-repo callback receives `dry_run` again only when it
   opts in with `supports_dry_run`, as it did before #711. #711 assumed every
   cross-repo callee declares `dry_run`, so a cross-repo build whose workflow
