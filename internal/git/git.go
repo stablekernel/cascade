@@ -497,7 +497,7 @@ func pushWithRebaseRetry(o pushOptions) error {
 // keep the three classifiers in sync. Classification is ordered, first match
 // wins, over the lowercased output:
 //
-//  1. Rate limits retry: GitHub throttles git-over-HTTPS with 429 or a
+//  1. Rate limits retry: GitHub throttles git-over-HTTPS with HTTP 429 or a
 //     rate-limited 403 ("secondary rate limit", "Retry-After"), and a rerun
 //     after backoff is exactly the prescribed recovery. Matched before the
 //     4xx test so the message, not the status, decides where a 403 lands,
@@ -521,9 +521,15 @@ func retryablePushRejection(out []byte) bool {
 	ls := strings.ToLower(string(out))
 
 	// 1. Rate limits retry, and win over the 4xx test below so a
-	// rate-limited 403/429 stays transient.
+	// rate-limited 403/429 stays transient. A 429 is matched only where git
+	// prints an HTTP status ("RPC failed; HTTP 429" and curl's "returned
+	// error: 429"), the same "HTTP 429" anchor statewrite and the generated
+	// shell use. A bare "429" also matched any digits in the output, such
+	// as a temp directory path inside a GH013 rejection, and retried a
+	// permanent refusal ten times (#713).
 	for _, marker := range []string{
-		"429",
+		"http 429",
+		"returned error: 429",
 		"too many requests",
 		"rate limit",
 		"secondary rate",

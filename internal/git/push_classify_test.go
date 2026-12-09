@@ -17,6 +17,7 @@ func TestRetryablePushRejection(t *testing.T) {
 		"rate limit 429":      "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429",
 		"secondary rate":      "remote: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
 		"retry-after":         "remote: Too many requests. Retry-After: 60\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429",
+		"rate limit rpc 429":  "error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429",
 		"rpc transport blip":  "error: RPC failed; curl 56 Recv failure: Connection reset by peer",
 		"http 5xx via rpc":    "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
 		"http 5xx plain":      "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 500",
@@ -46,6 +47,12 @@ func TestRetryablePushRejection(t *testing.T) {
 		"auth failure":         "fatal: Authentication failed for 'https://github.com/o/r.git/'",
 		"bad credentials":      "remote: Invalid username or password.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
 		"repo not found":       "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
+		// #713: "429" in a temp directory path is not a rate limit. These
+		// are the paths from the flaky runs of
+		// TestPushWithRebaseRetry_FailsFastOnRemoteRejection, inside the
+		// GH013 rejection that test's hook prints.
+		"gh013 with 429 in a temp path":  "To /tmp/TestPushWithRebaseRetry_FailsFastOnRemoteRejection742985075/001/remote.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nremote: error: GH013: Repository rule violations found for refs/heads/main.",
+		"gh013 with 429 at a path's end": "To /tmp/TestPushWithRebaseRetry_FailsFastOnRemoteRejection187951429/001/remote.git\n ! [remote rejected] main -> main (pre-receive hook declined)",
 	}
 	for name, out := range permanent {
 		t.Run("permanent/"+name, func(t *testing.T) {
