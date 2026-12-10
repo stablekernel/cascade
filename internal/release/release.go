@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -538,7 +540,8 @@ func (m *Manager) create(opts Options) (*Result, error) {
 
 	// Clean up any existing draft releases for this environment first
 	// This prevents accumulation of stale drafts when new commits are pushed
-	if err := m.cleanupStaleDrafts(opts.Environment, opts.Tag); err != nil {
+	listedDrafts, err := m.sweepStaleDrafts(opts.Environment, opts.Tag)
+	if err != nil {
 		// Log warning but don't fail - cleanup is best-effort
 		fmt.Printf("Warning: failed to cleanup stale drafts: %v\n", err)
 	}
@@ -580,7 +583,11 @@ func (m *Manager) create(opts Options) (*Result, error) {
 		return &Result{}, nil
 	}
 
-	release, err := m.apiRequest("POST", "/releases", payload)
+	// A create is not safe to repeat: a POST that GitHub applied but answered
+	// with a 5xx would otherwise leave a second draft for the same tag. The retry
+	// adopts the release the lost attempt created instead.
+	adopt := m.adoptCreatedDraft(opts.Tag, opts.SHA, listedDrafts)
+	release, err := m.apiRequestWithAdopt("POST", "/releases", payload, adopt)
 	if err != nil {
 		return nil, fmt.Errorf("creating release: %w", err)
 	}
@@ -677,16 +684,33 @@ func parseRCTagStrict(spec taggrammar.Spec, tag string) (baseVersion string, rcN
 // Drafts with different base versions (e.g., v1.2.0-rc.5) are preserved - they represent
 // work that has been promoted to a different environment.
 func (m *Manager) cleanupStaleDrafts(environment, currentTag string) error {
+	_, err := m.sweepStaleDrafts(environment, currentTag)
+	return err
+}
+
+// sweepStaleDrafts is cleanupStaleDrafts that also returns the drafts it listed
+// before deleting any (non-nil, though perhaps empty), or nil when it listed
+// none (a non-RC tag, or a failed listing). create reuses that listing as its adopt snapshot rather than listing
+// the releases a second time.
+func (m *Manager) sweepStaleDrafts(environment, currentTag string) ([]GitHubRelease, error) {
 	currentBase, currentRC, ok := m.parseRCTag(currentTag)
 	if !ok {
 		// Not an RC tag, nothing to clean up
-		return nil
+		return nil, nil
 	}
 
 	releases, err := m.listDraftReleases()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if releases == nil {
+		releases = []GitHubRelease{} // listed, and empty: distinct from "not listed"
+	}
+	return releases, m.reapStaleDrafts(releases, currentTag, currentBase, currentRC)
+}
+
+// reapStaleDrafts deletes, from releases, the drafts sweepStaleDrafts targets.
+func (m *Manager) reapStaleDrafts(releases []GitHubRelease, currentTag, currentBase string, currentRC int) error {
 
 	for _, release := range releases {
 		// Skip if this is the current tag (match by tag_name or name for untagged drafts)
@@ -1295,29 +1319,265 @@ func (m *Manager) findReleaseByTagOrSHA(tag, sha string) (*GitHubRelease, error)
 	return nil, nil
 }
 
+// apiRequest sends one release-object request and decodes the release it
+// returns, retrying a transient failure (see isTransientStatus) with bounded
+// backoff. It is used for PATCH, which sets fields and is safe to repeat; a
+// create goes through apiRequestWithAdopt, which looks for the release a lost
+// attempt made before sending the create again.
 func (m *Manager) apiRequest(method, endpoint string, payload map[string]interface{}) (*GitHubRelease, error) {
+	return m.apiRequestWithAdopt(method, endpoint, payload, nil)
+}
+
+// releaseMaxAttempts bounds the release-request retry loop. With
+// releaseRetryBaseBackoff doubling per attempt, the backoff between the six
+// attempts totals roughly eight seconds before jitter, which covers the
+// short-lived GitHub 5xx the retry exists for without stalling a run on an
+// outage. A create's retries also run the adopt lookup, which waits out the
+// release list's consistency window (up to about twelve seconds each), so a
+// create that fails every attempt takes about a minute.
+const releaseMaxAttempts = 6
+
+// releaseRetryBaseBackoff is the first delay between release-request attempts.
+// It doubles per attempt up to releaseMaxRetryBackoff, plus jitter of up to the
+// base, the same shape as the state-write and git push retries.
+const releaseRetryBaseBackoff = 250 * time.Millisecond
+
+// releaseMaxRetryBackoff caps the per-attempt backoff.
+const releaseMaxRetryBackoff = 8 * time.Second
+
+// apiError is a non-2xx release API response. Its message keeps the historical
+// "API error <status>: <body>" form.
+type apiError struct {
+	Status int
+	Body   string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("API error %d: %s", e.Status, e.Body)
+}
+
+// isTransientStatus reports whether a release API response is worth retrying:
+// an HTTP 5xx, a 429, or a 403 whose body names a rate, secondary or abuse
+// limit (GitHub reports secondary rate limits as 403, never as auth failures).
+// Every other 4xx is permanent and fails on the first attempt. The taxonomy
+// matches internal/statewrite's TransientError.
+func isTransientStatus(status int, body string) bool {
+	switch {
+	case status >= 500:
+		return true
+	case status == http.StatusTooManyRequests:
+		return true
+	case status == http.StatusForbidden:
+		lower := strings.ToLower(body)
+		return strings.Contains(lower, "rate limit") ||
+			strings.Contains(lower, "secondary rate") ||
+			strings.Contains(lower, "abuse")
+	}
+	return false
+}
+
+// apiRequestWithAdopt is apiRequest with a guard for requests that are not safe
+// to repeat. A 5xx, a transport failure, or a 2xx whose body could not be read
+// is ambiguous: GitHub may have applied the request before the response was
+// lost. When adopt is non-nil, every retry after the first ambiguous failure
+// first calls adopt, and returns the release it finds instead of sending the
+// request again; the flag stays set through later failures of other kinds,
+// because the earlier attempt may still have been applied. Only a clean "not
+// found" lets the request go out again; a failed lookup is retried like any
+// transient failure.
+//
+// A rate limit (429 or a rate-limit 403) means the request was refused, so it
+// adds no ambiguity. Its retry waits at least as long as the response's
+// Retry-After asks; a Retry-After longer than releaseMaxRetryBackoff fails at
+// once instead, since retrying inside the limit only prolongs it.
+func (m *Manager) apiRequestWithAdopt(method, endpoint string, payload map[string]interface{}, adopt func() (*GitHubRelease, error)) (*GitHubRelease, error) {
+	sleep := m.sleepFn
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+
+	var lastErr error
+	var retryAfter time.Duration
+	ambiguous := false
+	for attempt := 1; attempt <= releaseMaxAttempts; attempt++ {
+		if attempt > 1 {
+			sleep(max(releaseBackoff(attempt-2), retryAfter))
+			retryAfter = 0
+		}
+
+		if ambiguous && adopt != nil {
+			existing, err := adopt()
+			if err != nil {
+				lastErr = fmt.Errorf("checking for a release created by the failed attempt: %w", err)
+				continue
+			}
+			if existing != nil {
+				return existing, nil
+			}
+		}
+
+		release, retry, err := m.sendReleaseRequest(method, endpoint, payload)
+		if err == nil {
+			return release, nil
+		}
+		switch retry.kind {
+		case retryNone:
+			return nil, err
+		case retryAmbiguous:
+			ambiguous = true
+		case retryRefused:
+			if retry.after > releaseMaxRetryBackoff {
+				return nil, fmt.Errorf("release request %s %s is rate limited and GitHub asks to wait %s: %w", method, endpoint, retry.after, err)
+			}
+			retryAfter = retry.after
+		}
+		lastErr = err
+	}
+
+	return nil, fmt.Errorf("release request %s %s still failing after %d attempts: %w", method, endpoint, releaseMaxAttempts, lastErr)
+}
+
+// retryKind says whether and how a failed release request may be retried.
+type retryKind int
+
+// retryVerdict is sendReleaseRequest's classification of a failure: its kind,
+// and for a rate limit, how long the response's Retry-After asks to wait.
+type retryVerdict struct {
+	kind  retryKind
+	after time.Duration
+}
+
+const (
+	// retryNone: the failure is permanent.
+	retryNone retryKind = iota
+	// retryRefused: GitHub refused the request (a rate limit), so it was not
+	// applied and can be sent again as is.
+	retryRefused
+	// retryAmbiguous: a 5xx, a transport failure, or a 2xx whose body could not
+	// be read; the request may have been applied.
+	retryAmbiguous
+)
+
+// sendReleaseRequest performs one release-object request and classifies its
+// failure for apiRequestWithAdopt.
+func (m *Manager) sendReleaseRequest(method, endpoint string, payload map[string]interface{}) (*GitHubRelease, retryVerdict, error) {
 	req, err := m.newRequest(method, endpoint, payload)
 	if err != nil {
-		return nil, err
+		return nil, retryVerdict{kind: retryNone}, err
 	}
 
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("API request failed: %w", err)
+		return nil, retryVerdict{kind: retryAmbiguous}, fmt.Errorf("API request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
+		apiErr := &apiError{Status: resp.StatusCode, Body: string(body)}
+		switch {
+		case resp.StatusCode >= 500:
+			return nil, retryVerdict{kind: retryAmbiguous}, apiErr
+		case isTransientStatus(resp.StatusCode, apiErr.Body):
+			return nil, retryVerdict{kind: retryRefused, after: parseRetryAfter(resp.Header.Get("Retry-After"))}, apiErr
+		default:
+			return nil, retryVerdict{kind: retryNone}, apiErr
+		}
 	}
 
 	var release GitHubRelease
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return nil, fmt.Errorf("decoding response: %w", err)
+		// The request succeeded; only its answer was lost or garbled.
+		return nil, retryVerdict{kind: retryAmbiguous}, fmt.Errorf("decoding response: %w", err)
 	}
 
-	return &release, nil
+	return &release, retryVerdict{kind: retryNone}, nil
+}
+
+// parseRetryAfter reads a Retry-After header given in seconds, the form GitHub
+// sends. It returns zero for an absent or unreadable value.
+func parseRetryAfter(v string) time.Duration {
+	secs, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// releaseBackoff returns the delay before the retry following a zero-based
+// attempt index: releaseRetryBaseBackoff * 2^attempt, capped at
+// releaseMaxRetryBackoff, plus a random jitter of up to the base.
+func releaseBackoff(attempt int) time.Duration {
+	d := releaseRetryBaseBackoff
+	for i := 0; i < attempt && d < releaseMaxRetryBackoff; i++ {
+		d *= 2
+	}
+	if d > releaseMaxRetryBackoff {
+		d = releaseMaxRetryBackoff
+	}
+	return d + time.Duration(rand.Int64N(int64(releaseRetryBaseBackoff)+1))
+}
+
+// adoptCreatedDraft returns the adopt lookup for a create of tag at sha. It
+// takes a snapshot of the drafts before the create goes out (listed, the stale-
+// draft sweep's listing, or a fresh listing when the sweep listed nothing), and
+// the lookup it returns matches only a draft the snapshot did not have, so a retry never adopts an
+// earlier run's draft for the same tag (which may carry an older body) as the
+// one it just made. A matching draft has tag as its tag_name or its name (a
+// draft whose tag does not exist yet lists as "untagged-..." with the tag as its
+// name) and sha as its target_commitish. When the snapshot cannot be listed, the
+// lookup still requires all of that, and can only fail to tell an earlier run's
+// draft for the same tag and commit from the new one.
+func (m *Manager) adoptCreatedDraft(tag, sha string, listed []GitHubRelease) func() (*GitHubRelease, error) {
+	matches := func(r GitHubRelease) bool {
+		return r.Draft && (r.TagName == tag || r.Name == tag) && r.TargetCommitish == sha
+	}
+	known := map[int64]bool{}
+	before := listed
+	if before == nil {
+		var err error
+		before, err = m.listAllReleases()
+		if err != nil {
+			fmt.Printf("Warning: could not list releases before creating %s; a retried create cannot exclude an earlier draft for it: %v\n", tag, err)
+		}
+	}
+	for _, r := range before {
+		if matches(r) {
+			known[r.ID] = true
+		}
+	}
+	return func() (*GitHubRelease, error) {
+		return m.findNewRelease(func(r GitHubRelease) bool { return matches(r) && !known[r.ID] })
+	}
+}
+
+// findNewRelease returns the first listed release that match accepts, or nil.
+// Like findReleaseByTagOrSHA, it retries a miss within the release list's
+// eventual-consistency window, because a draft a lost create made may not be
+// listed yet.
+func (m *Manager) findNewRelease(match func(GitHubRelease) bool) (*GitHubRelease, error) {
+	sleep := m.sleepFn
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+
+	for attempt := 0; attempt < listRetryAttempts; attempt++ {
+		if attempt > 0 {
+			sleep(time.Duration(attempt) * listRetryBackoff)
+		}
+
+		releases, err := m.listAllReleases()
+		if err != nil {
+			return nil, err
+		}
+		for i := range releases {
+			if match(releases[i]) {
+				return &releases[i], nil
+			}
+		}
+	}
+
+	return nil, nil
 }
 
 func (m *Manager) newRequest(method, endpoint string, payload map[string]interface{}) (*http.Request, error) {
