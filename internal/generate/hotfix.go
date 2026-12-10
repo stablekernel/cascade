@@ -1696,14 +1696,19 @@ func (g *HotfixGenerator) writeFinalizeJob(sb *strings.Builder) {
 	// hotfix built on builds.<name>. The hotfix rollback lane reads its
 	// image_digest from there; without these the state kept the image from
 	// before the hotfix, and a rollback after stacked hotfixes redeployed it
-	// (#707). A build without an artifact_id output renders an empty value,
-	// which finalize ignores. For a matrix build, GitHub keeps one leg's
-	// output, so the recorded artifact is that leg's, the same limit
-	// orchestrate's state write has.
-	for _, b := range g.config.Builds {
+	// (#707). The artifact flag is passed only for a build whose callback
+	// declares an artifact_id output, as orchestrate's state write does: the
+	// build job has no such output otherwise, and GitHub rejects the
+	// expression. An empty value at runtime is ignored by finalize. For a
+	// matrix build, GitHub keeps one leg's output, so the recorded artifact
+	// is that leg's, the same limit orchestrate's state write has.
+	for i := range g.config.Builds {
+		b := &g.config.Builds[i]
 		job := "build-" + b.Name
 		fmt.Fprintf(sb, "            --build-result \"%s=${{ needs.%s.result }}\" \\\n", b.Name, job)
-		fmt.Fprintf(sb, "            --build-artifact \"%s=${{ needs.%s.outputs.artifact_id }}\" \\\n", b.Name, job)
+		if slices.Contains(g.buildCallbackOutputs(b), "artifact_id") {
+			fmt.Fprintf(sb, "            --build-artifact \"%s=${{ needs.%s.outputs.artifact_id }}\" \\\n", b.Name, job)
+		}
 	}
 	sb.WriteString("            --base-sha \"$BASE_SHA\"\n")
 }

@@ -811,7 +811,8 @@ cascade hotfix finalize \
 | `--component` | string | No | Declared component to scope the hotfix to (default: single-component manifest) |
 
 Only successful build and deploy results update the per-build and per-deploy substates. The
-generated hotfix workflow passes every build's result and `artifact_id` output, so the
+generated hotfix workflow passes every build's result, and the `artifact_id` output of each
+build whose callback declares one, so the
 environment's state records the image the hotfix built, which the hotfix rollback lane reads
 as its `image_digest`. For
 a prerelease-environment target the hotfix release is promoted to a GitHub prerelease,

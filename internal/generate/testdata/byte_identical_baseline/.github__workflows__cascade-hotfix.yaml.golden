@@ -406,9 +406,6 @@ jobs:
             --merge-sha "$MERGE_SHA" \
             --fix-sha "$FIX_SHA" \
             --build-result "image=${{ needs.build-image.result }}" \
-            --build-artifact "image=${{ needs.build-image.outputs.artifact_id }}" \
             --build-result "bundle=${{ needs.build-bundle.result }}" \
-            --build-artifact "bundle=${{ needs.build-bundle.outputs.artifact_id }}" \
             --build-result "docs=${{ needs.build-docs.result }}" \
-            --build-artifact "docs=${{ needs.build-docs.outputs.artifact_id }}" \
             --base-sha "$BASE_SHA"

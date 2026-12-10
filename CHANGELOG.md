@@ -64,8 +64,8 @@ A `Migration` section is added to any release that bumps `schema_version`.
   `builds.<name>` and the environment kept the artifact from before the
   hotfix. The hotfix rollback lane reads its `image_digest` from there, so a
   rollback after stacked hotfixes redeployed the wrong image. Finalize now
-  needs every build job and passes each one's result and `artifact_id`
-  through a new `cascade hotfix finalize --build-artifact name=artifact_id`
+  needs every build job and passes each one's result, and the `artifact_id`
+  of each build whose callback declares that output, through a new `cascade hotfix finalize --build-artifact name=artifact_id`
   flag. An empty `artifact_id` keeps the recorded one, as orchestrate does.
   The rollback lane's `image_tag`, read from the environment's version,
   is unchanged; what it should be is #664.
