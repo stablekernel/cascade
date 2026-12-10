@@ -39,17 +39,18 @@ state write run in the generated workflow.`,
 // newFinalizeCommand creates the `cascade hotfix finalize` subcommand.
 func newFinalizeCommand() *cobra.Command {
 	var (
-		configPath  string
-		manifestKey string
-		targetEnv   string
-		mergeSHA    string
-		fixSHA      string
-		baseSHA     string
-		actor       string
-		component   string
-		dryRun      bool
-		deployFlags []string
-		buildFlags  []string
+		configPath    string
+		manifestKey   string
+		targetEnv     string
+		mergeSHA      string
+		fixSHA        string
+		baseSHA       string
+		actor         string
+		component     string
+		dryRun        bool
+		deployFlags   []string
+		buildFlags    []string
+		artifactFlags []string
 	)
 
 	cmd := &cobra.Command{
@@ -93,6 +94,13 @@ records the merge SHA is a no-op.`,
 				}
 				finalizer.SetBuildResult(name, result)
 			}
+			for _, af := range artifactFlags {
+				name, artifactID, ok := splitArtifactFlag(af)
+				if !ok {
+					return fmt.Errorf("invalid --build-artifact %q: want name=artifact_id", af)
+				}
+				finalizer.SetBuildArtifact(name, artifactID)
+			}
 
 			fixSHAs, err := parseCommitRefs(fixSHA)
 			if err != nil {
@@ -114,6 +122,7 @@ records the merge SHA is a no-op.`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and compute without writing state, tags, or releases")
 	cmd.Flags().StringArrayVar(&deployFlags, "deploy-result", nil, "Deploy result as name=result (repeatable)")
 	cmd.Flags().StringArrayVar(&buildFlags, "build-result", nil, "Build result as name=result (repeatable)")
+	cmd.Flags().StringArrayVar(&artifactFlags, "build-artifact", nil, "Artifact a successful build produced, as name=artifact_id (repeatable; an empty artifact_id is ignored)")
 
 	_ = cmd.MarkFlagRequired("target-env")
 	_ = cmd.MarkFlagRequired("merge-sha")
@@ -127,6 +136,18 @@ records the merge SHA is a no-op.`,
 func splitResultFlag(s string) (name, result string, ok bool) {
 	idx := strings.IndexByte(s, '=')
 	if idx <= 0 || idx == len(s)-1 {
+		return "", "", false
+	}
+	return s[:idx], s[idx+1:], true
+}
+
+// splitArtifactFlag parses a "name=artifact_id" flag value. Unlike a job
+// result, the artifact id may be empty: a build that emits no artifact_id
+// output renders as "name=". The finalizer ignores an empty id, as
+// orchestrate's state write does, so the recorded artifact is kept.
+func splitArtifactFlag(s string) (name, artifactID string, ok bool) {
+	idx := strings.IndexByte(s, '=')
+	if idx <= 0 {
 		return "", "", false
 	}
 	return s[:idx], s[idx+1:], true

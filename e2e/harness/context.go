@@ -42,11 +42,21 @@ type EnvState struct {
 	// manifest. It lets a scenario assert a later promotion carried the recorded
 	// ring forward instead of rebuilding the env leaf from empty.
 	PreviousVersions []string
+	// Builds tracks per-build state (state.<env>.builds), synced from the
+	// manifest.
+	Builds map[string]*BuildState
 }
 
 // DeployState tracks per-deploy state
 type DeployState struct {
 	SHA string
+}
+
+// BuildState tracks per-build state: the commit built and the artifact the
+// build produced (builds.<name>.artifact_id).
+type BuildState struct {
+	SHA        string
+	ArtifactID string
 }
 
 // ReleaseInfo tracks release state
@@ -276,6 +286,19 @@ func (c *ExecutionContext) RecordDeployState(env, deploy, sha string) {
 	c.state[env].Deploys[deploy] = &DeployState{SHA: sha}
 }
 
+// RecordBuildState records per-build state
+func (c *ExecutionContext) RecordBuildState(env, build, sha, artifactID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state[env] == nil {
+		c.state[env] = &EnvState{Deploys: make(map[string]*DeployState)}
+	}
+	if c.state[env].Builds == nil {
+		c.state[env].Builds = make(map[string]*BuildState)
+	}
+	c.state[env].Builds[build] = &BuildState{SHA: sha, ArtifactID: artifactID}
+}
+
 // RecordTag records a tag existence
 func (c *ExecutionContext) RecordTag(tag string, exists bool) {
 	c.mu.Lock()
@@ -342,6 +365,12 @@ func (c *ExecutionContext) Clone() *ExecutionContext {
 		}
 		for dk, dv := range v.Deploys {
 			clone.state[k].Deploys[dk] = &DeployState{SHA: dv.SHA}
+		}
+		if v.Builds != nil {
+			clone.state[k].Builds = make(map[string]*BuildState, len(v.Builds))
+			for bk, bv := range v.Builds {
+				clone.state[k].Builds[bk] = &BuildState{SHA: bv.SHA, ArtifactID: bv.ArtifactID}
+			}
 		}
 	}
 	for k, v := range c.tags {

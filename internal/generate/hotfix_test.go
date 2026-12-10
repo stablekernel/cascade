@@ -2870,3 +2870,34 @@ func TestHotfixGenerator_BuildFansOutOnMatrix(t *testing.T) {
 			"a build without matrix: must not gain a strategy block")
 	})
 }
+
+// TestHotfixGenerator_FinalizeRecordsBuildArtifacts pins #707: the finalize
+// job needs every build job and passes each build's result and artifact_id,
+// so cascade hotfix finalize records the image the hotfix built.
+func TestHotfixGenerator_FinalizeRecordsBuildArtifacts(t *testing.T) {
+	cfg := threeEnvHotfixConfig()
+	cfg.Builds = append(cfg.Builds, config.BuildConfig{Name: "worker", Workflow: ".github/workflows/build.yaml"})
+	content, err := NewHotfixGenerator(cfg, "").Generate()
+	require.NoError(t, err)
+
+	finalize := content[strings.Index(content, "  finalize:\n"):]
+	assert.Contains(t, finalize, "needs: [context, deploy-service, build-app, build-worker]")
+	for _, b := range []string{"app", "worker"} {
+		assert.Contains(t, finalize, fmt.Sprintf(`--build-result "%s=${{ needs.build-%s.result }}"`, b, b))
+		assert.Contains(t, finalize, fmt.Sprintf(`--build-artifact "%s=${{ needs.build-%s.outputs.artifact_id }}"`, b, b))
+	}
+}
+
+// TestHotfixGenerator_FinalizeWithoutBuildsPassesNoArtifacts checks a
+// manifest with no builds keeps finalize's needs and flags unchanged.
+func TestHotfixGenerator_FinalizeWithoutBuildsPassesNoArtifacts(t *testing.T) {
+	cfg := threeEnvHotfixConfig()
+	cfg.Builds = nil
+	content, err := NewHotfixGenerator(cfg, "").Generate()
+	require.NoError(t, err)
+
+	finalize := content[strings.Index(content, "  finalize:\n"):]
+	assert.NotContains(t, finalize, "--build-artifact")
+	assert.NotContains(t, finalize, "--build-result")
+	assert.Contains(t, finalize, "needs: [context, deploy-service]")
+}

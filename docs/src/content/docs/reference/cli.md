@@ -791,6 +791,7 @@ cascade hotfix finalize \
   --fix-sha abc1234 \
   --base-sha def5678 \
   --build-result app=success \
+  --build-artifact app=sha256:4f1c... \
   --deploy-result app=success
 ```
 
@@ -805,10 +806,14 @@ cascade hotfix finalize \
 | `--actor` | string | No | Actor recorded on the state (default `$GITHUB_ACTOR`) |
 | `--dry-run` | bool | No | Validate and compute without writing state, tags, or releases |
 | `--build-result` | string | No | Build result as `name=result` (repeatable) |
+| `--build-artifact` | string | No | Artifact a build produced, as `name=artifact_id` (repeatable). Recorded on `builds.<name>.artifact_id` when that build's result is `success`; an empty `artifact_id` is ignored and the recorded one kept, as orchestrate does |
 | `--deploy-result` | string | No | Deploy result as `name=result` (repeatable) |
 | `--component` | string | No | Declared component to scope the hotfix to (default: single-component manifest) |
 
-Only successful build and deploy results update the per-build and per-deploy substates. For
+Only successful build and deploy results update the per-build and per-deploy substates. The
+generated hotfix workflow passes every build's result and `artifact_id` output, so the
+environment's state records the image the hotfix built, which the hotfix rollback lane reads
+as its `image_digest`. For
 a prerelease-environment target the hotfix release is promoted to a GitHub prerelease,
 superseding that environment's current prerelease object; for other environments it stays a
 draft.

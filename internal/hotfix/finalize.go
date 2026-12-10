@@ -244,6 +244,9 @@ type Finalizer struct {
 
 	deployResults map[string]string
 	buildResults  map[string]string
+	// buildArtifacts holds each build's artifact_id output, recorded on the
+	// build's state when the build succeeded (#707).
+	buildArtifacts map[string]string
 
 	releaseMgr  releaseManager
 	tagLister   tagLister
@@ -358,16 +361,17 @@ func NewFinalizer(opts FinalizerOptions, options ...FinalizeOption) (*Finalizer,
 	}
 
 	f := &Finalizer{
-		cicd:          cicd,
-		configPath:    opts.ConfigPath,
-		manifestKey:   key,
-		actor:         actor,
-		deployResults: make(map[string]string),
-		buildResults:  make(map[string]string),
-		tagLister:     execTagLister{},
-		pusher:        gitStatePusher{},
-		tipReader:     envTipReader{},
-		trunkReader:   gitOrAPITrunkReader{},
+		cicd:           cicd,
+		configPath:     opts.ConfigPath,
+		manifestKey:    key,
+		actor:          actor,
+		deployResults:  make(map[string]string),
+		buildResults:   make(map[string]string),
+		buildArtifacts: make(map[string]string),
+		tagLister:      execTagLister{},
+		pusher:         gitStatePusher{},
+		tipReader:      envTipReader{},
+		trunkReader:    gitOrAPITrunkReader{},
 	}
 	for _, o := range options {
 		o(f)
@@ -386,6 +390,20 @@ func (f *Finalizer) SetDeployResult(name, result string) {
 // SetDeployResult; only successful builds update per-build state.
 func (f *Finalizer) SetBuildResult(name, result string) {
 	f.buildResults[name] = result
+}
+
+// SetBuildArtifact records the artifact_id a build produced. It is written to
+// the build's state, alongside its sha, only when SetBuildResult reports the
+// build succeeded. An empty id is ignored and the recorded artifact kept, as
+// orchestrate's state write does: a build that emits no artifact_id output
+// must not erase a digest the rollback lane still needs. Without this, a
+// hotfix left builds.<name>.artifact_id at the image from before the hotfix,
+// and the hotfix rollback lane redeployed that image (#707).
+func (f *Finalizer) SetBuildArtifact(name, artifactID string) {
+	if artifactID == "" {
+		return
+	}
+	f.buildArtifacts[name] = artifactID
 }
 
 // Finalize writes the diverged state for a completed hotfix on env/<targetEnv>.
@@ -799,6 +817,9 @@ func (f *Finalizer) recordSubstates(state *config.EnvState, sha, ver, timestamp 
 		bs.SHA = sha
 		bs.BuiltAt = timestamp
 		bs.BuiltBy = f.actor
+		if artifactID, ok := f.buildArtifacts[name]; ok {
+			bs.ArtifactID = artifactID
+		}
 	}
 }
 

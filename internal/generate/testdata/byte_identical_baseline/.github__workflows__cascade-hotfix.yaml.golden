@@ -372,7 +372,7 @@ jobs:
 
   finalize:
     name: Finalize Hotfix
-    needs: [context, deploy-app, deploy-sidecar]
+    needs: [context, deploy-app, deploy-sidecar, build-image, build-bundle, build-docs]
     if: success() && github.event_name == 'pull_request' && github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'cascade-hotfix')
     runs-on: ubuntu-latest
     permissions:
@@ -405,4 +405,10 @@ jobs:
             --target-env "$TARGET_ENV" \
             --merge-sha "$MERGE_SHA" \
             --fix-sha "$FIX_SHA" \
+            --build-result "image=${{ needs.build-image.result }}" \
+            --build-artifact "image=${{ needs.build-image.outputs.artifact_id }}" \
+            --build-result "bundle=${{ needs.build-bundle.result }}" \
+            --build-artifact "bundle=${{ needs.build-bundle.outputs.artifact_id }}" \
+            --build-result "docs=${{ needs.build-docs.result }}" \
+            --build-artifact "docs=${{ needs.build-docs.outputs.artifact_id }}" \
             --base-sha "$BASE_SHA"
