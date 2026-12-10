@@ -2870,3 +2870,44 @@ func TestHotfixGenerator_BuildFansOutOnMatrix(t *testing.T) {
 			"a build without matrix: must not gain a strategy block")
 	})
 }
+
+// TestHotfixGenerator_FinalizeRecordsBuildArtifacts pins #707: the finalize
+// job needs every build job and passes each build's result, and the
+// artifact_id of each build whose callback declares that output, so cascade
+// hotfix finalize records the image the hotfix built. A build without the
+// output gets no artifact flag: its job has no such output, and GitHub
+// rejects the expression.
+func TestHotfixGenerator_FinalizeRecordsBuildArtifacts(t *testing.T) {
+	dir := writeHotfixBuildStubOutputs(t,
+		[]string{"environment", "sha"},
+		[]string{"image_tag", "artifact_id"},
+	)
+	writeHotfixCallbackStub(t, dir, "worker.yaml", "environment", "sha")
+	cfg := threeEnvHotfixConfig()
+	cfg.Builds = append(cfg.Builds, config.BuildConfig{Name: "worker", Workflow: ".github/workflows/worker.yaml"})
+	content, err := NewHotfixGenerator(cfg, dir).Generate()
+	require.NoError(t, err)
+
+	finalize := content[strings.Index(content, "  finalize:\n"):]
+	assert.Contains(t, finalize, "needs: [context, deploy-service, build-app, build-worker]")
+	for _, b := range []string{"app", "worker"} {
+		assert.Contains(t, finalize, fmt.Sprintf(`--build-result "%s=${{ needs.build-%s.result }}"`, b, b))
+	}
+	assert.Contains(t, finalize, `--build-artifact "app=${{ needs.build-app.outputs.artifact_id }}"`)
+	assert.NotContains(t, finalize, "needs.build-worker.outputs",
+		"a build whose callback declares no artifact_id must get no artifact flag")
+}
+
+// TestHotfixGenerator_FinalizeWithoutBuildsPassesNoArtifacts checks a
+// manifest with no builds keeps finalize's needs and flags unchanged.
+func TestHotfixGenerator_FinalizeWithoutBuildsPassesNoArtifacts(t *testing.T) {
+	cfg := threeEnvHotfixConfig()
+	cfg.Builds = nil
+	content, err := NewHotfixGenerator(cfg, "").Generate()
+	require.NoError(t, err)
+
+	finalize := content[strings.Index(content, "  finalize:\n"):]
+	assert.NotContains(t, finalize, "--build-artifact")
+	assert.NotContains(t, finalize, "--build-result")
+	assert.Contains(t, finalize, "needs: [context, deploy-service]")
+}

@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -84,6 +85,9 @@ func assertState(t testingT, ctx *ExecutionContext, env string, expect *StateExp
 					env, deployName, expectedSHA, actualDeploy.SHA)
 			}
 		}
+	}
+	for _, msg := range buildMismatches(ctx, env, expect.Builds, actual.Builds) {
+		t.Errorf("%s", msg)
 	}
 }
 
@@ -218,6 +222,7 @@ func (expect *StateExpect) assertsSomething() bool {
 		expect.BaseSHA != "" ||
 		expect.PreviousVersion != "" ||
 		len(expect.Deploys) > 0 ||
+		len(expect.Builds) > 0 ||
 		len(expect.Patches) > 0 ||
 		len(expect.PatchesContain) > 0 ||
 		len(expect.PreviousContains) > 0 ||
@@ -238,7 +243,7 @@ func AssertState(ctx *ExecutionContext, preState *ExecutionContext, env string, 
 	// nothing and always passes, so the step it belongs to is a no-op wearing the
 	// shape of a check. Reject it rather than let it report green.
 	if !expect.assertsSomething() {
-		return []error{fmt.Errorf("state[%s] expectation asserts nothing: set at least one of sha, version, wiped, unchanged, deploys, ref, base_sha, patches, patches_contain, previous_version, previous_contains, cleared (component and env only select which state to read)", env)}
+		return []error{fmt.Errorf("state[%s] expectation asserts nothing: set at least one of sha, version, wiped, unchanged, deploys, builds, ref, base_sha, patches, patches_contain, previous_version, previous_contains, cleared (component and env only select which state to read)", env)}
 	}
 
 	actual := ctx.GetState(env)
@@ -396,7 +401,37 @@ func AssertState(ctx *ExecutionContext, preState *ExecutionContext, env string, 
 		}
 	}
 
+	for _, msg := range buildMismatches(ctx, env, expect.Builds, actual.Builds) {
+		errs = append(errs, errors.New(msg))
+	}
+
 	return errs
+}
+
+// buildMismatches compares per-build expectations with the synced state and
+// returns one message per mismatch. Both assertion paths share it.
+func buildMismatches(ctx *ExecutionContext, env string, expected map[string]*BuildExpect, actual map[string]*BuildState) []string {
+	var out []string
+	for name, want := range expected {
+		got := actual[name]
+		if got == nil {
+			out = append(out, fmt.Sprintf("state[%s].builds[%s] expected but not found", env, name))
+			continue
+		}
+		if want.SHA != "" {
+			wantSHA := ctx.ResolveSHA(want.SHA)
+			if wantSHA == "" {
+				wantSHA = want.SHA
+			}
+			if got.SHA != wantSHA {
+				out = append(out, fmt.Sprintf("state[%s].builds[%s].sha expected %s, got %s", env, name, wantSHA, got.SHA))
+			}
+		}
+		if want.ArtifactID != "" && got.ArtifactID != want.ArtifactID {
+			out = append(out, fmt.Sprintf("state[%s].builds[%s].artifact_id expected %q, got %q", env, name, want.ArtifactID, got.ArtifactID))
+		}
+	}
+	return out
 }
 
 // containsString reports whether s appears exactly in list.

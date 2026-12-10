@@ -57,7 +57,7 @@ func TestNewPlanCommand_Flags(t *testing.T) {
 func TestNewFinalizeCommand_Flags(t *testing.T) {
 	cmd := newFinalizeCommand()
 	assert.Equal(t, "finalize", cmd.Name())
-	for _, name := range []string{"config", "key", "target-env", "merge-sha", "fix-sha", "base-sha", "actor", "dry-run", "deploy-result", "build-result"} {
+	for _, name := range []string{"config", "key", "target-env", "merge-sha", "fix-sha", "base-sha", "actor", "dry-run", "deploy-result", "build-result", "build-artifact"} {
 		assert.NotNil(t, cmd.Flags().Lookup(name), "finalize flag %q should exist", name)
 	}
 }
@@ -84,6 +84,33 @@ func TestSplitResultFlag(t *testing.T) {
 			assert.Equal(t, tc.ok, ok)
 			assert.Equal(t, tc.name, name)
 			assert.Equal(t, tc.result, result)
+		})
+	}
+}
+
+// TestSplitArtifactFlag covers the name=artifact_id parser. Unlike a job
+// result, an empty artifact id is accepted: a build without an artifact_id
+// output renders "name=", which the finalizer then ignores (#707).
+func TestSplitArtifactFlag(t *testing.T) {
+	cases := []struct {
+		in       string
+		name     string
+		artifact string
+		ok       bool
+	}{
+		{"image=sha256:abc", "image", "sha256:abc", true},
+		{"image=", "image", "", true},
+		{"a=b=c", "a", "b=c", true},
+		{"", "", "", false},
+		{"=sha256:abc", "", "", false},
+		{"noequals", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			name, artifact, ok := splitArtifactFlag(tc.in)
+			assert.Equal(t, tc.ok, ok)
+			assert.Equal(t, tc.name, name)
+			assert.Equal(t, tc.artifact, artifact)
 		})
 	}
 }

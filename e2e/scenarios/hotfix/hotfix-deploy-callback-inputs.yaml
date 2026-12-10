@@ -96,7 +96,10 @@ setup_workflows:
           - id: out
             run: |
               echo "image_tag=hotfix-image" >> "$GITHUB_OUTPUT"
-              echo "artifact_id=sha256:hotfix" >> "$GITHUB_OUTPUT"
+              # The digest names the triggering event, so state shows which
+              # run built the recorded image: orchestrate's push, or the
+              # hotfix finalize run's pull_request (#707).
+              echo "artifact_id=sha256:${GITHUB_EVENT_NAME}" >> "$GITHUB_OUTPUT"
   ".github/workflows/deploy.yaml": |
     name: deploy
     on:
@@ -233,5 +236,13 @@ steps:
           base_sha: commit1
           patches: [commit2]
           version: "v0.1.0-rc.0.hotfix.1"
+          # Finalize records the image the hotfix built, so the hotfix
+          # rollback lane, which reads image_digest from this field, rolls
+          # back to it rather than the pre-hotfix build (#707). Before the
+          # fix, finalize never wrote builds, and test kept the digest
+          # orchestrate's push build recorded.
+          builds:
+            app:
+              artifact_id: "sha256:pull_request"
         dev:
           sha: commit1

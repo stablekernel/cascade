@@ -724,6 +724,10 @@ type componentEnvStateYAML struct {
 	Deploys map[string]struct {
 		SHA string `yaml:"sha"`
 	} `yaml:"deploys"`
+	Builds map[string]struct {
+		SHA        string `yaml:"sha"`
+		ArtifactID string `yaml:"artifact_id"`
+	} `yaml:"builds"`
 	// Divergence fields written by the per-component hotfix and rollback finalize
 	// steps, mirroring the flat parse's ref/base_sha/patches. Component-scoped
 	// divergence nests under state.components.<name>.<env>, so a scenario can assert
@@ -1426,6 +1430,10 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 			Deploys map[string]struct {
 				SHA string `yaml:"sha"`
 			} `yaml:"deploys"`
+			Builds map[string]struct {
+				SHA        string `yaml:"sha"`
+				ArtifactID string `yaml:"artifact_id"`
+			} `yaml:"builds"`
 			// Divergence fields written by the real hotfix finalize step. Tags
 			// match the product's config.EnvState (ref/base_sha/patches). The
 			// product has no previous_version manifest key, so divergence's
@@ -1500,6 +1508,13 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 			r.ctx.RecordDeployState(env, deployName, deployState.SHA)
 			r.t.Logf("  Synced state[%s].deploys[%s] = %s", env, deployName, truncateSHA(deployState.SHA))
 		}
+
+		// And per-build state, so builds assertions can see the artifact a
+		// build recorded.
+		for buildName, buildState := range state.Builds {
+			r.ctx.RecordBuildState(env, buildName, buildState.SHA, buildState.ArtifactID)
+			r.t.Logf("  Synced state[%s].builds[%s] = %s artifact_id=%q", env, buildName, truncateSHA(buildState.SHA), buildState.ArtifactID)
+		}
 	}
 
 	// Surface the single-env Release workflow's latest_release pointer under the
@@ -1554,6 +1569,11 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 				r.ctx.RecordDeployState(key, deployName, deployState.SHA)
 				r.t.Logf("  Synced state.components[%s][%s].deploys[%s] = %s",
 					comp, env, deployName, truncateSHA(deployState.SHA))
+			}
+			for buildName, buildState := range st.Builds {
+				r.ctx.RecordBuildState(key, buildName, buildState.SHA, buildState.ArtifactID)
+				r.t.Logf("  Synced state.components[%s][%s].builds[%s] = %s artifact_id=%q",
+					comp, env, buildName, truncateSHA(buildState.SHA), buildState.ArtifactID)
 			}
 		}
 	}

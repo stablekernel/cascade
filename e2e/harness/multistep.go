@@ -506,6 +506,9 @@ type StateExpect struct {
 	Wiped     bool                     `yaml:"wiped,omitempty"`     // State should not exist
 	Unchanged bool                     `yaml:"unchanged,omitempty"` // State should match previous
 	Deploys   map[string]*DeployExpect `yaml:"deploys,omitempty"`
+	// Builds asserts per-build state (state.<env>.builds.<name>): the commit
+	// built and the artifact it recorded.
+	Builds map[string]*BuildExpect `yaml:"builds,omitempty"`
 	// Ref is the integration branch the environment is expected to track instead
 	// of trunk (e.g. "env/prod" or a hotfix branch). Matched exactly against the
 	// state's recorded divergence ref.
@@ -545,6 +548,13 @@ type StateExpect struct {
 // DeployExpect defines expected deploy state
 type DeployExpect struct {
 	SHA string `yaml:"sha,omitempty"`
+}
+
+// BuildExpect defines expected per-build state. SHA resolves commit
+// references the way DeployExpect's does; ArtifactID is matched exactly.
+type BuildExpect struct {
+	SHA        string `yaml:"sha,omitempty"`
+	ArtifactID string `yaml:"artifact_id,omitempty"`
 }
 
 // ReleaseExpectStep defines expected release state

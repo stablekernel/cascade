@@ -1115,3 +1115,45 @@ func TestEnvTipReader_ResolvesLocalAndRemoteRefs(t *testing.T) {
 		}
 	})
 }
+
+// TestRecordSubstates_BuildArtifact pins #707: finalize records the
+// artifact_id a successful hotfix build produced on builds.<name>, so the
+// hotfix rollback lane reads the hotfix's own image instead of the one from
+// before it. A failed build leaves its state alone, an empty id keeps the
+// recorded one (as orchestrate does), and an artifact for a build with no
+// result is ignored.
+func TestRecordSubstates_BuildArtifact(t *testing.T) {
+	prior := func() *config.EnvState {
+		return &config.EnvState{Builds: map[string]*config.BuildState{
+			"image":  {SHA: "old", ArtifactID: "sha256:before"},
+			"bundle": {SHA: "old", ArtifactID: "sha256:bundle-before"},
+			"docs":   {SHA: "old", ArtifactID: "sha256:docs-before"},
+			"extra":  {SHA: "old", ArtifactID: "sha256:extra-before"},
+		}}
+	}
+	f := &Finalizer{
+		deployResults:  map[string]string{},
+		buildResults:   map[string]string{"image": "success", "bundle": "failure", "docs": "success"},
+		buildArtifacts: map[string]string{},
+		actor:          "dev",
+	}
+	f.SetBuildArtifact("image", "sha256:hotfix")
+	f.SetBuildArtifact("bundle", "sha256:never")
+	f.SetBuildArtifact("docs", "")
+	f.SetBuildArtifact("extra", "sha256:no-result")
+	st := prior()
+	f.recordSubstates(st, "merge", "v1.0.0-hotfix.1", "2026-12-09T00:00:00Z")
+
+	if got := st.Builds["image"]; got.SHA != "merge" || got.ArtifactID != "sha256:hotfix" {
+		t.Errorf("image = %+v, want sha merge and the hotfix's artifact", got)
+	}
+	if got := st.Builds["bundle"]; got.SHA != "old" || got.ArtifactID != "sha256:bundle-before" {
+		t.Errorf("bundle = %+v, want a failed build's state left alone", got)
+	}
+	if got := st.Builds["docs"]; got.SHA != "merge" || got.ArtifactID != "sha256:docs-before" {
+		t.Errorf("docs = %+v, want sha merge and an empty artifact to keep the recorded one", got)
+	}
+	if got := st.Builds["extra"]; got.ArtifactID != "sha256:extra-before" {
+		t.Errorf("extra = %+v, want an artifact without a build result ignored", got)
+	}
+}
