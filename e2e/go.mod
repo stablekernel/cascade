@@ -2,7 +2,7 @@ module github.com/stablekernel/cascade/e2e
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 replace github.com/stablekernel/cascade => ../
 
