@@ -569,3 +569,88 @@ func TestAssertState_UnchangedFailsWhenAbsentEnvGainsState(t *testing.T) {
 	require.NotEmpty(t, errs)
 	assert.Contains(t, errs[0].Error(), "expected unchanged")
 }
+
+// TestAssertState_UnchangedComparesRecords proves unchanged covers the per-deploy
+// and per-build records, not just the environment's sha and version. The
+// pre-step state comes from Clone, as it does in Runner.Run, so a clone that
+// dropped these maps or shared them with the live context would fail here too.
+func TestAssertState_UnchangedComparesRecords(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(ctx *ExecutionContext)
+		want   string // empty means the state must read as unchanged
+	}{
+		{
+			name: "same records rewritten with equal values",
+			mutate: func(ctx *ExecutionContext) {
+				ctx.RecordDeployState("prod", "app", "abc123")
+				ctx.RecordBuildState("prod", "app", "abc123", "app:v1")
+			},
+		},
+		{
+			name:   "deploy sha differs",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordDeployState("prod", "app", "def456") },
+			want:   "state[prod] expected unchanged but deploys[app] changed from {SHA:abc123} to {SHA:def456}",
+		},
+		{
+			name:   "deploy added",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordDeployState("prod", "cdk", "def456") },
+			want:   "state[prod] expected unchanged but deploys[cdk] was added as {SHA:def456}",
+		},
+		{
+			name:   "deploy removed",
+			mutate: func(ctx *ExecutionContext) { delete(ctx.GetState("prod").Deploys, "app") },
+			want:   "state[prod] expected unchanged but deploys[app] was removed, was {SHA:abc123}",
+		},
+		{
+			name:   "build artifact_id differs",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "app", "abc123", "app:v2") },
+			want:   "state[prod] expected unchanged but builds[app] changed from {SHA:abc123 ArtifactID:app:v1} to {SHA:abc123 ArtifactID:app:v2}",
+		},
+		{
+			name:   "build sha differs",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "app", "def456", "app:v1") },
+			want:   "state[prod] expected unchanged but builds[app] changed from {SHA:abc123 ArtifactID:app:v1} to {SHA:def456 ArtifactID:app:v1}",
+		},
+		{
+			name:   "build added",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "web", "def456", "web:v1") },
+			want:   "state[prod] expected unchanged but builds[web] was added as {SHA:def456 ArtifactID:web:v1}",
+		},
+		{
+			name:   "build removed",
+			mutate: func(ctx *ExecutionContext) { delete(ctx.GetState("prod").Builds, "app") },
+			want:   "state[prod] expected unchanged but builds[app] was removed, was {SHA:abc123 ArtifactID:app:v1}",
+		},
+		{
+			name: "several differ, first deploy by name is reported",
+			mutate: func(ctx *ExecutionContext) {
+				ctx.RecordBuildState("prod", "app", "abc123", "app:v2")
+				for _, name := range []string{"zeta", "cdk", "beta", "app", "alpha"} {
+					ctx.RecordDeployState("prod", name, "def456")
+				}
+			},
+			want: "state[prod] expected unchanged but deploys[alpha] was added as {SHA:def456}",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := NewExecutionContext()
+			ctx.RecordState("prod", "abc123", "v1.0.0")
+			ctx.RecordDeployState("prod", "app", "abc123")
+			ctx.RecordBuildState("prod", "app", "abc123", "app:v1")
+			preState := ctx.Clone()
+
+			tt.mutate(ctx)
+
+			errs := AssertState(ctx, preState, "prod", &StateExpect{Unchanged: true})
+			if tt.want == "" {
+				assert.Empty(t, errs)
+				return
+			}
+			require.Len(t, errs, 1)
+			assert.EqualError(t, errs[0], tt.want)
+		})
+	}
+}

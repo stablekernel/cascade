@@ -3,6 +3,8 @@ package harness
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -260,6 +262,14 @@ func AssertState(ctx *ExecutionContext, preState *ExecutionContext, env string, 
 		if before.SHA != actual.SHA || before.Version != actual.Version {
 			errs = append(errs, fmt.Errorf("state[%s] expected unchanged but changed from %s/%s to %s/%s",
 				env, before.SHA, before.Version, actual.SHA, actual.Version))
+			return errs
+		}
+		change := firstRecordChange("deploys", before.Deploys, actual.Deploys)
+		if change == "" {
+			change = firstRecordChange("builds", before.Builds, actual.Builds)
+		}
+		if change != "" {
+			errs = append(errs, fmt.Errorf("state[%s] expected unchanged but %s", env, change))
 		}
 		return errs
 	}
@@ -406,6 +416,35 @@ func AssertState(ctx *ExecutionContext, preState *ExecutionContext, env string, 
 	}
 
 	return errs
+}
+
+// firstRecordChange describes the first record, in name order, that was added,
+// removed, or rewritten between two per-deploy or per-build maps. It returns ""
+// when they match. Records compare as whole structs, so a field added to
+// DeployState or BuildState is covered without a change here.
+func firstRecordChange[T comparable](kind string, before, after map[string]*T) string {
+	names := slices.Collect(maps.Keys(before))
+	for name := range after {
+		if _, ok := before[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		was, now := before[name], after[name]
+		switch {
+		case was == nil && now == nil:
+			continue
+		case was == nil:
+			return fmt.Sprintf("%s[%s] was added as %+v", kind, name, *now)
+		case now == nil:
+			return fmt.Sprintf("%s[%s] was removed, was %+v", kind, name, *was)
+		case *was != *now:
+			return fmt.Sprintf("%s[%s] changed from %+v to %+v", kind, name, *was, *now)
+		}
+	}
+	return ""
 }
 
 // buildMismatches compares per-build expectations with the synced state and
