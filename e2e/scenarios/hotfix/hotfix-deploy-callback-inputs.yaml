@@ -27,6 +27,13 @@ description: |
   text. A workflow_files contains check would stay green there, which is
   why the runtime assertion targets the job's log line instead.
 
+  The same line pins the dry_run the callback receives (#701). The caller
+  passes `${{ github.event.inputs.dry_run == 'true' }}`, and the merged run is
+  a pull_request event, where github.event.inputs is absent, so the callback
+  must receive the boolean false. The callback logs toJSON(inputs.dry_run),
+  which renders a boolean as false but a string as "false" or "", and its
+  dry_run defaults to true, so a caller that stops passing dry_run logs true.
+
   The rollback lane cannot be asserted at runtime in this scenario: driving
   it requires the deploy job to fail, and under act v0.2.99 a failed
   reusable-workflow job makes act skip every later stage of the plan, so
@@ -120,11 +127,19 @@ setup_workflows:
           release_channel:
             required: false
             type: string
+          dry_run:
+            required: false
+            type: boolean
+            default: true
     jobs:
       deploy:
         runs-on: ubuntu-latest
         steps:
-          - run: echo "hotfix deploy callback environment=${{ inputs.environment }} image_tag=${{ inputs.image_tag }} release_channel=${{ inputs.release_channel }}"
+          # DRY_RUN goes through env because the shell would strip the quotes
+          # that tell a string from a boolean if the JSON were inlined.
+          - env:
+              DRY_RUN: ${{ toJSON(inputs.dry_run) }}
+            run: echo "hotfix deploy callback environment=${{ inputs.environment }} image_tag=${{ inputs.image_tag }} release_channel=${{ inputs.release_channel }} dry_run=$DRY_RUN"
 
 steps:
   - name: "Initial app commit; assert hotfix wires the deploy input surface"
@@ -225,11 +240,11 @@ steps:
     expect:
       # The running hotfix deploy job invoked the callback with the
       # run-time-resolved target environment, the build's image_tag output,
-      # and the env_inputs[test] operator input. The marker line is emitted
-      # by the callback itself, so the assertion is red the moment any of
-      # the three stops being threaded, even though the emitted workflow
-      # source still contains the marker text.
-      expect_log: "hotfix deploy callback environment=test image_tag=hotfix-image release_channel=hotfix-stable"
+      # the env_inputs[test] operator input, and a boolean false dry_run. The
+      # marker line is emitted by the callback itself, so the assertion is red
+      # the moment any of the four stops being threaded, even though the
+      # emitted workflow source still contains the marker text.
+      expect_log: "hotfix deploy callback environment=test image_tag=hotfix-image release_channel=hotfix-stable dry_run=false"
       state:
         test:
           ref: "env/test"
