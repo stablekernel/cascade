@@ -129,24 +129,37 @@ which is a poor trade against the few hundred characters the reserve costs.
 
 A full fan-out is the right gate for a release, but it is heavy for developing one
 example repository's suite. The `workflow_dispatch` path accepts a `repos` selector
-that runs a subset of lanes:
+that runs a subset of lanes. Pass the candidate version explicitly so the run is
+reproducible:
 
 ```sh
-gh workflow run fleet-e2e.yaml -f repos=4env
+gh workflow run fleet-e2e.yaml -f cascade_version=v1.2.3-rc.1 -f repos=2env
 ```
 
 The selector accepts a single short name, or a comma or space separated list. The
 default (no input, which is also the value on the Release-triggered path) is `all`,
-which runs the full fleet. Only the suite lanes honor the selector; the repin job always
-covers the full roster so every repository stays on the version under test regardless of
-the subset. A lane the selector skips reports `skipped` and the gate treats it as
-satisfied, so a subset run still produces a meaningful verdict over exactly the lanes that
-ran.
+which runs the full fleet. Names are matched literally against the fleet roster;
+glob metacharacters are never expanded. An unknown name, an `all` mixed with other
+values, a selector made only of separators, and a dependent (`artifact-a`,
+`artifact-b`) selected without `primary` all fail the plan job before the repin job
+runs — a dependent lane mutates primary's shared external state and is skipped
+without a green primary, so that combination can only produce a partial lane. The
+plan step summary reports the selected repos, the resolved matrices and that
+prerequisite.
+
+Only the suite lanes honor the selector; the repin job always covers the full
+roster so every repository stays on the version under test regardless of the
+subset. The gate then reconciles every selected lane with the suite that actually
+ran: a selected lane that reports `skipped` fails the gate instead of passing
+silently, and a subset still produces a meaningful verdict over exactly the lanes
+that ran.
 
 A selective run never auto-promotes. The `plan` stage sets `full_run=true` only when
 the selector resolves to `all`, the `resolve` stage records that marker in the
-`full-run.txt` artifact, and auto-promote refuses to publish from anything other than
-a full run. Only a complete fleet validation is a safe release signal.
+`full-run.txt` artifact together with a `fleet-evidence.txt` record binding the run
+id, attempt, version under test and candidate commit, and auto-promote refuses to
+publish from anything other than a full run. Only a complete fleet validation is a
+safe release signal.
 
 ## Release runs once per tag
 

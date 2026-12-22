@@ -59,6 +59,17 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **fleet:** A selective `fleet-e2e` run now reconciles the requested
+  repositories with the suites that actually ran. The `repos` selector is
+  validated against the fleet roster before the repin job runs: unknown short
+  names (matched literally, globs are never expanded), `all` mixed with other
+  values, separator-only input and a dependent (`artifact-a`, `artifact-b`)
+  without `primary` are rejected with the remedy named, instead of silently
+  running a partial lane on a green gate. The aggregate gate now requires the
+  plan job to succeed and each lane's plan flag to match its job result
+  exactly — a selected lane that reports `skipped` fails the gate instead of
+  passing. The plan summary reports the selected repos, resolved matrices and
+  the dependents' primary prerequisite. (#733)
 - **hotfix:** finalize now records the image a hotfix built (#707). The
   generated finalize step passed no build results, so a hotfix never updated
   `builds.<name>` and the environment kept the artifact from before the
