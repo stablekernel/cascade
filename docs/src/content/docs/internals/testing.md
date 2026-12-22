@@ -32,6 +32,8 @@ The fleet proves the things that only real GitHub can prove: a real release obje
 
 The fleet fans out in sequenced lanes so peak live concurrency on its one shared token stays low, accepts a `repos` selector for running a single lane during development, and is cut and promoted under a nightly gate that releases only on a fully green fleet. The [Release orchestration](/cascade/internals/release-orchestration/) page documents that machinery in full.
 
+Promotion runs on positive evidence only. Auto-promote consumes the evidence artifact the fleet produced for that exact run — the resolved version, the peeled candidate commit, the full-coverage flag and the run's own id and attempt — and refuses with a stated reason when it is missing, selective, inconsistent or from another run. There is no fallback to a branch name or tag listing. If promotion was refused, do not retry the fleet run or reuse its artifacts: re-run the full fleet to produce fresh evidence for a new attempt, and confirm the rc tag still points at the validated commit before promoting. Recovering a stale or failed candidate with an old evidence set is the failure mode this gate exists to prevent. If the artifact download itself failed, the same recovery applies: re-run the full fleet rather than reusing a partially downloaded evidence set.
+
 ### Unit tests (pure logic)
 
 Underneath both layers, the Go packages carry conventional unit tests for the pure logic: version calculation, change detection, changelog assembly, manifest parsing and validation. These run on every build and are the fastest feedback loop.
