@@ -172,7 +172,7 @@ not a coverage gap.
 | `cascade plan` (diff preview) | unit plus CLI | `33-plan-diff`, `internal/plan` | The per-file unified diff is produced without writing files |
 | `lint`, `schema`, `next-version`, `detect-changes`, `generate-changelog` | unit | per-package tests | Pure logic: parsing, version calculation, change detection, changelog assembly |
 | `cascade status` and `status consistency` | unit plus harness | `27-verify-orphan`, `internal/status` | State is reported and orphan env branches are flagged, and deleted on the remote with `--fix` |
-| `branch-protection` and `environments` emit | unit plus CLI | `internal/branchprotection`, `internal/environments` | The JSON body and env config are emitted for the operator (applying them is GitHub-side) |
+| `branch-protection` and `environments` emit | unit plus CLI | `internal/branchprotection`, `internal/environments`, `cmd/cascade` producer matrix | The env config is emitted for the operator, and branch-protection emits `protection: null` plus reconciliation guidance by default — a real body only with the operator's complete `--required-check` set, and apply refuses without it (applying is GitHub-side) |
 
 ## The real-GitHub platform ceiling
 

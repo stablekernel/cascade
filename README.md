@@ -143,9 +143,10 @@ Full field-by-field detail lives in the [manifest reference](https://stablekerne
 | Reference | |
 |---|---|
 | [Manifest](https://stablekernel.github.io/cascade/reference/manifest/) | Every manifest field, its emission status, and its default. |
-| [CLI](https://stablekernel.github.io/cascade/reference/cli/) | Every command, flag, environment variable, and exit code. |
+| [CLI](https://stablekernel.github.io/cascade/reference/cli/) | Every command, flag, environment variable, and exit code — including the branch-protection reconciliation and apply gates. |
 | [Callback contract](https://stablekernel.github.io/cascade/reference/callbacks/) | The inputs and outputs your build/deploy/publish workflows exchange with cascade. |
 | [Generated workflows](https://stablekernel.github.io/cascade/reference/generated-workflows/) | The exact file set and the anatomy of each generated workflow. |
+| [Security](https://stablekernel.github.io/cascade/security/) | The shared security model and the trunk hardening checklist, including reconciled branch protection. |
 
 See the [full sidebar](https://stablekernel.github.io/cascade/) for the rest, including security and internals.
 

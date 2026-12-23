@@ -9,8 +9,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stablekernel/cascade/internal/config"
-	"github.com/stablekernel/cascade/internal/generate"
 )
+
+// reviewedChecks is a complete operator-reviewed replacement set used by the
+// reviewed-output tests.
+var reviewedChecks = []string{"ci/orchestrate", "e2e / integration"}
 
 // fullConfig returns a manifest with validate, two builds, and a deploy so the
 // reusable-caller handling has something to enumerate.
@@ -29,73 +32,159 @@ func fullConfig() *config.TrunkConfig {
 	}
 }
 
-// TestBuild_Contexts_MatchGeneratorSafeChecks asserts the required contexts equal
-// the generator's real safe check names, referenced from the same constants the
-// generator emits so the test cannot drift from the workflow.
-func TestBuild_Contexts_MatchGeneratorSafeChecks(t *testing.T) {
+// TestBuild_DefaultEmitsNullProtection is the #728 contract: cascade cannot know
+// which check-run contexts report on pull requests (the orchestrate workflow
+// runs on push/dispatch only), so the default payload must not recommend ANY
+// required context. protection is null at the envelope level and the guidance
+// names the branch, the reconciliation requirement, and the no-apply condition.
+func TestBuild_DefaultEmitsNullProtection(t *testing.T) {
 	p := Build(fullConfig(), "main")
 
-	want := []string{generate.FinalizeJobName, generate.SetupJobName} // sorted
-	assert.Equal(t, want, p.Protection.RequiredStatusChecks.Contexts)
-}
-
-// TestBuild_Safety_NoBareDisplayNameRequired is the safety invariant: a manifest
-// with validate+build+deploy must never put a bare reusable-caller DisplayName
-// into required contexts (it would never match and would block every PR). Only
-// Setup and Finalize may appear, and the DisplayNames are surfaced under
-// operator_todo as "<DisplayName> / <inner-job>" placeholders instead.
-func TestBuild_Safety_NoBareDisplayNameRequired(t *testing.T) {
-	cfg := fullConfig()
-	p := Build(cfg, "main")
-
-	contexts := p.Protection.RequiredStatusChecks.Contexts
-	assert.ElementsMatch(t, []string{generate.SetupJobName, generate.FinalizeJobName}, contexts)
-
-	// Every reusable-caller DisplayName must be absent from required contexts.
-	graph := generate.BuildDependencyGraph(cfg)
-	require.NotEmpty(t, graph.Order)
-	for _, jobID := range graph.Order {
-		display := graph.Nodes[jobID].DisplayName
-		assert.NotContains(t, contexts, display,
-			"bare DisplayName %q must never be a required context", display)
-		// And it must appear as a completion placeholder in operator_todo.
-		assert.Contains(t, p.OperatorTodo.CompleteTheseContexts, display+" / "+innerJobPlaceholder)
-	}
-
-	// Spot-check the concrete DisplayNames the generator produces.
-	for _, bare := range []string{"Validate (validate)", "Build (app)", "Build (services)", "Deploy (services)"} {
-		assert.NotContains(t, contexts, bare)
-	}
-}
-
-// TestBuild_NoCallbacks_EmptyTodoStable confirms complete_these_contexts is an
-// emitted (non-nil) empty array when there are no validate/build/deploy nodes.
-func TestBuild_NoCallbacks_EmptyTodoStable(t *testing.T) {
-	p := Build(&config.TrunkConfig{}, "main")
-
+	assert.Nil(t, p.Protection, "default payload must not recommend a protection body")
 	assert.NotNil(t, p.OperatorTodo.CompleteTheseContexts)
 	assert.Empty(t, p.OperatorTodo.CompleteTheseContexts)
 
-	out, err := Marshal(p)
-	require.NoError(t, err)
-	assert.Contains(t, string(out), `"complete_these_contexts": []`)
+	assert.Contains(t, p.OperatorTodo.Note, "main", "note must name the target branch")
+	assert.Contains(t, p.OperatorTodo.Note, "required-check", "note must name the reconciliation flag")
+	assert.Contains(t, p.OperatorTodo.Note, "refuse", "note must state the no-apply condition")
 }
 
-// TestMarshal_Deterministic asserts the same manifest yields byte-identical output.
-func TestMarshal_Deterministic(t *testing.T) {
+// TestBuild_DefaultNeverSuggestsPipingToPUT proves the default guidance no
+// longer suggests piping the (now null) template into a PUT.
+func TestBuild_DefaultNeverSuggestsPipingToPUT(t *testing.T) {
+	p := Build(fullConfig(), "main")
+
+	assert.NotContains(t, p.OperatorTodo.Note, "jq .protection")
+	assert.NotContains(t, p.OperatorTodo.Note, "gh api -X PUT")
+}
+
+// TestBuild_DefaultNoGeneratorJobNamesRequired proves no generator job name
+// (Setup, Finalize, or a reusable-caller DisplayName) leaks into the default
+// payload as a requirement or a completion placeholder.
+func TestBuild_DefaultNoGeneratorJobNamesRequired(t *testing.T) {
 	cfg := fullConfig()
-	a, err := Marshal(Build(cfg, "main"))
+	p := Build(cfg, "main")
+
+	out, err := Marshal(p)
 	require.NoError(t, err)
-	b, err := Marshal(Build(cfg, "main"))
+
+	assert.NotContains(t, string(out), "Setup")
+	assert.NotContains(t, string(out), "Finalize")
+	assert.NotContains(t, string(out), "Build (app)")
+
+	// And no placeholder enumeration either: the operator supplies the complete
+	// reviewed set themselves.
+	assert.NotContains(t, string(out), innerJobPlaceholder)
+}
+
+// TestMarshal_DefaultPayloadHasNullProtection confirms the default emission
+// carries "protection": null at the envelope level.
+func TestMarshal_DefaultPayloadHasNullProtection(t *testing.T) {
+	out, err := Marshal(Build(fullConfig(), "main"))
 	require.NoError(t, err)
-	assert.Equal(t, a, b)
-	assert.True(t, strings.HasSuffix(string(a), "}\n"), "exactly one trailing newline")
+	assert.Contains(t, string(out), `"protection": null`)
+
+	var generic map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(out, &generic))
+	assert.Contains(t, generic, "protection")
+	assert.JSONEq(t, "null", string(generic["protection"]))
+}
+
+// TestBuildReviewed_ProducesApplicableBody proves an explicit operator-reviewed
+// complete replacement set yields a real, applicable protection body with the
+// retained defaults, the exact supplied contexts, and guidance that names the
+// branch and the replacement semantics.
+func TestBuildReviewed_ProducesApplicableBody(t *testing.T) {
+	p, err := BuildReviewed(fullConfig(), "main", reviewedChecks)
+	require.NoError(t, err)
+
+	require.NotNil(t, p.Protection)
+	assert.True(t, p.Protection.EnforceAdmins)
+	assert.True(t, p.Protection.RequiredStatusChecks.Strict)
+	assert.Equal(t, 1, p.Protection.RequiredPullRequestReviews.RequiredApprovingReviewCount)
+	assert.True(t, p.Protection.RequiredPullRequestReviews.DismissStaleReviews)
+	assert.False(t, p.Protection.RequiredPullRequestReviews.RequireCodeOwnerReviews)
+	assert.True(t, p.Protection.RequiredLinearHistory)
+	assert.False(t, p.Protection.AllowForcePushes)
+	assert.False(t, p.Protection.AllowDeletions)
+	assert.True(t, p.Protection.RequiredConversationResolution)
+	assert.Nil(t, p.Protection.Restrictions)
+
+	assert.Equal(t, []string{"ci/orchestrate", "e2e / integration"}, p.Protection.RequiredStatusChecks.Contexts)
+
+	assert.Contains(t, p.OperatorTodo.Note, "main")
+	assert.Contains(t, p.OperatorTodo.Note, "replace", "reviewed note must state the PUT replaces the whole protection")
+}
+
+// TestBuildReviewed_RejectsBlankAndPlaceholderEntries proves blank and
+// placeholder entries are refused before anything is emitted or applied.
+func TestBuildReviewed_RejectsBlankAndPlaceholderEntries(t *testing.T) {
+	for _, bad := range []string{"", "   ", "\t", "<inner-job>", "Build (app) / <inner-job>"} {
+		p, err := BuildReviewed(fullConfig(), "main", []string{"ci/orchestrate", bad})
+		assert.Error(t, err, "context %q must be refused", bad)
+		assert.Nil(t, p.Protection)
+	}
+}
+
+// TestBuildReviewed_RejectsInvalidUTF8 proves a context that is not valid
+// UTF-8 is refused before any JSON is produced: encoding/json would silently
+// rewrite the invalid bytes to U+FFFD on marshal, so the applied name would
+// not match the reviewed name. Refusing at the payload seam covers both the
+// emit and the apply paths.
+func TestBuildReviewed_RejectsInvalidUTF8(t *testing.T) {
+	p, err := BuildReviewed(fullConfig(), "main", []string{"test\xff"})
+	assert.Error(t, err, "an invalid-UTF-8 context must be refused")
+	assert.Nil(t, p.Protection)
+	assert.Contains(t, err.Error(), "UTF-8")
+
+	// The refusal must trigger even when the invalid entry rides along with a
+	// valid one, in either position.
+	p, err = BuildReviewed(fullConfig(), "main", []string{"ci/orchestrate", "test\xff"})
+	assert.Error(t, err)
+	assert.Nil(t, p.Protection)
+}
+
+// TestBuildReviewed_DeduplicatesAndSorts proves exact duplicates collapse and
+// the emitted order is sorted, keeping each name exact.
+func TestBuildReviewed_DeduplicatesAndSorts(t *testing.T) {
+	p, err := BuildReviewed(fullConfig(), "main", []string{"zeta/check", "ci/orchestrate", "zeta/check"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ci/orchestrate", "zeta/check"}, p.Protection.RequiredStatusChecks.Contexts)
+}
+
+// TestBuildReviewed_RequiresAtLeastOneContext proves an empty reviewed set is
+// refused: an applicable body with no required checks is not a valid outcome.
+func TestBuildReviewed_RequiresAtLeastOneContext(t *testing.T) {
+	p, err := BuildReviewed(fullConfig(), "main", nil)
+	assert.Error(t, err)
+	assert.Nil(t, p.Protection)
+
+	p, err = BuildReviewed(fullConfig(), "main", []string{})
+	assert.Error(t, err)
+	assert.Nil(t, p.Protection)
+}
+
+// TestMarshal_Deterministic asserts the same manifest yields byte-identical
+// output, in both the default and the reviewed mode.
+func TestMarshal_Deterministic(t *testing.T) {
+	for name, p := range map[string]Payload{
+		"default":  Build(fullConfig(), "main"),
+		"reviewed": mustBuildReviewed(t, fullConfig(), "main", reviewedChecks),
+	} {
+		a, err := Marshal(p)
+		require.NoError(t, err)
+		b, err := Marshal(p)
+		require.NoError(t, err)
+		assert.Equal(t, a, b, name)
+		assert.True(t, strings.HasSuffix(string(a), "}\n"), name+": exactly one trailing newline")
+	}
 }
 
 // TestMarshal_RoundTrips confirms the emitted bytes are valid JSON with the
-// expected wrapper shape.
+// expected wrapper shape, and that a reviewed .protection round-trips back into
+// the typed struct.
 func TestMarshal_RoundTrips(t *testing.T) {
-	out, err := Marshal(Build(fullConfig(), "main"))
+	out, err := Marshal(mustBuildReviewed(t, fullConfig(), "main", reviewedChecks))
 	require.NoError(t, err)
 
 	var generic map[string]json.RawMessage
@@ -103,35 +192,23 @@ func TestMarshal_RoundTrips(t *testing.T) {
 	assert.Contains(t, generic, "protection")
 	assert.Contains(t, generic, "operator_todo")
 
-	// .protection must round-trip back into the typed struct.
 	var prot Protection
 	require.NoError(t, json.Unmarshal(generic["protection"], &prot))
-	assert.ElementsMatch(t, []string{generate.SetupJobName, generate.FinalizeJobName},
-		prot.RequiredStatusChecks.Contexts)
+	assert.Equal(t, []string{"ci/orchestrate", "e2e / integration"}, prot.RequiredStatusChecks.Contexts)
 }
 
-// TestBuild_DefaultsWellFormed asserts the protection defaults match the decided
-// contract and the hotfix advisory (enforce_admins true, one approval, strict).
-func TestBuild_DefaultsWellFormed(t *testing.T) {
-	p := Build(fullConfig(), "main")
-	prot := p.Protection
-
-	assert.True(t, prot.EnforceAdmins)
-	assert.True(t, prot.RequiredStatusChecks.Strict)
-	assert.Equal(t, 1, prot.RequiredPullRequestReviews.RequiredApprovingReviewCount)
-	assert.True(t, prot.RequiredPullRequestReviews.DismissStaleReviews)
-	assert.False(t, prot.RequiredPullRequestReviews.RequireCodeOwnerReviews)
-	assert.True(t, prot.RequiredLinearHistory)
-	assert.False(t, prot.AllowForcePushes)
-	assert.False(t, prot.AllowDeletions)
-	assert.True(t, prot.RequiredConversationResolution)
-	assert.Nil(t, prot.Restrictions)
-}
-
-// TestMarshal_RestrictionsNullPresent confirms restrictions is present as null in
-// the emitted JSON (GitHub requires the key; null means no push restriction).
+// TestMarshal_RestrictionsNullPresent confirms restrictions is present as null
+// in the reviewed body (GitHub requires the key; null means no push restriction).
 func TestMarshal_RestrictionsNullPresent(t *testing.T) {
-	out, err := Marshal(Build(fullConfig(), "main"))
+	out, err := Marshal(mustBuildReviewed(t, fullConfig(), "main", reviewedChecks))
 	require.NoError(t, err)
 	assert.Contains(t, string(out), `"restrictions": null`)
+}
+
+// mustBuildReviewed is BuildReviewed with the error turned into a test failure.
+func mustBuildReviewed(t *testing.T, cfg *config.TrunkConfig, branch string, contexts []string) Payload {
+	t.Helper()
+	p, err := BuildReviewed(cfg, branch, contexts)
+	require.NoError(t, err)
+	return p
 }

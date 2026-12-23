@@ -59,6 +59,29 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **branch-protection:** The command no longer recommends required status checks
+  that never run on pull requests. The default emission carries
+  `"protection": null` — cascade cannot know which check-run contexts report on
+  your pull requests, because the orchestration jobs run on push (when the
+  topology enables it) and `workflow_dispatch` — on a dispatch-only topology
+  there is no push either — not `pull_request`, and the reusable-workflow caller
+  jobs' inner names live in workflows cascade does not author — so applying the
+  previously recommended body could have blocked every pull request for as
+  long as that requirement stood (generated YAML cannot exclude an unrelated
+  producer reporting the same name). Generated YAML cannot exclude unrelated
+  producers, so reconcile the actual reporting set yourself.
+  Reconcile the complete set of checks that actually report on your pull
+  requests yourself and pass it with the new repeatable `--required-check` flag
+  (one context per flag, exact names, no comma splitting, deduplicated and
+  sorted) for an applicable body carrying the retained defaults. That body is a
+  complete replacement set: the PUT it backs replaces the branch's entire
+  protection configuration, so reconcile anything it cannot express (rulesets,
+  app-bound checks, nondefault restrictions) externally. `--apply` now refuses
+  before any network call without a reviewed set — even with a token,
+  repository and `--output` file available — and the applier refuses a body
+  with no required checks at the PUT boundary; `--dry-run` previews the
+  refusal without error. The generated workflows, triggers and jobs are
+  unchanged.
 - **fleet:** A selective `fleet-e2e` run now reconciles the requested
   repositories with the suites that actually ran. The `repos` selector is
   validated against the fleet roster before the repin job runs: unknown short

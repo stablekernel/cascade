@@ -103,22 +103,22 @@ Flags: `-c/--config` (auto-detects `.github/manifest.yaml`), `--manifest-key`, `
 
 ## Branch protection
 
-`cascade branch-protection` emits the JSON body for GitHub's branch-protection API, built from the required Setup and Finalize jobs that run on every pipeline run:
+`cascade branch-protection` emits a JSON wrapper for GitHub's branch-protection API. By default it recommends no protection body at all, because cascade cannot know which check-run contexts report on your pull requests: the orchestration jobs (Setup, and Finalize gated on setup's success) run on push (when the topology enables it) and workflow_dispatch, not `pull_request`, and the reusable-workflow caller jobs' inner names live in workflows cascade does not author. Requiring a context that does not report on pull requests could block every pull request (an unrelated producer reporting the same name would keep one green — a matching name alone proves neither the producer's identity nor its success):
 
 ```bash
 cascade branch-protection --branch main
 ```
 
-The output has two keys: `protection` (the exact PUT body) and `operator_todo`. Apply it the same way:
+The output has two keys: `protection` (the PUT body, or `null` by default) and `operator_todo`. Reconcile the complete set of checks that actually report on your pull requests yourself — export the current settings, verify which contexts each producer runs on real pull requests and merge-queue groups — then pass that complete replacement set for an applicable body:
 
 ```bash
-cascade branch-protection | jq .protection | \
-  gh api -X PUT repos/OWNER/REPO/branches/main/protection --input -
+cascade branch-protection --branch main \
+  --required-check 'ci / validate' --required-check 'e2e / integration'
 ```
 
-The required-status-checks list only ever contains the cascade-controlled Setup and Finalize jobs, since those are the only contexts cascade knows the exact name of; applying `.protection` as-is never blocks a pull request. Your validate, build, and deploy callback jobs are not required automatically, because cascade knows their display-name prefix but not the inner job name GitHub appends to form the real check-run context. Complete those from `operator_todo.complete_these_contexts`, which lists `"<DisplayName> / <inner-job>"` placeholders for you to fill in.
+With `--required-check` (one flag per context, exact names, no comma splitting), `protection` carries the full body: your contexts plus the retained defaults (one approving review, dismiss stale reviews, enforce admins, strict, linear history, conversation resolution). That PUT replaces the branch's entire protection configuration, so anything it cannot express (rulesets, app-bound checks, nondefault restrictions) must be reconciled externally.
 
-Pass `--apply` to PUT the body directly instead of emitting JSON; it requires a scoped, repo-admin token via `--token` (or `GITHUB_TOKEN`), plus `--repo` (default `GITHUB_REPOSITORY`) and `--api-url` (default `GITHUB_API_URL`, then `https://api.github.com`).
+Pass `--apply` to PUT the body directly instead of emitting JSON; it requires a scoped, repo-admin token via `--token` (or `GITHUB_TOKEN`), plus `--repo` (default `GITHUB_REPOSITORY`) and `--api-url` (default `GITHUB_API_URL`, then `https://api.github.com`). Without `--required-check`, `--apply` refuses before any network call; `--dry-run` previews that refusal without error. Export and keep the prior settings so the change can be reverted.
 
 ## The runner-override caveat
 
