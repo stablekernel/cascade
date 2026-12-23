@@ -1,8 +1,11 @@
 package generate
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -739,7 +742,10 @@ func TestGenerateChecksOnly_QuotesTheReducedManifestPath(t *testing.T) {
 		validate, rerr := os.ReadFile(filepath.Join(wf, "cascade-validate.yaml"))
 		require.NoError(t, rerr)
 		assert.Contains(t, string(validate), "- .github/team config.yaml", "the YAML paths filter item stays plain")
-		assert.Contains(t, string(validate), "MANIFEST_FILE=\"'.github/team config.yaml'\"", "the shell embed is the quoted argument")
+		assert.Contains(t, string(validate), "MANIFEST_FILE='.github/team config.yaml'",
+			"the assignment value is the shell-quoted argument: exactly one quoting layer")
+		assert.NotContains(t, string(validate), `MANIFEST_FILE="'`,
+			"a quoted argument inside double quotes turns the quotes into filename bytes")
 		preview, rerr := os.ReadFile(filepath.Join(wf, "cascade-pr-preview.yaml"))
 		require.NoError(t, rerr)
 		assert.Contains(t, string(preview), "--config '.github/team config.yaml'")
@@ -759,6 +765,7 @@ func TestChecksOnly_OrdinaryOutputKeepsTheHistoricalSpelling(t *testing.T) {
 				c.ChecksOnly = false
 				c.DriftCheck = &config.DriftCheckConfig{Enabled: true}
 				c.PRPreview = &config.PRPreviewConfig{Enabled: boolPtr(true)}
+				c.ValidateCheck = &config.ValidateCheckConfig{Enabled: boolPtr(true)}
 			})
 			manifest := filepath.Join(dir, ".github", name)
 			require.NoError(t, os.Rename(filepath.Join(dir, ".github", "manifest.yaml"), manifest))
@@ -793,6 +800,138 @@ func TestChecksOnly_OrdinaryOutputKeepsTheHistoricalSpelling(t *testing.T) {
 			require.NoError(t, rerr)
 			assert.NotContains(t, string(preview), "'"+".github/"+name+"'")
 			assert.Contains(t, string(preview), "--config .github/"+name)
+			// The historical MANIFEST_FILE assignment embeds the plain path
+			// inside double quotes; the checks-only quoting change must not
+			// touch it.
+			validate, rerr := os.ReadFile(filepath.Join(dir, ".github", "workflows", "cascade-validate.yaml"))
+			require.NoError(t, rerr)
+			assert.Contains(t, string(validate), `MANIFEST_FILE=".github/`+name+`"`,
+				"ordinary assignment keeps the historical plain path inside double quotes")
+			assert.NotContains(t, string(validate), `MANIFEST_FILE="'`)
+		}
+	}
+}
+
+// checksOnlyStepScript is one emitted workflow step's run script.
+// checksOnlySteps picks every step of an emitted workflow that assigns
+// MANIFEST_FILE, in file order.
+type checksOnlyStepScript struct {
+	Name string `yaml:"name"`
+	Run  string `yaml:"run"`
+}
+
+func checksOnlySteps(t *testing.T, path string) []checksOnlyStepScript {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var doc struct {
+		Jobs map[string]struct {
+			Steps []checksOnlyStepScript `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(body, &doc))
+	var out []checksOnlyStepScript
+	for _, job := range doc.Jobs {
+		for _, s := range job.Steps {
+			if strings.Contains(s.Run, "MANIFEST_FILE=") {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// runChecksOnlyScript executes an emitted run script exactly as written, with
+// a fake cascade (which accepts --config only when it arrives as one exact
+// argv element) and a fake jq (so the JSON gate does not depend on the host)
+// first on PATH, and the manifest root as the working directory. It returns
+// the script's exit code.
+func runChecksOnlyScript(t *testing.T, bash, dir, fakeBin, script, want string) int {
+	t.Helper()
+	cmd := exec.Command(bash, "-e", "-c", script)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"), "WANT="+want)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	t.Fatalf("running emitted script: %v: %s", err, out)
+	return -1
+}
+
+// checksOnlyDoubleWrappedAssignment restores the historical broken spelling
+// the review caught: a shell-quoted argument placed inside double quotes,
+// where the single quotes become literal filename bytes. Every MANIFEST_FILE
+// assignment in the script is rewritten to that form.
+func checksOnlyDoubleWrappedAssignment(script, want string) string {
+	return regexp.MustCompile(`(?m)^(\s*)MANIFEST_FILE=.*$`).
+		ReplaceAllString(script, "${1}MANIFEST_FILE=\"'"+want+"'\"")
+}
+
+// TestChecksOnly_ReducedAssignmentsExecute is runtime proof for the reduced
+// MANIFEST_FILE assignments (#732 review follow-up): the validate lint step
+// and both merge-queue steps are executed exactly as emitted, so the
+// assignment value must reach the fake cascade as one argv element equal to
+// the re-rooted manifest path, and the validate step's existence guard must
+// find the real file. A metacharacter name — plus sign, @ sign, space,
+// embedded quote — and the inert default all pass in both install modes.
+// Restoring the historical double-wrapped assignment on any one step must
+// fail at runtime.
+func TestChecksOnly_ReducedAssignmentsExecute(t *testing.T) {
+	bash, err := exec.LookPath("/bin/bash")
+	require.NoError(t, err, "the runtime proof shells the emitted step scripts")
+
+	for _, mode := range []cliInstallMode{cliInstallModeAction, cliInstallModeBinary} {
+		for _, name := range []string{
+			"manifest.yaml",      // shell-inert: the default spelling
+			"team+api.yaml",      // plus sign
+			"app@prod.yml",       // @ sign
+			"team config.yaml",   // space
+			"team's checks.yaml", // embedded quote exercises the '\'' escape
+		} {
+			t.Run(mode.String()+"/"+name, func(t *testing.T) {
+				dir := writeChecksOnlyManifest(t, func(c *config.TrunkConfig) {
+					c.MergeQueue = &config.MergeQueueConfig{Enabled: true}
+					c.ValidateCheck = &config.ValidateCheckConfig{Enabled: boolPtr(true)}
+				})
+				manifest := filepath.Join(dir, ".github", name)
+				require.NoError(t, os.Rename(filepath.Join(dir, ".github", "manifest.yaml"), manifest))
+
+				chdir(t, dir)
+				require.NoError(t, runGenerateWorkflow(generateOptions{
+					configPath:     manifest,
+					manifestKey:    config.DefaultManifestKey,
+					cliInstallMode: mode,
+					force:          true,
+				}))
+
+				want := ".github/" + name
+				fakeBin := t.TempDir()
+				// The fake cascade scans argv for the value after --config and
+				// exits 43 on anything but one exact element equal to WANT.
+				require.NoError(t, os.WriteFile(filepath.Join(fakeBin, "cascade"), []byte("#!/bin/bash\nprev=\"\"\nfor a in \"$@\"; do\n  if [[ \"$prev\" == \"--config\" && \"$a\" != \"$WANT\" ]]; then\n    echo \"cascade fake: --config got '$a', want '$WANT'\" >&2\n    exit 43\n  fi\n  prev=\"$a\"\ndone\necho '{\"valid\":true}'\n"), 0o755))
+				// The fake jq keeps the emitted JSON gate hermetic: it always
+				// reports valid, so a passing run proves only what this test
+				// owns — the file lookup and the argv shape.
+				require.NoError(t, os.WriteFile(filepath.Join(fakeBin, "jq"), []byte("#!/bin/bash\ncat > /dev/null\necho true\n"), 0o755))
+
+				for _, wf := range []string{"cascade-validate.yaml", "cascade-merge-queue.yaml"} {
+					steps := checksOnlySteps(t, filepath.Join(dir, ".github", "workflows", wf))
+					require.NotEmpty(t, steps, wf+" must carry MANIFEST_FILE steps")
+					for _, step := range steps {
+						code := runChecksOnlyScript(t, bash, dir, fakeBin, step.Run, want)
+						assert.Equal(t, 0, code, "%s step %q: the emitted assignment must execute as one argument", wf, step.Name)
+
+						mutant := checksOnlyDoubleWrappedAssignment(step.Run, want)
+						code = runChecksOnlyScript(t, bash, dir, fakeBin, mutant, want)
+						assert.NotEqual(t, 0, code, "%s step %q: the historical double-wrapped assignment must fail", wf, step.Name)
+					}
+				}
+			})
 		}
 	}
 }

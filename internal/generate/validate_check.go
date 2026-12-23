@@ -48,12 +48,6 @@ func (g *ValidateCheckGenerator) getManifestFilePath() string {
 	return g.manifestPathForEmbed(g.config, g.baseDir)
 }
 
-// getManifestFileArg is the shell-argument form of getManifestFilePath for
-// run: script embeds; YAML items and comments keep the plain spelling.
-func (g *ValidateCheckGenerator) getManifestFileArg() string {
-	return g.manifestFileArg(g.config, g.baseDir)
-}
-
 // Generate renders the manifest-validation PR-check workflow.
 func (g *ValidateCheckGenerator) Generate() (string, error) {
 	var sb strings.Builder
@@ -124,7 +118,7 @@ func (g *ValidateCheckGenerator) writeJob(sb *strings.Builder) {
 	sb.WriteString("        env:\n")
 	sb.WriteString("          GH_TOKEN: ${{ github.token }}\n")
 	sb.WriteString("        run: |\n")
-	fmt.Fprintf(sb, "          MANIFEST_FILE=\"%s\"\n", g.getManifestFileArg())
+	fmt.Fprintf(sb, "          MANIFEST_FILE=%s\n", g.manifestFileAssignment(g.config, g.baseDir))
 	sb.WriteString("          if [[ ! -f \"$MANIFEST_FILE\" ]]; then\n")
 	sb.WriteString("            echo \"::error::$MANIFEST_FILE not found\"\n")
 	sb.WriteString("            exit 1\n")

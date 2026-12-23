@@ -114,6 +114,21 @@ func (h *installModeHolder) manifestFileArg(cfg *config.TrunkConfig, baseDir str
 	return shellSafeManifestArg(path)
 }
 
+// manifestFileAssignment renders the right-hand side of a MANIFEST_FILE=
+// shell assignment with exactly one quoting layer (#732). A normal install
+// keeps the historical plain path inside double quotes so its committed
+// workflows stay byte-identical. The checks-only render reuses the single
+// shell-quoted argument verbatim: as an assignment value it is already one
+// complete quoting layer, and wrapping it a second time would turn its
+// quotes into literal filename bytes.
+func (h *installModeHolder) manifestFileAssignment(cfg *config.TrunkConfig, baseDir string) string {
+	path := h.manifestPathForEmbed(cfg, baseDir)
+	if !h.reduceManifestPath {
+		return "\"" + path + "\""
+	}
+	return shellSafeManifestArg(path)
+}
+
 // setupCLIStep describes a single emission of the "Setup CLI" step that installs
 // the cascade binary. Every generator routes its setup-cli emission through
 // writeSetupCLIStep so the install logic has exactly one source.
