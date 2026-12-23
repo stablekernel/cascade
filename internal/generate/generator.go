@@ -2657,13 +2657,14 @@ func effectiveArtifactIDExpr(jobName string, retries int) string {
 	if retries <= 0 {
 		return fmt.Sprintf("${{ needs.%s.outputs.artifact_id }}", jobName)
 	}
-	clauses := make([]string, 0, retries+1)
-	for attempt := 0; attempt <= retries; attempt++ {
-		id := jobName
-		if attempt > 0 {
-			id = fmt.Sprintf("%s-retry-%d", jobName, attempt)
-		}
-		clauses = append(clauses, fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.artifact_id)", id, id))
+	// Seed with the base clause and let retryShimJobIDs own the shim names and
+	// bounds (validated 0..3 at parse). Computing the capacity as retries+1
+	// here would overflow for an unvalidated value before any bound check ran,
+	// and the old attempt<=retries loop wraps around at MaxInt; deriving the
+	// ladder from the shared helper keeps one bounded source of truth.
+	clauses := []string{fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.artifact_id)", jobName, jobName)}
+	for _, shim := range retryShimJobIDs(jobName, retries) {
+		clauses = append(clauses, fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.artifact_id)", shim, shim))
 	}
 	return fmt.Sprintf("${{ %s || '' }}", strings.Join(clauses, " || "))
 }

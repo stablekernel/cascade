@@ -395,8 +395,10 @@ func (g *GiteaContainer) GetBranchSHA(ctx context.Context, repo *Repo, branch st
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("failed to get branch info: %s - %s", resp.Status, string(respBody))
+		// Fixed category only: the response body can carry arbitrary text
+		// (error pages, proxy banners), which must never flow into error
+		// strings that tests and diagnostics print.
+		return "", fmt.Errorf("failed to get branch info: %s", resp.Status)
 	}
 
 	var result struct {

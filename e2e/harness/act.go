@@ -25,6 +25,11 @@ type ActRunner struct {
 	giteaURL    string // External Gitea URL (http://host.docker.internal:<port>)
 	giteaToken  string // Basic auth credentials
 	networkName string // Docker network name for job containers
+	// version is the act binary version reported by `act --version` after the
+	// verified install, sanitized to a single printable line. Empty means the
+	// version was never captured (the expected-failure diagnostic then reports
+	// act=unknown rather than implying a known runner).
+	version string
 }
 
 // RunOpts configures a workflow run
@@ -129,8 +134,11 @@ func NewActRunner(ctx context.Context, giteaURL, giteaToken, networkName string,
 
 	// Install act in the container, verifying the binary actually lands and
 	// retrying the transient network hiccups that the install script is prone
-	// to. The real *DockerContainer satisfies containerExecer directly.
-	if err := installActWithVerify(ctx, container, actInstallMaxAttempts); err != nil {
+	// to. The real *DockerContainer satisfies containerExecer directly. The
+	// captured version feeds the expected-failure diagnostic's runner identity
+	// (empty means the diagnostic reports unknown).
+	actVersion, err := installActWithVerify(ctx, container, actInstallMaxAttempts)
+	if err != nil {
 		_ = container.Terminate(ctx) // Best-effort cleanup
 		return nil, err
 	}
@@ -175,6 +183,7 @@ EOF`, actRunnerImage)
 		giteaURL:    giteaURL,
 		giteaToken:  giteaToken,
 		networkName: networkName,
+		version:     actVersion,
 	}, nil
 }
 
@@ -201,7 +210,9 @@ var actInstallBackoff = func(attempt int) time.Duration {
 }
 
 // installActWithVerify installs the act binary into the container and confirms
-// it is actually runnable, retrying transient failures up to maxAttempts.
+// it is actually runnable, retrying transient failures up to maxAttempts, then
+// captures the runner version for the expected-failure diagnostic (empty on a
+// version-capture failure: the diagnostic reports unknown, not a guess).
 //
 // This exists because container Exec returns a non-nil error ONLY for a Docker
 // API/transport failure, NOT when the executed command exits non-zero. The
@@ -213,7 +224,7 @@ var actInstallBackoff = func(attempt int) time.Duration {
 // both gates. A bounded retry with backoff absorbs the transient hiccup that is
 // the usual cause; the final failure surfaces the failing command output so the
 // real reason is not lost.
-func installActWithVerify(ctx context.Context, exec containerExecer, maxAttempts int) error {
+func installActWithVerify(ctx context.Context, exec containerExecer, maxAttempts int) (string, error) {
 	const installScript = "curl -sSf https://raw.githubusercontent.com/nektos/act/master/install.sh | bash -s -- -b /usr/local/bin"
 
 	var lastErr error
@@ -221,7 +232,7 @@ func installActWithVerify(ctx context.Context, exec containerExecer, maxAttempts
 		if attempt > 1 {
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("act install cancelled after %d attempt(s): %w", attempt-1, ctx.Err())
+				return "", fmt.Errorf("act install cancelled after %d attempt(s): %w", attempt-1, ctx.Err())
 			case <-time.After(actInstallBackoff(attempt - 1)):
 			}
 		}
@@ -246,10 +257,39 @@ func installActWithVerify(ctx context.Context, exec containerExecer, maxAttempts
 			continue
 		}
 
-		return nil
+		version, versionErr := captureActVersion(ctx, exec)
+		if versionErr != nil {
+			// Non-fatal: the install is verified; only the diagnostic's runner
+			// identity stays unknown.
+			return "", nil
+		}
+		return version, nil
 	}
 
-	return fmt.Errorf("failed to install act after %d attempt(s): %w", maxAttempts, lastErr)
+	return "", fmt.Errorf("failed to install act after %d attempt(s): %w", maxAttempts, lastErr)
+}
+
+// captureActVersion execs `act --version` and sanitizes the first output line
+// to a bounded printable token. Any failure or odd shape returns an error so
+// the caller reports unknown rather than trusting an unvalidated string.
+func captureActVersion(ctx context.Context, exec containerExecer) (string, error) {
+	code, reader, err := exec.Exec(ctx, []string{"bash", "-c", "act --version 2>/dev/null | head -1"}, tcexec.Multiplexed())
+	if err != nil {
+		return "", fmt.Errorf("act version exec failed: %w", err)
+	}
+	if code != 0 {
+		return "", fmt.Errorf("act version exited %d", code)
+	}
+	out := strings.TrimSpace(readExecOutput(reader))
+	if out == "" || len(out) > 64 {
+		return "", fmt.Errorf("act version output missing or oversized (%d bytes)", len(out))
+	}
+	for _, r := range out {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("act version output carries control characters")
+		}
+	}
+	return out, nil
 }
 
 // assertNodeMajorAtLeast execs `node --version` inside the act container and

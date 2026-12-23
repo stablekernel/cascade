@@ -4,15 +4,27 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Runner executes multi-step scenarios
+// actVersion returns the captured act runner version, or an empty string when
+// the runner never reported one (the diagnostic then says unknown).
+func (r *Runner) actVersion() string {
+	if r.harness == nil || r.harness.act == nil {
+		return ""
+	}
+	return r.harness.act.version
+}
+
+// Runner executes scenarios
 type Runner struct {
 	t                  *testing.T
 	ctx                *ExecutionContext
@@ -1115,6 +1127,20 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 		r.t.Logf("  DEBUG /tmp/repo: %s", debugOut.String())
 	}
 
+	// The expected-failure diagnostic compares this pre-run origin snapshot
+	// with the post-sync one, so a hosted red distinguishes "the state write
+	// never ran" (tip and rows unchanged) from "the write ran but the
+	// assertion read the wrong thing" (tip advanced). Snapshot only on the
+	// sync path: no extra Gitea reads on the ordinary pass.
+	diagAggregateEnv := ""
+	if len(config.EnvironmentNames()) == 0 {
+		diagAggregateEnv = "prerelease"
+	}
+	var preRun *originStateSnapshot
+	if expectFailure && syncOnFailure {
+		preRun = r.snapshotOriginState(ctx, config, diagAggregateEnv)
+	}
+
 	// Determine the branch ref
 	branch := config.TrunkBranch
 	if branch == "" {
@@ -1169,10 +1195,27 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 			// finalize actually wrote; without it the step would assert the
 			// previous step's stale state. Non-fatal, mirroring the success-path
 			// sync below.
+			var syncErr error
 			if syncOnFailure {
-				if err := r.syncStateFromGitea(ctx, config); err != nil {
-					r.t.Logf("  Warning: failed to sync state from Gitea after expected failure: %v", err)
+				syncErr = r.syncStateFromGitea(ctx, config)
+				if syncErr != nil {
+					// Fixed category only: origin errors can embed response-body
+					// text, which must never leak into the log channels.
+					r.t.Logf("  Warning: failed to sync state from Gitea after expected failure: state read failed")
 				}
+				// The post-run snapshot is read FRESH from origin regardless of
+				// the sync outcome, so the diagnostic's state facts are observed
+				// truth and never the harness's possibly-stale cached context.
+				postRun := r.snapshotOriginState(ctx, config, diagAggregateEnv)
+				// One compact, secret-free diagnostic line describing what this
+				// failed run actually did: which jobs were parsed with which
+				// conclusions, whether the finalize job exposed an Update Manifest
+				// step, whether origin's tip and state rows moved, and what the
+				// aggregate row now holds. A red result here used to be opaque
+				// (the failure path logged neither parsed jobs nor raw output),
+				// which made a hosted red indistinguishable between "the state
+				// write never ran" and "the assertion read the wrong thing".
+				r.t.Logf("  %s", orchestrateFailureDiagnostic(result, preRun, postRun, diagAggregateEnv, sha, syncErr, r.actVersion()))
 			}
 			return nil
 		}
@@ -1429,8 +1472,11 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// Read manifest from Gitea
 	manifestContent, err := r.harness.gitea.GetFileContent(ctx, r.harness.repo, ".github/manifest.yaml")
 	if err != nil {
-		r.t.Logf("  Note: Could not read manifest: %v", err)
-		return nil
+		// Fixed category, no raw error: origin errors can embed response-body
+		// text. The failure must reach the caller (which logs a warning and
+		// continues) so a diagnostic never reports a stale cached row as a
+		// refreshed one.
+		return fmt.Errorf("state sync failed: manifest read failed")
 	}
 
 	// Parse manifest and update state
@@ -1477,6 +1523,9 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// Access the "ci" key in the manifest (default manifest key)
 	ciData, ok := manifest["ci"]
 	if !ok {
+		// Absence is a valid state (a wiped or never-initialized repository),
+		// not a sync failure: the read succeeded, so the caller may trust the
+		// (now-empty) synced content.
 		r.t.Logf("  Note: No 'ci' key found in manifest")
 		return nil
 	}
@@ -1549,8 +1598,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// config parameter shadows the config package here, so use the literal).
 	components, err := parseComponentStates(manifestContent, "ci")
 	if err != nil {
-		r.t.Logf("  Note: could not parse component state: %v", err)
-		return nil
+		return fmt.Errorf("state sync failed: component state parse failed")
 	}
 	for comp, envs := range components {
 		for env, st := range envs {
@@ -1861,4 +1909,321 @@ func truncateSHA(sha string) string {
 		return sha[:7]
 	}
 	return sha
+}
+
+// orchestrateFailureDiagnostic renders one compact, secret-free line describing
+// what an expected-failure orchestrate run actually did, so a red result on a
+// hosted run names the phase that broke instead of forcing a raw-log dig:
+//
+//	cascade-e2e-diag: act=unknown crashed=false exec_error=false
+//	  jobs=[build-app:failure finalize:success setup:success]
+//	  update_manifest_step=success state_sync=ok
+//	  tip=changed manifest_before=present manifest_after=present
+//	  aggregate[prerelease]_before=absent aggregate[prerelease]_after=present
+//	  builds_before=0 builds_after=0
+//	  builds[app]=present sha_eq_head=false proof_eq_sha=false
+//
+// Everything reported is a job/step name, a conclusion, a count or a boolean,
+// sanitized to fixed signal tokens. No callback output, URLs, tokens, raw logs
+// or origin error bodies are included. Every field can be "unknown"/
+// "unobserved" so a partial act run or a failed read degrades honestly instead
+// of implying a phase ran (or never ran) when the evidence is absent.
+//
+// The state facts come from the POST-RUN origin snapshot, read fresh from the
+// remote after the sync — never from the harness's cached execution context,
+// which a failed read leaves holding stale content. A cached row must never be
+// presented as a refreshed one.
+func orchestrateFailureDiagnostic(result *ExtendedWorkflowResult, pre, post *originStateSnapshot, aggregateEnv, runSHA string, syncErr error, actVersion string) string {
+	var b strings.Builder
+	b.WriteString("cascade-e2e-diag:")
+
+	// Runner identity and failure classification. The act version is captured
+	// once per container setup and reports unknown when unavailable; the
+	// crash/exec-error flags come from the parsed result and distinguish a
+	// definitive crash or transport failure from a job-level conclusion.
+	crashed, execErr := false, false
+	if result != nil {
+		crashed, execErr = result.Crashed, result.ExecError
+	}
+	fmt.Fprintf(&b, " act=%s crashed=%t exec_error=%t", actVersionToken(actVersion), crashed, execErr)
+
+	// Parsed jobs and conclusions, sorted for determinism. Empty means act
+	// produced no parseable job events at all — an infrastructure-level red,
+	// not a product one.
+	if result == nil || len(result.Jobs) == 0 {
+		b.WriteString(" jobs=unparsed")
+		// No parsed jobs means no finalize job either: the writer phase is
+		// unobserved, which is a different fact from "the job ran without the
+		// step". Say so instead of omitting the field.
+		b.WriteString(" update_manifest_step=absent/unknown")
+	} else {
+		names := make([]string, 0, len(result.Jobs))
+		for name := range result.Jobs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		parts := make([]string, 0, len(names))
+		for _, name := range names {
+			job := result.Jobs[name]
+			conclusion := "unknown"
+			if job != nil {
+				conclusion = conclusionToken(job.Conclusion)
+			}
+			parts = append(parts, sanitizeLine(name)+":"+conclusion)
+		}
+		b.WriteString(" jobs=[" + strings.Join(parts, " ") + "]")
+
+		// The finalize job carries the Update Manifest step; its step-level
+		// outcome is the writer side of the state assertion. Exactly one
+		// finalize-ish job and one matching step is a fact; anything else
+		// (absent job, absent step, several candidates) is reported as
+		// absent/unknown or unknown rather than resolved by picking one.
+		var finJobs []*JobResultExtended
+		for _, name := range names {
+			if strings.Contains(name, "finalize") {
+				finJobs = append(finJobs, result.Jobs[name])
+			}
+		}
+		found, conclusion := "absent", "unknown"
+		switch {
+		case len(finJobs) == 0:
+			// No finalize job parsed: the writer phase was never observed.
+		case len(finJobs) > 1:
+			found = "unknown"
+		default:
+			var matches []*StepResult
+			if finJobs[0] != nil {
+				for _, step := range finJobs[0].Steps {
+					if step != nil && strings.Contains(strings.ToLower(step.Name), "update manifest") {
+						matches = append(matches, step)
+					}
+				}
+			}
+			switch {
+			case len(matches) == 1:
+				found = "present"
+				conclusion = conclusionToken(matches[0].Conclusion)
+			case len(matches) > 1:
+				// Ambiguous: several Update Manifest steps parsed. Report
+				// unknown instead of crediting the first.
+				found = "unknown"
+			}
+		}
+		fmt.Fprintf(&b, " update_manifest_step=%s/%s", found, conclusion)
+	}
+
+	// State facts come from fresh origin snapshots, never the harness's
+	// cached execution context: a failed read leaves the context holding
+	// stale content, and a cached row must never masquerade as a refreshed
+	// one. The tip comparison uses the two snapshots' observed tips; when
+	// either side is unknown the comparison says so instead of guessing.
+	if pre == nil && post == nil {
+		b.WriteString(" origin=unobserved")
+	} else {
+		manifest := func(s *originStateSnapshot) string {
+			if s == nil {
+				return "unobserved"
+			}
+			return s.ManifestPresent
+		}
+		presence := func(s *originStateSnapshot, field string) string {
+			if s == nil {
+				return "unobserved"
+			}
+			return field
+		}
+		_ = presence
+		tip := "unknown"
+		if pre != nil && post != nil && pre.Tip != "" && post.Tip != "" {
+			if pre.Tip != post.Tip {
+				tip = "changed"
+			} else {
+				tip = "unchanged"
+			}
+		}
+		if aggregateEnv == "" {
+			fmt.Fprintf(&b, " tip=%s manifest_before=%s manifest_after=%s aggregate=component-scoped",
+				tip, manifest(pre), manifest(post))
+		} else {
+			fmt.Fprintf(&b, " tip=%s manifest_before=%s manifest_after=%s aggregate[%s]_before=%s aggregate[%s]_after=%s builds_before=%s builds_after=%s",
+				tip, manifest(pre), manifest(post), aggregateEnv,
+				snapshotPresence(pre, func(s *originStateSnapshot) string { return s.AggregatePresent }),
+				aggregateEnv,
+				snapshotPresence(post, func(s *originStateSnapshot) string { return s.AggregatePresent }),
+				snapshotCount(pre), snapshotCount(post))
+			// Per-build leaf facts, read fresh from origin's post-run manifest.
+			// A present row with an absent leaf is exactly the #729
+			// attempt-record shape; a stale cached row can no longer be
+			// mistaken for a refreshed one.
+			if post == nil || post.AggregatePresent == "unknown" || post.AggregatePresent == "absent" {
+				b.WriteString(" builds=unobserved")
+			} else if len(post.Builds) == 0 {
+				b.WriteString(" builds=none")
+			} else {
+				names := make([]string, 0, len(post.Builds))
+				for name := range post.Builds {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					leaf := post.Builds[name]
+					fmt.Fprintf(&b, " builds[%s]=present sha_eq_head=%t proof_eq_sha=%t",
+						sanitizeLine(name), runSHA != "" && leaf.SHA == runSHA,
+						leaf.SuccessfulSHA != "" && leaf.SuccessfulSHA == leaf.SHA)
+				}
+			}
+		}
+	}
+	fmt.Fprintf(&b, " state_sync=%s", syncToken(syncErr))
+	return b.String()
+}
+
+// snapshotPresence renders one presence field from a snapshot, degrading to
+// unobserved when the snapshot itself is missing.
+func snapshotPresence(s *originStateSnapshot, field func(*originStateSnapshot) string) string {
+	if s == nil {
+		return "unobserved"
+	}
+	return field(s)
+}
+
+// snapshotCount renders a leaf count, degrading to unobserved when the
+// snapshot is missing or the read did not reach the state row.
+func snapshotCount(s *originStateSnapshot) string {
+	if s == nil || s.ManifestPresent == "unknown" || s.AggregatePresent != "present" {
+		return "unobserved"
+	}
+	return strconv.Itoa(s.LeafCount)
+}
+
+// conclusionToken allowlists parsed conclusions to a fixed set so an
+// arbitrary or hostile stream value can never inject text into the diagnostic
+// line. Anything unrecognized reports unknown.
+func conclusionToken(c string) string {
+	switch c {
+	case "success", "failure", "skipped", "cancelled":
+		return c
+	default:
+		return "unknown"
+	}
+}
+
+// sanitizeLine strips control characters and newlines from a parsed name so a
+// hostile job or step name cannot forge additional diagnostic lines.
+func sanitizeLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// actVersionToken renders the captured act version, or unknown when the
+// runner never reported one.
+func actVersionToken(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	return sanitizeLine(v)
+}
+
+// syncToken renders the state re-sync outcome as a fixed signal token: ok
+// only when the sync completed with no error, failed otherwise. An unobserved
+// sync (diagnostics disabled) reports unobserved rather than ok.
+func syncToken(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, errSyncUnobserved):
+		return "unobserved"
+	default:
+		return "failed"
+	}
+}
+
+// errSyncUnobserved marks a diagnostic rendered without a sync attempt, so
+// the line says unobserved instead of implying the sync ran.
+var errSyncUnobserved = errors.New("state sync not attempted")
+
+// originStateSnapshot captures the origin facts the expected-failure
+// diagnostic compares before and after a failed run. Every field is a
+// presence, count or SHA the harness already fetched; nothing carries callback
+// output, tokens or raw log text.
+type originStateSnapshot struct {
+	// Tip is origin/main's HEAD SHA. Empty means the read itself failed
+	// (the diagnostic reports the comparison as unknown).
+	Tip string
+	// ManifestPresent reports whether .github/manifest.yaml existed on origin
+	// ("absent" on a repository's very first orchestrate, "unknown" when the
+	// read failed).
+	ManifestPresent string
+	// AggregatePresent reports whether the aggregate environment row existed
+	// ("absent" when the manifest exists without one, "unknown" when the read
+	// or parse failed before the row could be checked).
+	AggregatePresent string
+	// LeafCount is how many per-build leaves the aggregate row carried
+	// (0 when absent).
+	LeafCount int
+	// Builds carries the aggregate row's per-build leaves (name → recorded
+	// SHA and success marker), read fresh from origin so the diagnostic never
+	// reports the harness's possibly-stale cached context as refreshed state.
+	Builds map[string]buildLeafSnapshot
+}
+
+// buildLeafSnapshot is one per-build leaf's recorded identity, as read from
+// the origin manifest.
+type buildLeafSnapshot struct {
+	SHA           string
+	SuccessfulSHA string
+}
+
+// snapshotOriginState reads origin's tip and manifest shape without mutating
+// the execution context. A read failure degrades to an unknown signal rather
+// than failing the run: the diagnostic is evidence, not a gate. Warnings use
+// fixed categories — origin errors can embed response-body text, which must
+// never reach the log channels.
+func (r *Runner) snapshotOriginState(ctx context.Context, config Config, aggregateEnv string) *originStateSnapshot {
+	snap := &originStateSnapshot{ManifestPresent: "unknown", AggregatePresent: "unknown"}
+	tip, err := r.harness.gitea.getHeadSHA(ctx, r.harness.repo)
+	if err != nil {
+		r.t.Logf("  Warning: could not read pre-run origin head: read failed")
+		return snap
+	}
+	snap.Tip = tip
+	manifest, err := r.harness.gitea.GetFileContent(ctx, r.harness.repo, ".github/manifest.yaml")
+	if err != nil {
+		snap.ManifestPresent = "unknown"
+		snap.AggregatePresent = "unknown"
+		return snap
+	}
+	snap.ManifestPresent = "present"
+	if aggregateEnv == "" {
+		return snap
+	}
+	var parsed struct {
+		CI struct {
+			State map[string]struct {
+				Builds map[string]struct {
+					SHA           string `yaml:"sha"`
+					SuccessfulSHA string `yaml:"successful_sha"`
+				} `yaml:"builds"`
+			} `yaml:"state"`
+		} `yaml:"ci"`
+	}
+	if err := yaml.Unmarshal([]byte(manifest), &parsed); err != nil {
+		return snap
+	}
+	row, ok := parsed.CI.State[aggregateEnv]
+	if !ok {
+		snap.AggregatePresent = "absent"
+		return snap
+	}
+	snap.AggregatePresent = "present"
+	snap.LeafCount = len(row.Builds)
+	snap.Builds = make(map[string]buildLeafSnapshot, len(row.Builds))
+	for name, leaf := range row.Builds {
+		snap.Builds[name] = buildLeafSnapshot{SHA: leaf.SHA, SuccessfulSHA: leaf.SuccessfulSHA}
+	}
+	return snap
 }

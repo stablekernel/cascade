@@ -256,18 +256,18 @@ func ParseActOutput(output string) (*ExtendedWorkflowResult, error) {
 			}
 
 		case event.StepResult == "failure":
-			// Step failed (❌ Failure)
-			steps := currentSteps[jobID]
-			if len(steps) > 0 {
-				steps[len(steps)-1].Conclusion = "failure"
-			}
+			// Step failed (❌ Failure). Attribute to the NAMED step when the
+			// event carries one: a later step's start must not steal an earlier
+			// step's result (two visible steps, result events arriving for the
+			// first, would otherwise misattribute success to the second). A
+			// nameless result keeps the historical last-step behavior, but only
+			// when that step is still awaiting a conclusion — an ambiguous
+			// stream must leave steps unknown, never guess.
+			applyStepResult(currentSteps[jobID], event.Step, "failure")
 
 		case event.StepResult == "success":
-			// Step succeeded (✅ Success)
-			steps := currentSteps[jobID]
-			if len(steps) > 0 {
-				steps[len(steps)-1].Conclusion = "success"
-			}
+			// Step succeeded (✅ Success) — same named-step attribution.
+			applyStepResult(currentSteps[jobID], event.Step, "success")
 
 		case event.Step != "" && !strings.HasPrefix(msg, "  "):
 			// New step starting (not an indented sub-message)
@@ -290,4 +290,33 @@ func ParseActOutput(output string) (*ExtendedWorkflowResult, error) {
 	}
 
 	return result, scanner.Err()
+}
+
+// applyStepResult records a step conclusion on the step the result event
+// actually names. act's result events carry the step name, but the historical
+// parser applied every result to the most recently appended step, so a result
+// arriving after a later step had started (two visible steps, no output
+// between them) was attributed to the wrong one — the Update Manifest writer
+// could read as unknown while a later step's failure took the credit. The
+// named lookup resolves that; an unnamed result keeps the last-step fallback
+// only when that step is still undecided, and a named step that never became
+// visible is ignored rather than guessed onto a neighbor.
+func applyStepResult(steps []*StepResult, name, conclusion string) {
+	if name != "" {
+		for i := len(steps) - 1; i >= 0; i-- {
+			if steps[i] != nil && steps[i].Name == name {
+				if steps[i].Conclusion == "" {
+					steps[i].Conclusion = conclusion
+				}
+				return
+			}
+		}
+		return
+	}
+	for i := len(steps) - 1; i >= 0; i-- {
+		if steps[i] != nil && steps[i].Conclusion == "" {
+			steps[i].Conclusion = conclusion
+			return
+		}
+	}
 }

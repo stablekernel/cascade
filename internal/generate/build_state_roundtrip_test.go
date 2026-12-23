@@ -13,6 +13,7 @@ import (
 	"github.com/stablekernel/cascade/internal/output"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 // newOrchestratorForRepo builds a no-environment orchestrator over the
@@ -26,6 +27,30 @@ func newOrchestratorForRepo(t *testing.T, repoDir string) (*orchestrate.Orchestr
 // orchestrator's git access is cwd-relative for tag discovery and history
 // reads (see TestSetup_DryrunTagPresent_DoesNotBreakVersionCalc), so the
 // fixture must chdir or the calls would read the cascade repo's own history.
+// extractFinalizeJob returns the finalize job block (declaration through the
+// last line before the next top-level job), so a test can assert the job's
+// own needs:/if: wiring and not just a substring anywhere in the file.
+func extractFinalizeJob(t *testing.T, content string) string {
+	t.Helper()
+	lines := strings.Split(content, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "finalize:" && strings.HasPrefix(line, "  ") {
+			start = i
+			break
+		}
+	}
+	require.NotEqual(t, -1, start, "generated workflow must carry a finalize job")
+	for i := start + 1; i < len(lines); i++ {
+		line := lines[i]
+		// The next job declaration at the same indent ends the block.
+		if strings.HasSuffix(line, ":") && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ") {
+			return strings.Join(lines[start:i], "\n")
+		}
+	}
+	return strings.Join(lines[start:], "\n")
+}
+
 func setupAt(t *testing.T, repoDir, sha string) *output.SetupResult {
 	t.Helper()
 	orig, err := os.Getwd()
@@ -64,6 +89,31 @@ func fixtureGit(t *testing.T, dir string, args ...string) string {
 	out, err := cmd.CombinedOutput()
 	require.NoErrorf(t, err, "git %s: %s", strings.Join(args, " "), out)
 	return strings.TrimSpace(string(out))
+}
+
+// extractStepHeader returns a named step's YAML header block (the `- name:`
+// line through the line before its `run:`/`uses:` body), so a test can assert
+// the step's own keys — such as the absence of a scheduling `if:` — without
+// matching text inside the script body.
+func extractStepHeader(job, stepName string) string {
+	lines := strings.Split(job, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "- name: "+stepName {
+			start = i
+			break
+		}
+	}
+	if start == -1 {
+		return ""
+	}
+	for i := start + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "run:") || strings.HasPrefix(trimmed, "uses:") {
+			return strings.Join(lines[start:i], "\n")
+		}
+	}
+	return strings.Join(lines[start:], "\n")
 }
 
 // extractUpdateManifestStep returns the shell body of the generated Update
@@ -856,4 +906,130 @@ func TestGeneratedBuildGate_AdvancesOnlyOnProvenSuccess(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGeneratedBuildAllFailed_RoundTrip is the single-build complement to
+// TestGeneratedBuildRetryRoundTrip: with ONE build and no successful sibling,
+// a mistaken "at least one success" guard or a bare aggregate write would have
+// nothing else to hide behind. The generated finalize job runs always() &&
+// needs.setup.result == 'success' (#729), so a run whose only build failed
+// with a real nonzero exit still commits state — the aggregate attempt record
+// advances, no build leaf may appear, and a fresh Setup at that state commit
+// must reselect the build instead of treating the attempt as proof.
+func TestGeneratedBuildAllFailed_RoundTrip(t *testing.T) {
+	repoDir := t.TempDir()
+	remoteDir := t.TempDir()
+	fixtureGit(t, remoteDir, "init", "--bare", "-b", "main")
+	fixtureGit(t, repoDir, "init", "-b", "main")
+
+	writeBuildWorkflow(t, repoDir, "build-app", false) // no artifact output
+	manifest := `ci:
+  config:
+    trunk_branch: main
+    environments: []
+    builds:
+      - name: app
+        workflow: build-app.yaml
+        triggers: ["src/**"]
+    deploys: []
+`
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, ".github", "manifest.yaml"), []byte(manifest), 0o644))
+	parsed, err := config.ParseManifestFile(filepath.Join(repoDir, ".github", "manifest.yaml"), config.DefaultManifestKey)
+	require.NoError(t, err)
+	content, err := NewGenerator(parsed.Config, repoDir).Generate()
+	require.NoError(t, err)
+
+	// Structural gate: finalize must be scheduled even when the build failed.
+	// If always() were dropped, the writer would never run and the assertions
+	// below could not distinguish "writer skipped the leaf" from "writer never
+	// ran". The gate keeps setup success so a cancelled setup writes nothing.
+	// The EXACT line is pinned: a suffix match would let a mutant add
+	// `&& needs.build-app.result == 'success'` (making the writer skip the
+	// attempt record on the very failure it exists to record) while still
+	// containing the shorter success prefix.
+	finalizeJob := extractFinalizeJob(t, content)
+	require.Regexp(t, `(?m)^\s*if: always\(\) && needs\.setup\.result == 'success'$`, finalizeJob,
+		"the finalize gate must require exactly setup success — never the build's, or a failed build would skip its own attempt record")
+	// The finalize job must DECLARE the build AND setup in its needs:, or
+	// GitHub could not resolve needs.build-app.* in the Update Manifest gate
+	// and the local script binding below would silently paper over the gap.
+	// Dropping setup would leave the gate unresolvable; dropping the build
+	// would hide its result from the record.
+	require.Contains(t, finalizeJob, "needs: [setup, build-app]",
+		"finalize needs must declare both setup and the build job, in the emitted order")
+	// The Update Manifest STEP must carry no gate of its own: the job-level
+	// always()+setup-success gate is the only scheduling decision. A step-level
+	// `if: needs.build-app.result == 'success'` would silently skip the writer
+	// on the failed build this workflow exists to record.
+	require.NotContains(t, extractStepHeader(finalizeJob, "Update Manifest"), "if:",
+		"the Update Manifest step must stay ungated: the finalize job's own always()+setup-success gate schedules it")
+
+	script := extractUpdateManifestStep(t, content)
+	require.NoError(t, os.MkdirAll(filepath.Join(repoDir, "src"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "src", "app.go"), []byte("package main\n"), 0o644))
+	fixtureGit(t, repoDir, "add", ".")
+	fixtureGit(t, repoDir, "commit", "-m", "feat: add src")
+	fixtureGit(t, repoDir, "remote", "add", "origin", remoteDir)
+	fixtureGit(t, repoDir, "push", "-u", "origin", "main")
+	head1 := fixtureGit(t, repoDir, "rev-parse", "HEAD")
+
+	// Bind every emitted expression to THIS run's would-be values: the only
+	// build failed with a real local nonzero exit, and dry_run is false.
+	bindings := map[string]string{
+		"github.event.inputs.dry_run == 'true'": "false",
+		"github.actor":                          "cascade-test",
+		"github.repository":                     "fixture/repo",
+		"secrets.GITHUB_TOKEN":                  "fixture-token",
+		"needs.setup.outputs.head_sha":          head1,
+		"needs.setup.outputs.version":           "v0.1.0-rc.0",
+		"needs.build-app.result":                exitToResult(t, "exit 1"),
+	}
+	bound := bindNeedsContext(t, script, bindings)
+	env := evaluateStepEnv(t, extractUpdateManifestEnv(t, content), bindings)
+	env["GITHUB_SERVER_URL"] = "https://gitea.invalid"
+	env["GITHUB_REF"] = "refs/heads/main"
+
+	state := runRoundTrip(t, repoDir, bound, env)
+	assert.Equal(t, head1, state["sha"],
+		"the aggregate attempt record advances even when the only build failed")
+	assert.Equal(t, "false", state["build_app_present"],
+		"a failed build records no leaf: the attempt is not proof (#729)")
+
+	// Reload from the actual origin, not the working copy: the next dispatch
+	// checks out the state commit the finalize push created.
+	fixtureGit(t, repoDir, "fetch", "origin", "main")
+	fixtureGit(t, repoDir, "reset", "--hard", "origin/main")
+	head2 := fixtureGit(t, repoDir, "rev-parse", "HEAD")
+	require.NotEqual(t, head1, head2, "the state commit advanced origin/main")
+	// The state commit must be EXACTLY one manifest-only commit on top of the
+	// attempted source revision: an extra source commit landing in between
+	// (a concurrent trunk push) would make the recorded attempt SHA point at
+	// a revision the run never built, and the assertion below could not
+	// catch it.
+	require.Equal(t, head1, fixtureGit(t, repoDir, "rev-parse", "HEAD^"),
+		"the state commit must sit directly on the attempted source revision")
+	require.Equal(t, ".github/manifest.yaml", fixtureGit(t, repoDir, "diff", "--name-only", "HEAD^", "HEAD"),
+		"the state commit must touch only the manifest")
+	// The origin row is the authoritative read: the aggregate attempt record
+	// advanced, and the failed build still has no leaf on the REMOTE manifest
+	// (not just the local working copy).
+	originRow := fixtureGit(t, repoDir, "show", "origin/main:.github/manifest.yaml")
+	require.Contains(t, originRow, "sha: "+head1, "origin aggregate attempt record must carry the attempted SHA")
+	var originState struct {
+		CI struct {
+			State map[string]struct {
+				Builds map[string]json.RawMessage `yaml:"builds"`
+			} `yaml:"state"`
+		} `yaml:"ci"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(originRow), &originState))
+	originPre, ok := originState.CI.State["prerelease"]
+	require.True(t, ok, "origin manifest must carry the prerelease attempt row")
+	require.Empty(t, originPre.Builds, "origin must record no app build leaf for the failed build")
+
+	res := setupAt(t, repoDir, head2)
+	assert.True(t, res.RunBuilds["app"],
+		"the unproven build must be reselected after the failed run's state commit")
+	assert.Empty(t, res.BaseSHAs["build_app"],
+		"the attempted SHA must not become the build's baseline (#729)")
 }

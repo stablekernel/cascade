@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stablekernel/cascade/internal/config"
@@ -280,4 +281,36 @@ on:
 		"an explicit retries: 0 must emit byte-identical promote output to an omitted retries")
 	assert.NotContains(t, explicitZero, "deploy-web-retry-",
 		"the zero boundary must emit no ladder")
+}
+
+// TestEffectiveArtifactIDExpr_PinsTheLadderShape guards the generated artifact
+// id expression: retries: 0 collapses to the bare output read (the frozen
+// no-retry boundary), and retries 1..3 emit exactly base + N shim clauses in
+// ladder order with the empty fallback, matching the consumer contract pinned
+// by TestGeneratedBuildRetryRoundTrip. The 0..3 bound is the parser's
+// contract (internal/config), not this helper's: the helper is not a validation
+// API, and no manifest can reach it with anything else.
+func TestEffectiveArtifactIDExpr_PinsTheLadderShape(t *testing.T) {
+	clause := func(id string) string {
+		return fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.artifact_id)", id, id)
+	}
+
+	assert.Equal(t,
+		"${{ needs.build-app.outputs.artifact_id }}",
+		effectiveArtifactIDExpr("build-app", 0),
+		"retries: 0 must collapse to the bare output read")
+	assert.NotContains(t, effectiveArtifactIDExpr("build-app", 0), "|| ''",
+		"the no-retry form must not carry the empty fallback")
+
+	for retries := 1; retries <= 3; retries++ {
+		clauses := []string{clause("build-app")}
+		for attempt := 1; attempt <= retries; attempt++ {
+			clauses = append(clauses, clause(fmt.Sprintf("build-app-retry-%d", attempt)))
+		}
+		want := "${{ " + strings.Join(clauses, " || ") + " || '' }}"
+		got := effectiveArtifactIDExpr("build-app", retries)
+		assert.Equal(t, want, got, "retries=%d must emit base + %d shim clauses in ladder order", retries, retries)
+		assert.NotContains(t, got, fmt.Sprintf("build-app-retry-%d", retries+1),
+			"retries=%d must emit exactly %d shims", retries, retries)
+	}
 }

@@ -414,15 +414,20 @@ type scriptedExec struct {
 }
 
 // fakeExecer is a containerExecer that scripts responses without Docker. It
-// classifies each call as an install (the curl|bash command) or a verify
-// (`command -v act`) by inspecting the command string, and pops the next
-// scripted response from the matching queue. This lets the tests drive the
-// transient-failure and binary-missing paths deterministically.
+// classifies each call as an install (the curl|bash command), a verify
+// (`command -v act`) or a version capture (`act --version`) by inspecting the
+// command string, and pops the next scripted response from the matching queue.
+// An exhausted version queue defaults to a canned version line so existing
+// install tests need no version scripting; the dedicated version tests script
+// it explicitly. This lets the tests drive the transient-failure and
+// binary-missing paths deterministically.
 type fakeExecer struct {
 	installResponses []scriptedExec
 	verifyResponses  []scriptedExec
+	versionResponses []scriptedExec
 	installCalls     int
 	verifyCalls      int
+	versionCalls     int
 }
 
 func (f *fakeExecer) Exec(_ context.Context, cmd []string, _ ...tcexec.ProcessOption) (int, io.Reader, error) {
@@ -431,6 +436,13 @@ func (f *fakeExecer) Exec(_ context.Context, cmd []string, _ ...tcexec.ProcessOp
 	case strings.Contains(joined, "command -v act"):
 		resp := f.verifyResponses[f.verifyCalls]
 		f.verifyCalls++
+		return resp.exitCode, strings.NewReader(resp.output), nil
+	case strings.Contains(joined, "act --version"):
+		if f.versionCalls >= len(f.versionResponses) {
+			return 0, strings.NewReader("act version 1.2.3\n"), nil
+		}
+		resp := f.versionResponses[f.versionCalls]
+		f.versionCalls++
 		return resp.exitCode, strings.NewReader(resp.output), nil
 	default:
 		resp := f.installResponses[f.installCalls]
@@ -468,10 +480,11 @@ func TestInstallActWithVerify_TransientInstallFailureThenSuccess(t *testing.T) {
 		},
 	}
 
-	err := installActWithVerify(context.Background(), fake, 3)
+	version, err := installActWithVerify(context.Background(), fake, 3)
 	require.NoError(t, err)
 	assert.Equal(t, 2, fake.installCalls, "install should be retried once after the transient failure")
 	assert.Equal(t, 1, fake.verifyCalls, "verify runs once, after the successful install")
+	assert.Equal(t, "act version 1.2.3", version, "the captured version feeds the diagnostic's runner identity")
 }
 
 // TestInstallActWithVerify_BinaryMissingThenRecovers proves the install path
@@ -493,10 +506,11 @@ func TestInstallActWithVerify_BinaryMissingThenRecovers(t *testing.T) {
 		},
 	}
 
-	err := installActWithVerify(context.Background(), fake, 3)
+	version, err := installActWithVerify(context.Background(), fake, 3)
 	require.NoError(t, err)
 	assert.Equal(t, 2, fake.installCalls, "install should be retried after the binary check failed")
 	assert.Equal(t, 2, fake.verifyCalls, "verify runs once per attempt")
+	assert.Equal(t, "act version 1.2.3", version)
 }
 
 // TestInstallActWithVerify_AllAttemptsFail proves the bounded retry gives up and
@@ -514,7 +528,7 @@ func TestInstallActWithVerify_AllAttemptsFail(t *testing.T) {
 		verifyResponses: []scriptedExec{},
 	}
 
-	err := installActWithVerify(context.Background(), fake, 3)
+	_, err := installActWithVerify(context.Background(), fake, 3)
 	require.Error(t, err)
 	assert.Equal(t, 3, fake.installCalls, "all attempts should be exhausted")
 	assert.Contains(t, err.Error(), "could not resolve host", "failing command output should be surfaced")

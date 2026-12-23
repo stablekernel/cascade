@@ -41,11 +41,26 @@ steps:
                 sha:
                   required: false
                   type: string
+                # Declared to match the harness's generic pre-generation stub
+                # (harness.go): the generator forwards dry_run when the callee
+                # declares it. The body ignores it; the build fails regardless.
+                dry_run:
+                  required: false
+                  type: boolean
           jobs:
             app:
               runs-on: ubuntu-latest
               steps:
-                - run: exit 1
+                # Named so the failed run's log line is attributable to this
+                # step in the act stream.
+                - name: failing build callback
+                  # Runtime-assembled marker: the literal is never whole in
+                  # the script text, so act's script echo cannot satisfy an
+                  # expect_log assertion — only the step's real stdout can.
+                  run: |
+                    prefix="cascade-e2e-build-retry"
+                    echo "$prefix: failing callback executed"
+                    exit 1
 
   - name: "First orchestrate: build fails, state still records the attempt"
     action: orchestrate
@@ -55,6 +70,7 @@ steps:
     # manifest from Gitea, not the previous step's stale context.
     sync_state_on_failure: true
     expect:
+      expect_log: "cascade-e2e-build-retry: failing callback executed"
       jobs:
         build-app: failure
       state:
@@ -70,6 +86,11 @@ steps:
     # outcome, but the sync keeps the context truthful for the steps below.
     sync_state_on_failure: true
     expect:
+      # Same runtime proof the callback ran; a failed conclusion alone cannot
+      # distinguish "ran and failed" from "never scheduled" (act runner
+      # limitation, see hotfix_actions.go). The persisted-state assertion
+      # above, in the previous step, is the actual #729 regression check.
+      expect_log: "cascade-e2e-build-retry: failing callback executed"
       # Load-bearing: the attempted SHA recorded above must not anchor the
       # build's base ladder. The pre-#729 aggregate fallback skipped the build
       # here; the fixed ladder treats an aggregate-only row as unproven.
@@ -92,15 +113,30 @@ steps:
                 sha:
                   required: false
                   type: string
+                # Same declaration parity with the pre-generation stub; the
+                # passing body ignores it too.
+                dry_run:
+                  required: false
+                  type: boolean
           jobs:
             app:
               runs-on: ubuntu-latest
               steps:
-                - run: echo "build ok"
+                # Runtime-assembled marker, same reason as the failing
+                # callback: only real execution output carries the whole
+                # literal, never the echoed script text.
+                - name: passing build callback
+                  run: |
+                    prefix="cascade-e2e-build-retry"
+                    echo "$prefix: passing callback executed"
+                    echo "build ok"
 
   - name: "Retry dispatch: the unproven build runs and records its success leaf"
     action: orchestrate
     expect:
+      # Runtime proof the corrected callback ran, and the state assertion below
+      # is the success marker (sha == successful_sha at the same resolved HEAD).
+      expect_log: "cascade-e2e-build-retry: passing callback executed"
       jobs:
         build-app: success
       state:
