@@ -43,6 +43,8 @@ The manifest (`.github/manifest.yaml`) holds both the pipeline configuration and
 
 Read [How Cascade works](https://stablekernel.github.io/cascade/start/how-it-works/) for the full mental model, including the release boundary and the hotfix and rollback off-ramps.
 
+If your repository's first dispatch trails several commits, see [`initial_build_inventory`](https://stablekernel.github.io/cascade/reference/manifest/#first-dispatch-with-no-history): it opts the first run into selecting every configured build instead of anchoring on the last commit.
+
 ---
 
 ## Quickstart

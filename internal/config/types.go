@@ -129,6 +129,21 @@ type TrunkConfig struct {
 	// workflow_dispatch, letting a maintainer-owned gate decide when a release
 	// candidate is cut. Opt-in; repos that do not set it keep push triggers.
 	ReleaseTrigger string `yaml:"release_trigger,omitempty" json:"release_trigger,omitempty"`
+	// InitialBuildInventory opts the first orchestrate run into treating its
+	// baseline as explicitly empty instead of the historical HEAD~1 fallback.
+	// Without recorded state, HEAD~1 answers "what changed in the last
+	// commit?", not "which outputs have been built?", so a first dispatch that
+	// trails several commits skips a build whose sources changed in an earlier
+	// one. When true and the selected environment has no recorded history, a
+	// build's base SHA is explicit empty, so change detection selects every
+	// configured build, including one whose trigger paths match nothing
+	// (trigger matching is not evaluated against an empty base). A successful
+	// build can enable its linked deploy on that same dispatch, subject to the
+	// deploy's existing gates; the recorded leaf keeps the later no-change
+	// skip. Repository-wide (never overridden per component); omitted or false
+	// keeps the fallback exactly as before. Deploy
+	// bases are never blanked by this option.
+	InitialBuildInventory bool `yaml:"initial_build_inventory,omitempty" json:"initial_build_inventory,omitempty"`
 	// Environments is the ordered promotion ladder, folded into one list of
 	// objects: each entry is a bare string ("- dev", sugar for a config-free
 	// environment) or a mapping ("- {name: dev, role: ..., wait_timer: ...}")

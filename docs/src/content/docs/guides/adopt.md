@@ -107,6 +107,13 @@ Environment count is structural, and positional: the last environment is always 
 
 `cascade init --topology <name>` scaffolds any of these for you, or use `--envs` for a custom ordered list (for example `--envs staging,production`). See [Add or change environments](/cascade/guides/environments/) once your topology is running and you need to reshape it.
 
+If your repository already has commits before its first dispatch, see
+[`initial_build_inventory`](/cascade/reference/manifest/#first-dispatch-with-no-history):
+without recorded state, setup anchors on the last commit, so a build whose
+sources changed earlier can be skipped on the first run. The opt-in makes that
+first dispatch select every configured build instead — trigger matching is not
+evaluated against an empty base.
+
 ---
 
 **Prerequisite:** [Getting Started](/cascade/start/getting-started/) for install and a first pipeline.

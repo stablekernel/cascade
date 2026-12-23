@@ -358,6 +358,26 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 		defaultBase, _ = o.gitOutput("rev-list", "--max-parents=0", "HEAD")
 	}
 
+	// Initial build inventory (#731): when the repository opts in and the
+	// selected environment has no recorded history, a build's baseline is
+	// explicitly empty instead of the HEAD~1 fallback. HEAD~1 answers "what
+	// changed in the last commit?", not "which outputs have been built?", so a
+	// first dispatch trailing several commits would otherwise skip a build
+	// whose sources changed earlier. An empty base short-circuits trigger
+	// evaluation entirely: every configured build is selected, including one
+	// whose trigger paths match nothing in the repository. Opt-in so existing
+	// repositories keep the historical fallback byte-for-byte; deploy bases are
+	// never blanked. Virgin means the row records none of: an aggregate SHA or
+	// version, a build/deploy/external entry, a divergence ref, patches, or a
+	// previous snapshot. Metadata-only bookkeeping (who or when the row was
+	// committed, the recorded divergence base) does not by itself count as
+	// history. An aggregate version or SHA written by an earlier run is history,
+	// not a blank slate.
+	initialInventory := o.cicdFile.Config != nil && o.cicdFile.Config.InitialBuildInventory && envStateIsVirgin(envState)
+	if initialInventory {
+		log.Info("Initial build inventory: no recorded history for %s; selecting every configured build", o.environment)
+	}
+
 	// Set base SHAs from per-deployable state. The build base-SHA ladder is, in
 	// priority order:
 	//
@@ -393,9 +413,16 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 				baseSHAs[key] = envState.SHA
 			}
 		}
-		// 4. First-run fallback.
+		// 4. First-run fallback. With the initial-build-inventory opt-in and no
+		// recorded history, the baseline is explicit empty so the first dispatch
+		// selects every configured build — trigger matching is not evaluated
+		// against an empty base — instead of just the last commit's.
 		if baseSHAs[key] == "" {
-			baseSHAs[key] = defaultBase
+			if initialInventory {
+				baseSHAs[key] = ""
+			} else {
+				baseSHAs[key] = defaultBase
+			}
 		}
 	}
 
@@ -412,6 +439,20 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 	}
 
 	return baseSHAs
+}
+
+// envStateIsVirgin reports whether the environment's state row records
+// nothing: nil, or the synthesized empty row ParseManifestBytes creates for a
+// configured environment with no recorded history. A row counts as history
+// when it carries ANY recorded state — an environment-level SHA or version, a
+// populated build/deploy/external map (even one whose leaves carry no SHA), a
+// divergence ref, patches, or a previous-state snapshot. Metadata-only
+// bookkeeping fields (committed_by, committed_at, base_sha) are not checked:
+// a row carrying only those still counts as virgin.
+func envStateIsVirgin(envState *config.EnvState) bool {
+	return envState == nil || (envState.SHA == "" && envState.Version == "" &&
+		len(envState.Builds) == 0 && len(envState.Deploys) == 0 && len(envState.External) == 0 &&
+		envState.Ref == "" && len(envState.Patches) == 0 && len(envState.Previous) == 0)
 }
 
 // detectChanges checks if any files matching triggers changed between base and head.
