@@ -301,11 +301,28 @@ func (g *ReconcileGenerator) writeOwnRepoReconcileStep(sb *strings.Builder) {
 	sb.WriteString("          while IFS= read -r f; do\n")
 	sb.WriteString("            [ -n \"$f\" ] && args+=(--changed-file \"$f\")\n")
 	sb.WriteString("          done < changed-files.txt\n")
+	// writeOwnRepoReconcileStep emits the reconcile invocation. The CLI install
+	// mode is carried explicitly when it is not the default: generated files
+	// are targets, never sources, so the regenerate must never infer the mode
+	// from the tree.
+	//
+	// The flag is custom-source only, mirroring the downstream companion: an
+	// own companion installs the distribution's LATEST STABLE release (not a
+	// pinned version), and the default-source emission keeps the historical
+	// argv in BOTH install modes for the inherited upstream contract — a
+	// binary default tree regenerates as action mode on adoption. A custom
+	// source owns its release, sequenced to a cascade that accepts the flag;
+	// an older custom release fails loudly at flag parse before adopting
+	// anything.
 	sb.WriteString("          # Own-repo mode writes the adopted ref into internal/generate/action_pins.yaml\n")
 	sb.WriteString("          # and regenerates every generated workflow so they agree again.\n")
 	sb.WriteString("          # --action-pins names the manifest on disk; it has no default, so it\n")
 	sb.WriteString("          # must be passed explicitly here.\n")
-	sb.WriteString("          cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"\n")
+	if g.installMode == cliInstallModeBinary && g.config.GetCLISource() != config.DefaultCLISource {
+		sb.WriteString("          cascade reconcile --own-repo --cli-install=binary --action-pins internal/generate/action_pins.yaml \"${args[@]}\"\n")
+	} else {
+		sb.WriteString("          cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"\n")
+	}
 	sb.WriteString("\n")
 }
 

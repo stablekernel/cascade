@@ -300,7 +300,12 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 	// bytes against the committed file, so plan, generate and verify agree on
 	// one file set.
 	if opts.OwnRepo {
-		planned = append(planned, PlannedFile{Path: OwnRepoCompanionPath, Content: OwnRepoCompanionContent(cfg, baseDir)})
+		// The companion's reconcile invocation carries the CLI install mode
+		// explicitly (binary mode adds --cli-install=binary), so the plan must
+		// render the companion through the same --cli-install value that shaped
+		// every other planned file: generated files are targets, never sources,
+		// and the companion must agree with the tree's actual mode.
+		planned = append(planned, PlannedFile{Path: OwnRepoCompanionPath, Content: OwnRepoCompanionContent(cfg, baseDir, WithCLIInstall(opts.CLIInstall))})
 	}
 
 	// 11. composite action -> baseDir/.github/actions/<folder>/action.yaml.

@@ -27,7 +27,7 @@ import (
 // for the pinned commit from the Git Trees API, so the hashing lives in git
 // (locally, for the lock) and on the API side (at run time), and this package
 // only compares the two literals.
-const canonicalSetupCLIDirTreeID = "3d89c92384dda74c26176c682acead5f1f3cd0a6"
+const canonicalSetupCLIDirTreeID = "4c1c7288ca6aa92c2560c4d7e7ff0493dde11bb9"
 
 // pinnedRefSHA extracts the 40-hex commit SHA from a setup-cli ref. Under
 // pin_mode: sha the ref is "<sha> # <version>"; the plain-SHA form is accepted

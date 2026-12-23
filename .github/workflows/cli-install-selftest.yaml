@@ -239,7 +239,14 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/identity-fixture"
-          mkdir -p "$work/release" "$work/bin"
+          # The installer writes the verified binary into CASCADE_INSTALL_DIR;
+          # `install` does not create parent directories, so the destination
+          # must exist before the extracted installer runs. This mirrors the
+          # caller's mkdir in the real preamble flow (the run body creates the
+          # install dir before invoking the installer). The negative control
+          # destinations exist too, so a refused source fails on the refusal
+          # and never on a missing directory.
+          mkdir -p "$work/release" "$work/bin" "$work/install" "$work/install-unset" "$work/install-upstream"
           OS="${PLATFORM%%/*}"
           ARCH="${PLATFORM##*/}"
           # The fixture archive must match the real release layout AND the
@@ -314,14 +321,26 @@ jobs:
           # malformed slug before anything is written), so the installer's own
           # refusals are: an unset source (the caller's guard) and the
           # upstream default (the strict installer refuses it — an unconfigured
-          # or default source must never run the custom install path).
+          # or default source must never run the custom install path). Both
+          # negatives run on otherwise-valid prerequisites — the destination
+          # directories exist, the release carries the signature bundle, the
+          # recording stubs are in place — so the ONLY thing that can fail
+          # them is the source guard itself, and the per-leg gh log (the stub
+          # records every served pattern) proves a refusal precedes any
+          # download.
+          unset_gh_log="$work/gh-unset.log"
+          upstream_gh_log="$work/gh-upstream.log"
+          : > "$unset_gh_log"
+          : > "$upstream_gh_log"
           set +e
           env -u CASCADE_CLI_SOURCE \
             PATH="$work/bin:$PATH" GH_STUB_RELEASE_DIR="$work/release" COSIGN_STUB_LOG="$cosign_log" COSIGN_BIN="$work/bin/cosign" \
+            GH_STUB_LOG="$unset_gh_log" \
             TAG=v9.9.9 ARCHIVE_PATTERN="cascade_*_${OS}_${ARCH}.tar.gz" CASCADE_INSTALL_DIR="$work/install-unset" \
             bash "$work/install-custom.sh" > "$work/install-unset.log" 2>&1
           unset_status=$?
           PATH="$work/bin:$PATH" GH_STUB_RELEASE_DIR="$work/release" COSIGN_STUB_LOG="$cosign_log" COSIGN_BIN="$work/bin/cosign" \
+            GH_STUB_LOG="$upstream_gh_log" \
             CASCADE_CLI_SOURCE=stablekernel/cascade TAG=v9.9.9 ARCHIVE_PATTERN="cascade_*_${OS}_${ARCH}.tar.gz" CASCADE_INSTALL_DIR="$work/install-upstream" \
             bash "$work/install-custom.sh" > "$work/install-upstream.log" 2>&1
           upstream_status=$?
@@ -330,6 +349,17 @@ jobs:
             || { echo "::error::an unset cli_source must not install through the custom path"; cat "$work/install-unset.log"; exit 1; }
           [ "$upstream_status" -ne 0 ] \
             || { echo "::error::the upstream distribution must not install through the custom path"; cat "$work/install-upstream.log"; exit 1; }
+          # The failure must BE the source refusal, not some later accident:
+          # assert the refusal reason, and assert the gh log stayed empty (a
+          # refused source must not download anything).
+          grep -Fq 'CASCADE_CLI_SOURCE is required for the custom-source installer' "$work/install-unset.log" \
+            || { echo "::error::the unset-source failure is not the source guard"; cat "$work/install-unset.log"; exit 1; }
+          grep -Fq 'the custom-source installer refuses to install it' "$work/install-upstream.log" \
+            || { echo "::error::the upstream-source failure is not the source guard"; cat "$work/install-upstream.log"; exit 1; }
+          [ ! -s "$unset_gh_log" ] \
+            || { echo "::error::a refused unset source downloaded from the release"; cat "$unset_gh_log"; exit 1; }
+          [ ! -s "$upstream_gh_log" ] \
+            || { echo "::error::a refused upstream source downloaded from the release"; cat "$upstream_gh_log"; exit 1; }
           echo "hermetic custom-source identity control passed"
 
       - name: Actionlint the generated workflow

@@ -42,3 +42,31 @@ func TestNewCommand_RejectsCheckAndOwnRepoTogether(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "own-repo")
 }
+
+// TestNewCommand_RejectsInvalidCLIMode proves the flag-level fail-before-write
+// guard: an unrecognized --cli-install value is rejected at dispatch, before
+// any pin or manifest write path runs, and the generated companion relies on
+// that rejection never landing after a partial adoption.
+func TestNewCommand_RejectsInvalidCLIMode(t *testing.T) {
+	cmd := NewCommand()
+	cmd.SetArgs([]string{"--cli-install=latest", "--root", t.TempDir()})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `invalid cli install mode "latest"`)
+}
+
+// TestNewCommand_RegenerateFlagRegistered locks the --cli-install flag into the
+// command surface: the generated companions pass the mode explicitly through
+// this flag (binary mode only; the default emission stays byte-identical), so
+// a rename or removal would silently break every emitted reconcile invocation.
+func TestNewCommand_RegenerateFlagRegistered(t *testing.T) {
+	cmd := NewCommand()
+
+	cliInstallFlag := cmd.Flags().Lookup("cli-install")
+	require.NotNil(t, cliInstallFlag)
+	assert.Equal(t, "string", cliInstallFlag.Value.Type())
+	assert.Equal(t, "", cliInstallFlag.DefValue)
+}

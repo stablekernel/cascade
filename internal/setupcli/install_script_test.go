@@ -508,7 +508,9 @@ func TestInstallScript_CosignAcceptanceVerifiesAndInstalls(t *testing.T) {
 }
 
 // ghRecordStub extends ghStub with an append-only log of every invocation's
-// arguments, so a test can prove which repository the downloads targeted.
+// arguments, so a test can prove which repository the downloads targeted, and
+// — when GH_STUB_COUNTER_DIR is set — the same per-pattern attempt counters
+// ghFlakyStub keeps, so a test can also prove that NO download ran at all.
 const ghRecordStub = `#!/usr/bin/env bash
 set -eu
 printf '%s\n' "$*" >> "$GH_STUB_LOG"
@@ -521,6 +523,13 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
+if [ -n "${GH_STUB_COUNTER_DIR:-}" ]; then
+  counter="$GH_STUB_COUNTER_DIR/$(printf '%s' "$pattern" | tr -c 'A-Za-z0-9' '_')"
+  n=0
+  [ -f "$counter" ] && n=$(cat "$counter")
+  n=$((n + 1))
+  printf '%s' "$n" > "$counter"
+fi
 found=0
 for f in "$GH_STUB_RELEASE_DIR"/$pattern; do
   [ -e "$f" ] || continue
@@ -590,26 +599,51 @@ func TestInstallScript_CustomSourceRefusesUnsetOrDefaultSource(t *testing.T) {
 	// The strict installer exists so a custom distribution can never silently
 	// install the upstream CLI. An unset source means the caller wired the
 	// wrong script; the upstream default means the same. Both refuse before
-	// any download runs.
+	// any download runs. The fixture is otherwise fully valid — signature
+	// bundle present, pinned verifier stub in place, install directory
+	// created — so the ONLY thing that can fail these runs is the source
+	// guard itself: with the guard deleted, the install would complete and
+	// the assertions below would go red.
 	release := makeRelease(t, nil)
+	if err := os.WriteFile(filepath.Join(release, "checksums.txt.bundle"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name string
-		env  string
-	}{{"unset", "CASCADE_CLI_SOURCE="}, {"default", "CASCADE_CLI_SOURCE=stablekernel/cascade"}} {
+		name    string
+		env     string
+		refusal string
+	}{{
+		name: "unset", env: "CASCADE_CLI_SOURCE=",
+		refusal: "CASCADE_CLI_SOURCE is required for the custom-source installer",
+	}, {
+		name: "default", env: "CASCADE_CLI_SOURCE=stablekernel/cascade",
+		refusal: "the custom-source installer refuses to install it",
+	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			counters := t.TempDir()
-			out, _, err := runCustomInstallWith(t, release, ghRecordStub,
+			out, installed, err := runCustomInstallWith(t, release, ghRecordStub,
 				map[string]string{"cosign": cosignAcceptStub},
 				[]string{tc.env, "GH_STUB_COUNTER_DIR=" + counters, "GH_STUB_LOG=" + filepath.Join(counters, "gh.log")})
 			if err == nil {
 				t.Fatalf("install-custom.sh installed from an unconfigured source\n%s", out)
 			}
-			// A refused source must not download anything: the counter is absent
-			// when no attempt was made (attemptsFor tolerates that absence).
-			if _, statErr := os.Stat(filepath.Join(counters, "cascade_9_9_9_linux_amd64_tar_gz")); statErr == nil {
-				if attemptsFor(t, counters, archiveName) != 0 {
-					t.Fatalf("refused source must not download anything:\n%s", out)
-				}
+			// The failure must BE the source refusal, not some later accident:
+			// assert the refusal reason verbatim.
+			if !strings.Contains(out, tc.refusal) {
+				t.Fatalf("expected the %q source refusal %q, got:\n%s", tc.name, tc.refusal, out)
+			}
+			if _, statErr := os.Stat(installed); statErr == nil {
+				t.Fatalf("a binary was installed from an unconfigured source\n%s", out)
+			}
+			// And nothing was downloaded: the recorder keeps one counter per
+			// served pattern, so an empty counter directory proves gh never
+			// ran at all.
+			entries, readErr := os.ReadDir(counters)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("a refused source must not download anything, got %d fetch attempts:\n%s", len(entries), out)
 			}
 		})
 	}

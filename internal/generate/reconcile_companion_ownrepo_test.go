@@ -305,3 +305,68 @@ func TestReconcileGenerator_OwnRepoCompanion_CustomSource(t *testing.T) {
 	// job's verdict.
 	assert.Contains(t, content, "if: steps.resolve.outputs.proceed == 'true'")
 }
+
+// TestReconcileGenerator_OwnRepoCompanion_CarriesExplicitCLIMode proves the
+// own-repo reconcile invocation threads the CLI install mode explicitly, never
+// inferred from generated output (generated files are targets, never sources).
+// The default SOURCE keeps the historical argv in both install modes — the
+// pinned default release predates --cli-install — so the default emission is
+// byte-identical in action AND binary mode; only a custom-source binary
+// companion carries the flag.
+func TestReconcileGenerator_OwnRepoCompanion_CarriesExplicitCLIMode(t *testing.T) {
+	t.Run("default action emission is byte-identical", func(t *testing.T) {
+		content, err := NewReconcileGenerator(ownRepoReconcileConfig(), t.TempDir(), WithOwnRepo()).GenerateCompanion()
+		require.NoError(t, err)
+		assert.Contains(t, content, "cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"")
+		assert.NotContains(t, content, "--cli-install=",
+			"the default (action) emission must stay byte-identical: no mode flag")
+	})
+
+	t.Run("default binary emission is byte-identical to the historical argv", func(t *testing.T) {
+		// The pinned default recipient has no --cli-install flag: an unknown
+		// flag exits 1 mid-reconcile, so the default-source binary own
+		// companion must keep the exact historical invocation (the inherited
+		// upstream contract; a binary default tree regenerates as action mode
+		// on adoption).
+		gen := NewReconcileGenerator(ownRepoReconcileConfig(), t.TempDir(), WithOwnRepo())
+		gen.setInstallMode(cliInstallModeBinary)
+		content, err := gen.GenerateCompanion()
+		require.NoError(t, err)
+		assert.Contains(t, content, "cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"")
+		assert.NotContains(t, content, "cascade reconcile --own-repo --cli-install=",
+			"a default-source binary own companion must stay consumable by the pinned default release: no mode flag")
+	})
+
+	t.Run("custom binary mode carries the flag explicitly", func(t *testing.T) {
+		cfg := ownRepoReconcileConfig()
+		cfg.CLISource = "acme/cascade"
+		gen := NewReconcileGenerator(cfg, t.TempDir(), WithOwnRepo())
+		gen.setInstallMode(cliInstallModeBinary)
+		content, err := gen.GenerateCompanion()
+		require.NoError(t, err)
+		assert.Contains(t, content, "cascade reconcile --own-repo --cli-install=binary --action-pins internal/generate/action_pins.yaml \"${args[@]}\"")
+	})
+}
+
+// TestOwnRepoCompanionContent_CarriesExplicitCLIMode locks the public write and
+// drift-check path: `generate-workflow --own-repo --cli-install=binary` and
+// `verify --own-repo --cli-install=binary` both render the companion through
+// OwnRepoCompanionContent, so the mode must reach the emitted reconcile
+// invocation through the same option tail. The flag is custom-source only: a
+// default-source render stays byte-identical in BOTH modes (the pinned default
+// release predates the flag), while a custom-source binary render carries it.
+func TestOwnRepoCompanionContent_CarriesExplicitCLIMode(t *testing.T) {
+	custom := ownRepoReconcileConfig()
+	custom.CLISource = "acme/cascade"
+	binary := OwnRepoCompanionContent(custom, t.TempDir(), WithCLIInstall("binary"))
+	assert.Contains(t, binary, "cascade reconcile --own-repo --cli-install=binary --action-pins internal/generate/action_pins.yaml \"${args[@]}\"")
+
+	defaultBinary := OwnRepoCompanionContent(ownRepoReconcileConfig(), t.TempDir(), WithCLIInstall("binary"))
+	assert.Contains(t, defaultBinary, "cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"")
+	assert.NotContains(t, defaultBinary, "cascade reconcile --own-repo --cli-install=",
+		"a default-source binary render must stay consumable by the pinned default release: no mode flag")
+
+	def := OwnRepoCompanionContent(ownRepoReconcileConfig(), t.TempDir())
+	assert.Contains(t, def, "cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"")
+	assert.NotContains(t, def, "--cli-install=", "the default render must stay byte-identical: no mode flag")
+}

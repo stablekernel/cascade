@@ -65,6 +65,7 @@ the "ci" key by default. Use --manifest-key to change the key name.`,
 				promoteOnly:       promoteOnly,
 				ownRepo:           ownRepo,
 				cliInstallMode:    installMode,
+				cliInstall:        cliInstall,
 			}
 			return runGenerateWorkflow(opts)
 		},
@@ -104,6 +105,7 @@ type generateOptions struct {
 	promoteOnly        bool
 	ownRepo            bool
 	cliInstallMode     cliInstallMode
+	cliInstall         string
 }
 
 func runGenerateWorkflow(opts generateOptions) error {
@@ -507,7 +509,11 @@ func runGenerateWorkflow(opts generateOptions) error {
 	// reconcile.enabled — this block never emits them for a manifest that
 	// plans no reconcile lane.
 	if opts.ownRepo {
-		companion := OwnRepoCompanionContent(cfg, baseDir)
+		// The companion's reconcile invocation must carry the mode explicitly in
+		// binary mode (the regenerate inside it is never allowed to infer the
+		// mode from generated output), so the same --cli-install value that
+		// shaped every other generated file shapes this one too.
+		companion := OwnRepoCompanionContent(cfg, baseDir, WithCLIInstall(opts.cliInstall))
 		if opts.dryRun {
 			fmt.Println("\n=== pin-reconcile.yaml (own-repo companion) ===")
 			fmt.Print(companion)

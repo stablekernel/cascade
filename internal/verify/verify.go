@@ -163,35 +163,6 @@ func Run(o Options, stdout, stderr io.Writer) error {
 		}
 	}
 
-	// The own-repo self-heal companion is cascade-generated and drift-locked,
-	// but it lives outside the manifest workflow plan on purpose (the manifest
-	// plans no reconcile key), so the planned-file comparison above never
-	// sees it. Skip only when it is genuinely absent; when the committed
-	// companion exists, drift-check it against the generator's current
-	// contract so a hand-edit, a corrupting write, or a stale upstream
-	// download slug under a custom cli_source fails verify instead of
-	// silently running. The default source renders the historical bytes, so a
-	// clean tree stays clean. A checked companion counts toward the summary
-	// total, matching the planned-file count semantics.
-	if o.OwnRepo {
-		companionPath := filepath.Join(baseDir, generate.OwnRepoCompanionPath)
-		if _, statErr := os.Stat(companionPath); statErr == nil {
-			cfg, parseErr := config.ParseWithKey(configPath, o.ManifestKey)
-			if parseErr != nil {
-				return operational(fmt.Errorf("parsing config for the own-repo companion: %w", parseErr))
-			}
-			want := generate.OwnRepoCompanionContent(cfg, baseDir)
-			committed, readErr := os.ReadFile(companionPath)
-			if readErr != nil {
-				return operational(fmt.Errorf("reading %s: %w", generate.OwnRepoCompanionPath, readErr))
-			}
-			planned = append(planned, generate.PlannedFile{Path: generate.OwnRepoCompanionPath, Content: want})
-			if !bytes.Equal(committed, []byte(want)) {
-				drifts = append(drifts, drift{path: generate.OwnRepoCompanionPath})
-			}
-		}
-	}
-
 	if len(drifts) == 0 && len(orphans) == 0 {
 		if !o.Quiet {
 			_, _ = fmt.Fprintf(stdout, "verify: %d files, no drift\n", len(planned))

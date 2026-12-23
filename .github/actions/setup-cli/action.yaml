@@ -167,9 +167,11 @@ runs:
       # install.sh verifies the cosign-signed checksums.txt bundle when a cosign
       # binary is on PATH, and only falls back to the sha256 gate (with a loud
       # warning) when it is absent. Stock runners do not ship cosign, so install
-      # it here to keep the authenticity gate active. cosign-installer no-ops if
-      # cosign is already present, and this only runs when a download is due
-      # (always for a custom source: its cache is bypassed outright).
+      # it here to keep the authenticity gate active. cosign-installer installs
+      # the pinned cosign into $HOME/.cosign and prepends that directory to PATH
+      # (it does not skip when a cosign is already present), and this only runs
+      # when a download is due (always for a custom source: its cache is
+      # bypassed outright).
       if: steps.check.outputs.installed != 'true' && steps.cache.outputs.cache-hit != 'true'
       uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
@@ -190,7 +192,24 @@ runs:
         # (mandatory signature, no sha256-only fallback); the default runs the
         # historical installer.
         if [ "${{ steps.source.outputs.custom }}" = "true" ]; then
-          bash "$GITHUB_ACTION_PATH/install-custom.sh"
+          # The custom installer verifies through the COSIGN_BIN seam and
+          # trusts no ambient PATH cosign. Bind the verifier THIS action
+          # installed (the cosign-installer step above downloads it and
+          # verifies its checksum) by ABSOLUTE path here, overriding any
+          # COSIGN_BIN inherited from the calling workflow's environment: an
+          # environment variable must never stand in for the reviewed
+          # verifier, so the signature gate runs the exact bytes this action
+          # acquired, never caller-supplied state.
+          cosign_bin="$(command -v cosign || true)"
+          if [ -z "$cosign_bin" ]; then
+            echo "::error::no cosign executable was installed; the custom-source install requires signature verification and cannot fall back to sha256-only. Refusing to install."
+            exit 1
+          fi
+          case "$cosign_bin" in
+            /*) ;;
+            *) cosign_bin="$(cd "$(dirname "$cosign_bin")" && pwd)/$(basename "$cosign_bin")" ;;
+          esac
+          COSIGN_BIN="$cosign_bin" bash "$GITHUB_ACTION_PATH/install-custom.sh"
         else
           bash "$GITHUB_ACTION_PATH/install.sh"
         fi
