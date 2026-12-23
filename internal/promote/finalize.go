@@ -52,6 +52,13 @@ type Finalizer struct {
 	expectedPlanDigest  string
 	expectedCLIsha      string
 
+	// stateWritten records that Run reached its manifest write: the local
+	// manifest on disk carries this finalization's proven deltas even when
+	// Run then returned an outcome error (a partial promotion, a failed
+	// compensation). persistAndCleanup reads it to push those proven deltas
+	// before surfacing the outcome error, and to keep hands off entirely
+	// when Run refused before any write (invalid input).
+
 	// component, when non-empty, names the declared component this finalization is
 	// scoped to. It is set only via WithComponent by a per-component generated
 	// promote workflow; an empty value selects the single-component path,
@@ -78,6 +85,20 @@ type Finalizer struct {
 	// state. It defaults to time.Now; tests and deterministic golden output can
 	// override it through WithClock so the emitted timestamps are exact.
 	now func() time.Time
+
+	// stateWritten is set by Run once WriteConfig succeeds, so a caller can
+	// tell a refusal that made no write (invalid evidence) from an outcome
+	// failure whose proven deltas were written and still need pushing.
+	stateWritten bool
+
+	// validatedState is the pre-promotion destination state snapshot captured
+	// at the top of updateState, before any in-memory mutation. The state-write
+	// merge (stateMutation) checks every fetched trunk snapshot — the first
+	// fetch and every 409/transient retry — against it, overlays only the
+	// destinations this finalization actually changed, and refuses any
+	// destination that moved on the remote since validation instead of
+	// overwriting it. See priorStateSnapshot in finalize_prior_state.go.
+	validatedState *priorStateSnapshot
 }
 
 // NewFinalizer creates a new Finalizer instance.
@@ -129,10 +150,18 @@ func NewFinalizerWithKey(configPath, targetEnv, manifestKey string, opts ...Fina
 	// deploy rows this promotion did not touch survive, and a recorded divergence
 	// is seen so the rejoin lifecycle schedules its cleanup. The write path stays
 	// component-scoped, so an overlaid row never leaks back as flat state. A
-	// no-op for the single-component (empty component) path.
-	if err := overlayComponentState(f.cicdFile, configPath, manifestKey, f.component); err != nil {
+	// no-op for the single-component (empty component) path. The loaded variant
+	// also returns the rows it loaded, from the same single disk read, so the
+	// baseline below is captured from the load itself.
+	loadedCompState, err := overlayComponentStateLoaded(f.cicdFile, configPath, manifestKey, f.component)
+	if err != nil {
 		return nil, err
 	}
+
+	// Snapshot the validated pre-promotion state now: the state-write merge
+	// later proves each fetched trunk snapshot against the state this
+	// construction loaded, before anything can mutate it.
+	f.captureValidatedState(loadedCompState)
 	return f, nil
 }
 
@@ -319,6 +348,11 @@ func (f *Finalizer) Run() error {
 	if err := f.WriteConfig(); err != nil {
 		return err
 	}
+	// The proven deltas are on disk from here on: any outcome error below is
+	// reported over a written manifest, and persistAndCleanup relies on that
+	// distinction (StateWritten) to push the proven deltas before surfacing
+	// the outcome error, or to keep hands off when Run refused earlier.
+	f.stateWritten = true
 	// A failed compensation is explicit: the state write above recorded every
 	// proven success, and the failed compensation leaves that env's pointer
 	// held, but the run must fail loudly so the operator knows the environment
@@ -334,6 +368,16 @@ func (f *Finalizer) Run() error {
 		}
 	}
 	return f.firstFailedCompensation()
+}
+
+// StateWritten reports whether the finalizer's most recent Run reached its
+// manifest write: the on-disk manifest carries the proven deltas even when
+// Run returned an outcome error. persistAndCleanup uses it to push proven
+// partial state before returning the outcome error, and to make no git call
+// at all when Run refused before any write (invalid evidence makes no
+// writes).
+func (f *Finalizer) StateWritten() bool {
+	return f.stateWritten
 }
 
 // validatePromotionResult refuses a promotion result whose release payload
@@ -699,6 +743,11 @@ func (f *Finalizer) rejoinCleanupSpec(component string) (taggrammar.Spec, error)
 // updateState performs the in-memory state updates.
 // This is separated from Run() to allow dry-run mode.
 func (f *Finalizer) updateState() error {
+	// The validated pre-promotion state was already captured at construction
+	// (captureValidatedState runs in NewFinalizerWithKey, before any mutation):
+	// every validation of Run ran against that exact loaded manifest, and the
+	// state-write merge later proves each fetched trunk snapshot against it.
+
 	timestamp := f.now().UTC().Format(time.RFC3339)
 
 	// Ensure state maps exist
@@ -937,14 +986,6 @@ func (f *Finalizer) updateStateDeployOnly(timestamp string) error {
 		if err := f.verifyHopDestinationSnapshot(&promo); err != nil {
 			return fmt.Errorf("deploy-only plan snapshot drifted mid-run: %w", err)
 		}
-		if f.cicdFile.State[env] == nil {
-			f.cicdFile.State[env] = &config.EnvState{}
-		}
-		state := f.cicdFile.State[env]
-		if state.Deploys == nil {
-			state.Deploys = make(map[string]*config.DeployState)
-		}
-
 		// A hop with no planned pairs records nothing and advances nothing:
 		// pointing the environment at a revision nothing deployed, or
 		// presenting a filtered plan as wholly promoted, is the false success
@@ -954,6 +995,7 @@ func (f *Finalizer) updateStateDeployOnly(timestamp string) error {
 			continue
 		}
 		envAdvances := true
+		proven := false
 		for _, deploy := range promo.ExpectedDeploys {
 			result := f.pairResults[env][deploy]
 			rollback := f.rollbackResults[env][deploy]
@@ -974,7 +1016,22 @@ func (f *Finalizer) updateStateDeployOnly(timestamp string) error {
 				continue
 			}
 
-			// Proven success, uncompensated: record the per-deploy row.
+			// Proven success, uncompensated: record the per-deploy row. The
+			// env's state row is materialized lazily, on the first proven
+			// success only — a hop with nothing proven (failed, cancelled, or
+			// fully compensated) leaves no state row at all, so a destination
+			// this finalization never changes is never claimed against a
+			// concurrent writer, and its absent leaf stays absent.
+			if !proven {
+				proven = true
+				if f.cicdFile.State[env] == nil {
+					f.cicdFile.State[env] = &config.EnvState{}
+				}
+				if f.cicdFile.State[env].Deploys == nil {
+					f.cicdFile.State[env].Deploys = make(map[string]*config.DeployState)
+				}
+			}
+			state := f.cicdFile.State[env]
 			if state.Deploys[deploy] == nil {
 				state.Deploys[deploy] = &config.DeployState{}
 			}
@@ -997,6 +1054,7 @@ func (f *Finalizer) updateStateDeployOnly(timestamp string) error {
 
 		// Every planned pair for this hop succeeded uncompensated: advance
 		// the env pointer, preserving the rejoin lifecycle for a diverged env.
+		state := f.cicdFile.State[env]
 		wasDiverged := state.IsDiverged()
 		priorVersion := state.Version
 		priorSHA := state.SHA
@@ -1199,6 +1257,26 @@ func (f *Finalizer) componentStateWrites() []config.StateWrite {
 	return writes
 }
 
+// provenComponentStateWrites is componentStateWrites restricted to the
+// destinations this finalization actually changed relative to the validated
+// prior state: a component env leaf the promotion failed, held, or never
+// touched is identical to its baseline and is not written to the remote, so
+// a concurrent writer's committed sibling or marker state is never clobbered
+// by an unproved rewrite. The local-disk write (serializeState) keeps the
+// unfiltered componentStateWrites: the local file is this finalization's own
+// record, and rewriting an unchanged leaf there is byte-identical.
+func (f *Finalizer) provenComponentStateWrites() []config.StateWrite {
+	all := f.componentStateWrites()
+	writes := make([]config.StateWrite, 0, len(all))
+	for _, w := range all {
+		if w.Env != "" && !f.destinationChanged(w.Env) {
+			continue
+		}
+		writes = append(writes, w)
+	}
+	return writes
+}
+
 // CommitAndPush persists the manifest changes back to the trunk branch.
 //
 // On real GitHub the write goes through the Contents REST API (via the gh CLI):
@@ -1305,7 +1383,21 @@ func (f *Finalizer) writeStateViaAPI(message string) error {
 func (f *Finalizer) stateMutation(key string) statewrite.Mutate {
 	return func(current []byte) ([]byte, error) {
 		if f.component != "" {
-			data, err := config.WriteScopedState(current, key, f.componentStateWrites()...)
+			// Prove the fetched trunk snapshot before writing it — deploy-only
+			// protocol behavior only: only the destinations this finalization
+			// actually changed are written, and each must still record the
+			// validated prior state on current trunk. A destination that moved
+			// is refused — on the first fetch and on every retry alike — never
+			// overwritten. Release-enabled component writes keep their
+			// established semantics: every owned leaf, no refusal.
+			writes := f.componentStateWrites()
+			if f.isDeployOnlyPlan() {
+				writes = f.provenComponentStateWrites()
+				if err := f.validateFetchedComponentState(current, key, writes); err != nil {
+					return nil, err
+				}
+			}
+			data, err := config.WriteScopedState(current, key, writes...)
 			if err != nil {
 				return nil, fmt.Errorf("marshaling merged manifest: %w", err)
 			}
@@ -1314,6 +1406,22 @@ func (f *Finalizer) stateMutation(key string) statewrite.Mutate {
 		into, err := config.ParseManifestBytes(current, key)
 		if err != nil {
 			return nil, fmt.Errorf("parsing current manifest: %w", err)
+		}
+		if f.isDeployOnlyPlan() {
+			if err := f.validateFetchedFlatState(into); err != nil {
+				return nil, err
+			}
+			// Drop the parser's synthetic rows for destinations this run does
+			// not change: ParseManifestBytes seeds every declared environment
+			// with an empty row, but the fetched bytes did not carry it, and
+			// the reconcile-to-map write below would materialize a state row
+			// for an environment nothing ever recorded. An absent raw row
+			// stays absent on the remote.
+			for env, st := range into.State {
+				if !f.destinationChanged(env) && marshalEnvStateYAML(st) == "null\n" {
+					delete(into.State, env)
+				}
+			}
 		}
 		f.overlayOwnedState(into)
 		data, err := config.WriteManifestState(current, key, into.State, into.LatestRelease)
@@ -1325,11 +1433,18 @@ func (f *Finalizer) stateMutation(key string) statewrite.Mutate {
 }
 
 // overlayOwnedState copies the state this finalizer owns from its in-memory,
-// already-mutated manifest onto into, the freshly fetched trunk manifest. It
-// overlays only the promoted envs (and, on a publish, the release marker and
-// latest_release) so a concurrent finalizer's keys on into are preserved. It is
-// re-appliable: CommitWithRetry calls it again against re-fetched trunk bytes on
-// a 409, and each call deterministically re-derives the same owned keys.
+// already-mutated manifest onto into, the freshly fetched trunk manifest — but
+// only the destinations this finalization actually changed relative to the
+// validated prior state (destinationChanged). A destination the promotion
+// failed, held, or never touched is identical to its baseline and is left
+// alone: its fetched row is not ours to write, whether or not another writer
+// moved it. On a publish the latest-release record and the release marker are
+// overlaid only when this run changed them, and the prerelease marker is
+// dropped (its fetched row was validated in validateFetchedFlatState).
+// Every remaining fetched key — an unrelated env, a sibling marker — survives
+// verbatim. The overlay is re-appliable: CommitWithRetry calls it again
+// against re-fetched trunk bytes on a 409, and each call deterministically
+// re-derives the same owned keys.
 //
 // The publish transition deletes the prerelease marker from into.State by
 // omission. That deletion is realized through WriteManifestState's
@@ -1345,7 +1460,16 @@ func (f *Finalizer) overlayOwnedState(into *config.CICDFile) {
 	}
 	if f.promotionResult != nil {
 		for _, promo := range f.promotionResult.Promotions {
-			into.State[promo.Environment] = f.cicdFile.State[promo.Environment]
+			env := promo.Environment
+			if env == "" || f.cicdFile.State[env] == nil {
+				continue
+			}
+			// Proven delta only: a held, failed, or untouched destination is
+			// byte-identical to its validated baseline and is not overlaid.
+			if !f.destinationChanged(env) {
+				continue
+			}
+			into.State[env] = f.cicdFile.State[env]
 		}
 	}
 	if f.promotionResult != nil && f.promotionResult.ReleaseAction == "publish" {

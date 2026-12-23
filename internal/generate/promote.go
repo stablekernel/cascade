@@ -835,7 +835,7 @@ func (g *PromoteGenerator) writeMatrixBuildingLogic(sb *strings.Builder, d *conf
 			// Guarded assignment, not a test-condition substitution: a failed jq
 			// (malformed plan JSON) must fail the step under set -e, never yield
 			// an empty comparison that lets an unplanned deploy proceed.
-			fmt.Fprintf(sb, "            PLANNED_MEMBER=$(echo \"$PLANNED\" | jq -r 'index(%q) == nil')\n", d.Name)
+			fmt.Fprintf(sb, "            PLANNED_MEMBER=$(echo \"$PLANNED\" | jq -r 'index(%q) == null')\n", d.Name)
 			fmt.Fprintf(sb, "            if [ \"$PLANNED_MEMBER\" = \"true\" ]; then continue; fi\n")
 		}
 		sb.WriteString("            # Emit the resolved inputs under this promotion's environment\n")
@@ -2340,12 +2340,31 @@ func (g *PromoteGenerator) writeDeployOnlyJobs(sb *strings.Builder, graph *deplo
 // validation job as its only prior gate), gated on an explicit status
 // predicate so a skipped or failed barrier never unlocks the hop; the shims
 // chain on the attempt before them through the shared retry-shim emitter.
+//
+// The gate carries an explicit !cancelled() status function, mirroring the
+// retry shims' own gate: without a status function GitHub skips the job by
+// its implicit needs-success rule whenever an ancestor failed or was
+// skipped, so the explicit predicate below — the previous barrier's success
+// with an explicit continue — would never be evaluated, and a hop whose
+// ancestor base failed but was rescued by its retry would stay locked out.
+// !cancelled() (never always()) also keeps a cancelled run from deploying:
+// the run-level cancel remains authoritative.
+//
+// Promote success is required on EVERY base, not just the first: the
+// barriers run under always(), so a failed in-memory promote no longer skips
+// them implicitly, and an unselected hop's barrier passes the prior decision
+// through with continue=true. Without the promote-success clause a
+// noncancelled promote failure would still dispatch later destinations
+// against barriers that reduced nothing but skipped attempts. The clause
+// sits alongside the barrier proof, never instead of it, and the retry
+// shims (gated on their own predecessor's failure) still rescue a failed
+// attempt: promote success is about the plan step, not the deploy attempt.
 func (g *PromoteGenerator) writeDeployOnlyPairJobs(sb *strings.Builder, graph *deployOnlyGraph, pair deployOnlyPair, pos int) error {
 	d := pair.deploy
 	priorGate := "needs.promote.result == 'success'"
 	if pos > 0 {
 		prior := graph.barriers[graph.dests[pos-1]]
-		priorGate = fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.continue == 'true')", prior, prior)
+		priorGate = fmt.Sprintf("(needs.promote.result == 'success' && needs.%s.result == 'success' && needs.%s.outputs.continue == 'true')", prior, prior)
 	}
 	displayName := fmt.Sprintf("Deploy %s (%s)", d.Name, pair.env)
 	dryGate := ""
@@ -2359,7 +2378,7 @@ func (g *PromoteGenerator) writeDeployOnlyPairJobs(sb *strings.Builder, graph *d
 	fmt.Fprintf(sb, "  %s:\n", pair.jobID)
 	fmt.Fprintf(sb, "    name: %s\n", displayName)
 	fmt.Fprintf(sb, "    needs: [%s]\n", strings.Join(needs, ", "))
-	fmt.Fprintf(sb, "    if: ${{ %sneeds.preflight.outputs.deploy_only_v1 == 'ok' && contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') && %s }}\n",
+	fmt.Fprintf(sb, "    if: ${{ !cancelled() && %sneeds.preflight.outputs.deploy_only_v1 == 'ok' && contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') && %s }}\n",
 		dryGate, pair.deployKey, pair.env, priorGate)
 	writeCallbackPermissions(sb, "    ", d.Permissions)
 	fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
@@ -2427,17 +2446,20 @@ func (g *PromoteGenerator) writeDeployOnlyBarrier(sb *strings.Builder, graph *de
 	writeDeployOnlyReducer(sb, pairs, pos)
 }
 
-// writeDeployOnlyReducer emits the barrier's reduction script: a typed walk
-// over the actual attempt results. For every planned pair the script decides
-// exactly one conclusion — success (any attempt succeeded, a rescued retry
-// included), failure (the ladder exhausted on failure), cancelled (a
-// cancelled attempt, which never unlocks downstream work), or blocked (the
-// pair was selected but every attempt was gated off by an upstream failure).
-// An unplanned pair emits no output at all, so the finalize can tell a
-// planned pair from an unplanned one without inferring from a sentinel
-// value. The hop continues only when the prior hop continued and no selected
-// pair failed, was cancelled or was blocked; an entirely unplanned hop
-// passes the prior decision through and emits nothing per pair.
+// writeDeployOnlyReducer emits the barrier's reduction script: one shared
+// ordered reducer function, defined once per barrier step and invoked once
+// per planned pair (never a per-pair copy of the body, which would push a
+// four-deploy three-retry barrier past GitHub Actions' 21,000-character
+// run-script limit). For every planned pair the reducer decides exactly one
+// conclusion — success (any attempt succeeded, a rescued retry included),
+// failure (the ladder exhausted on failure), cancelled (a cancelled attempt,
+// which never unlocks downstream work), or blocked (the pair was selected
+// but every attempt was gated off by an upstream failure). An unplanned pair
+// emits no output at all, so the finalize can tell a planned pair from an
+// unplanned one without inferring from a sentinel value. The hop continues
+// only when the prior hop continued and no selected pair failed, was
+// cancelled or was blocked; an entirely unplanned hop passes the prior
+// decision through and emits nothing per pair.
 func writeDeployOnlyReducer(sb *strings.Builder, pairs []deployOnlyPair, pos int) {
 	sb.WriteString("          set -euo pipefail\n")
 	if pos == 0 {
@@ -2447,34 +2469,86 @@ func writeDeployOnlyReducer(sb *strings.Builder, pairs []deployOnlyPair, pos int
 		sb.WriteString("          CONTINUE=\"$PRIOR_CONTINUE\"\n")
 		sb.WriteString("          CUMULATIVE=\"$PRIOR_CUMULATIVE\"\n")
 	}
+	// The shared reducer body. Attempt i+1 runs only when attempt i reported
+	// 'failure' (the retry shim's own gate), so the recorded attempt results
+	// must form a plausible ladder — and only a legal one rescues: a reported
+	// attempt after a terminal one (success or cancelled) or after an
+	// unreported one, a skipped or unreported attempt after a failure, or a
+	// reported attempt after a skipped one is an impossible record and fails
+	// the barrier loudly. A second success, or a success followed by a
+	// cancellation, is exactly such an impossible record (a retry runs only
+	// after a failure), so the 'success' arm refuses every reported
+	// successor the same way the '' arm does. Without this proof a 'missing
+	// then success' history would unlock downstream work on a success nothing
+	// observed, and a 'failure then skipped' ladder would raise the
+	// compensation flag without exhausting its retries.
+	sb.WriteString("          reduce_pair() {\n")
+	sb.WriteString("            key=\"$1\"; name=\"$2\"; env_name=\"$3\"; outkey=\"$4\"; nattempts=\"$5\"\n")
+	sb.WriteString("            eval \"selected=\\${SELECTED_${key}:-}\"\n")
+	sb.WriteString("            if [ \"$selected\" != 'true' ]; then return 0; fi\n")
+	sb.WriteString("            history=''\n")
+	sb.WriteString("            i=0\n")
+	sb.WriteString("            while [ \"$i\" -lt \"$nattempts\" ]; do\n")
+	sb.WriteString("              eval \"cur=\\${RESULT_${key}__${i}:-}\"\n")
+	sb.WriteString("              if [ \"$i\" -gt 0 ]; then\n")
+	sb.WriteString("                case \"$history\" in\n")
+	sb.WriteString("                  '')\n")
+	sb.WriteString("                    if [ -n \"$cur\" ] && [ \"$cur\" != 'skipped' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after no reported predecessor\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  success)\n")
+	sb.WriteString("                    if [ -n \"$cur\" ] && [ \"$cur\" != 'skipped' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after the previous attempt succeeded; a retry runs only after a failure\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  failure)\n")
+	sb.WriteString("                    if [ \"$cur\" = 'skipped' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports 'skipped' after the previous attempt failed; the retry ladder neither ran nor exhausted\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  cancelled)\n")
+	sb.WriteString("                    if [ \"$cur\" = 'success' ] || [ \"$cur\" = 'failure' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after the previous attempt was cancelled\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  skipped)\n")
+	sb.WriteString("                    if [ \"$cur\" = 'success' ] || [ \"$cur\" = 'failure' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after the previous attempt was skipped\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                esac\n")
+	sb.WriteString("              fi\n")
+	sb.WriteString("              history=\"$cur\"\n")
+	sb.WriteString("              i=$((i+1))\n")
+	sb.WriteString("            done\n")
+	// Conclusion, in precedence order: an effective success (any attempt
+	// succeeded — a rescued retry counts), then a cancelled attempt (checked
+	// before exhaustion; it never unlocks downstream work and never rolls
+	// back), then missing proof (an attempt that never reported a result is
+	// not an observed failure: it stops the hop like a blocked pair and
+	// never raises the compensation flag, because exhaustion was not
+	// observed; the conclusion emitted is 'blocked' — the finalize's
+	// recognized unproven-pair conclusion), then an exhausted ladder (the
+	// base failed and no shim rescued it — every attempt reported and none
+	// succeeded, was cancelled or was unreported; an all-skipped selected
+	// ladder stays blocked, and only a fully reported, never-rescued ladder
+	// is an exhausted failure, and only that raises the compensation flag).
+	sb.WriteString("            result=blocked\n")
+	sb.WriteString("            missing=false\n")
+	sb.WriteString("            i=0\n")
+	sb.WriteString("            while [ \"$i\" -lt \"$nattempts\" ]; do\n")
+	sb.WriteString("              eval \"cur=\\${RESULT_${key}__${i}:-}\"\n")
+	sb.WriteString("              if [ \"$cur\" = 'success' ]; then result=success; fi\n")
+	sb.WriteString("              if [ \"$cur\" = 'cancelled' ] && [ \"$result\" != 'success' ]; then result=cancelled; fi\n")
+	sb.WriteString("              if [ -z \"$cur\" ]; then missing=true; fi\n")
+	sb.WriteString("              i=$((i+1))\n")
+	sb.WriteString("            done\n")
+	sb.WriteString("            if [ \"$missing\" = 'true' ] && [ \"$result\" != 'success' ] && [ \"$result\" != 'cancelled' ]; then result=blocked; fi\n")
+	sb.WriteString("            i=0\n")
+	sb.WriteString("            while [ \"$i\" -lt \"$nattempts\" ]; do\n")
+	sb.WriteString("              eval \"cur=\\${RESULT_${key}__${i}:-}\"\n")
+	sb.WriteString("              if [ \"$cur\" != 'skipped' ] && [ \"$result\" != 'success' ] && [ \"$result\" != 'cancelled' ] && [ \"$missing\" = 'false' ]; then result=failure; fi\n")
+	sb.WriteString("              i=$((i+1))\n")
+	sb.WriteString("            done\n")
+	sb.WriteString("            echo \"deploy_result_$outkey=$result\" >> \"$GITHUB_OUTPUT\"\n")
+	// success: pass the inherited decision through. failure: an observed
+	// exhausted failure — stop the hop and raise the global compensation
+	// flag. blocked/cancelled: stop subsequent work WITHOUT raising the
+	// compensation flag — no proven rollback source exists for an unproven
+	// or cancelled pair, and a cancellation must never trigger compensation
+	// of the pairs that did succeed.
+	sb.WriteString("            case \"$result\" in success) ;; failure) CONTINUE=false; CUMULATIVE=true ;; *) CONTINUE=false ;; esac\n")
+	sb.WriteString("          }\n")
 	for _, pair := range pairs {
 		attempts := append([]string{pair.jobID}, retryShimJobIDs(pair.jobID, pair.deploy.Retries)...)
-		dKey := pair.deployKey
-		fmt.Fprintf(sb, "          if [ \"$SELECTED_%s\" = 'true' ]; then\n", dKey)
-		fmt.Fprintf(sb, "            RESULT=blocked\n")
-		// Effective success: any attempt succeeded (a rescued retry counts).
-		var succs []string
-		for i := range attempts {
-			fmt.Fprintf(sb, "            if [ \"$RESULT_%s__%d\" = 'success' ]; then RESULT=success; fi\n", dKey, i)
-		}
-		_ = succs
-		// A cancelled attempt never unlocks downstream work and never rolls
-		// back: it is its own conclusion, checked before exhaustion.
-		for i := range attempts {
-			fmt.Fprintf(sb, "            if [ \"$RESULT_%s__%d\" = 'cancelled' ] && [ \"$RESULT\" != 'success' ]; then RESULT=cancelled; fi\n", dKey, i)
-		}
-		// Exhausted: the base failed and no shim rescued it — every attempt
-		// reported and none succeeded. An all-skipped selected ladder stays
-		// blocked (the upstream hop gated it off); anything else reported is
-		// an exhausted failure.
-		allSkipped := strings.Join([]string{""}, "")
-		_ = allSkipped
-		for i := range attempts {
-			fmt.Fprintf(sb, "            if [ \"$RESULT_%s__%d\" != 'skipped' ] && [ \"$RESULT\" != 'success' ] && [ \"$RESULT\" != 'cancelled' ]; then RESULT=failure; fi\n", dKey, i)
-		}
-		fmt.Fprintf(sb, "            echo \"deploy_result_%s__%s=$RESULT\" >> \"$GITHUB_OUTPUT\"\n", dKey, pair.envKey)
-		fmt.Fprintf(sb, "            case \"$RESULT\" in success|blocked) ;; *) CONTINUE=false; CUMULATIVE=true ;; esac\n")
-		sb.WriteString("          fi\n")
+		fmt.Fprintf(sb, "          reduce_pair '%s' '%s' '%s' '%s__%s' %d\n",
+			pair.deployKey, pair.deploy.Name, pair.env, pair.deployKey, pair.envKey, len(attempts))
 	}
 	sb.WriteString("          {\n")
 	sb.WriteString("            echo \"continue=$CONTINUE\"\n")
@@ -2505,7 +2579,7 @@ func (g *PromoteGenerator) writeDeployOnlyCompensationJobs(sb *strings.Builder, 
 		fmt.Fprintf(sb, "    name: Rollback %s (%s)\n", pair.deploy.Name, pair.env)
 		fmt.Fprintf(sb, "    needs: [%s]\n", strings.Join(needs, ", "))
 		sb.WriteString("    if: |\n")
-		sb.WriteString("      always() &&\n")
+		sb.WriteString("      always() && !cancelled() &&\n")
 		sb.WriteString("      needs.preflight.outputs.deploy_only_v1 == 'ok' &&\n")
 		sb.WriteString("      github.event.inputs.dry_run != 'true' &&\n")
 		sb.WriteString("      needs.preflight.outputs.rollback_on_failure == 'true' &&\n")

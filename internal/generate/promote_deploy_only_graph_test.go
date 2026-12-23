@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -339,6 +340,42 @@ func TestDeployOnlyGraph_EachHopBindsItsOwnPlanRevision(t *testing.T) {
 	}
 }
 
+// extractStepBlock returns one step's YAML block (found by its `id:` line)
+// from a job block the generator emitted, or "" when no step carries that
+// id. The block runs from the step's `- name:` line to the end of the job
+// block, which is enough for extractStepRunScript's indentation-scoped read.
+func extractStepBlock(jobBlock, stepID string) string {
+	idx := strings.Index(jobBlock, "        id: "+stepID+"\n")
+	if idx < 0 {
+		return ""
+	}
+	nameIdx := strings.LastIndex(jobBlock[:idx], "      - name: ")
+	if nameIdx < 0 {
+		return ""
+	}
+	return jobBlock[nameIdx:]
+}
+
+// extractStepRunScript returns the run: script of a step block the generator
+// emitted (the indented literal under "run: |"), or "" when the step carries
+// no run script. The script's own indentation is kept exactly as emitted so
+// the executed bytes are the generated ones.
+func extractStepRunScript(stepBlock string) string {
+	idx := strings.Index(stepBlock, "        run: |\n")
+	if idx < 0 {
+		return ""
+	}
+	script := stepBlock[idx+len("        run: |\n"):]
+	var keep []string
+	for _, l := range strings.Split(script, "\n") {
+		if strings.TrimSpace(l) != "" && !strings.HasPrefix(l, "          ") {
+			break
+		}
+		keep = append(keep, l)
+	}
+	return strings.Join(keep, "\n")
+}
+
 // extractBarrierStep returns the barrier job's reduction script and its
 // env: block. extractJobBlock's text starts at the job's two-space-indented
 // key, so the job mapping is that one key's value; the barrier's step id is
@@ -462,12 +499,79 @@ func TestDeployOnlyBarrier_ReducesEveryOutcomeClass(t *testing.T) {
 		got := result(t, synth("true", "true", "cancelled", "skipped"))
 		assert.Equal(t, "cancelled", got["deploy_result_APPA__TEST"])
 		assert.Equal(t, "false", got["continue"])
-		assert.Equal(t, "true", got["cumulative_failure"])
+		// Cancellation is not an observed exhausted failure: it must stop the
+		// hop without raising the global compensation flag, so a later hop's
+		// successful pairs are never rolled back over a cancelled callback.
+		assert.Equal(t, "false", got["cumulative_failure"])
 	})
 
 	t.Run("all skipped selected stays blocked", func(t *testing.T) {
 		got := result(t, synth("true", "true", "skipped", "skipped"))
 		assert.Equal(t, "blocked", got["deploy_result_APPA__TEST"])
+		// A blocked selected pair stops subsequent work: the next hop's base
+		// gate reads continue, so an unproven pair must not let it run.
+		assert.Equal(t, "false", got["continue"])
+		assert.Equal(t, "false", got["cumulative_failure"], "blocked is not an observed exhausted failure")
+	})
+
+	t.Run("missing attempt result stops the hop without compensation", func(t *testing.T) {
+		// A not-reported attempt is missing proof, not an observed failure:
+		// the pair must stop the hop and must not raise the compensation flag.
+		got := result(t, synth("true", "true", "", "skipped"))
+		assert.Equal(t, "blocked", got["deploy_result_APPA__TEST"])
+		assert.Equal(t, "false", got["continue"])
+		assert.Equal(t, "false", got["cumulative_failure"])
+	})
+
+	t.Run("missing proof after a reported failure still stops without compensation", func(t *testing.T) {
+		// An impossible mixed history (one reported failure, one unreported
+		// attempt) is missing proof for the ladder: it stops the hop and never
+		// unlocks compensation, because exhaustion was not observed.
+		got := result(t, synth("true", "true", "failure", ""))
+		assert.Equal(t, "blocked", got["deploy_result_APPA__TEST"])
+		assert.Equal(t, "false", got["continue"])
+		assert.Equal(t, "false", got["cumulative_failure"])
+	})
+
+	t.Run("blocked after an earlier exhausted failure keeps the compensation flag", func(t *testing.T) {
+		// The cumulative flag is inherited, never reset: an earlier hop's
+		// exhausted failure must still reach the global compensation gate even
+		// when this hop is blocked.
+		got := result(t, synth("false", "true", "skipped", "skipped"))
+		assert.Equal(t, "blocked", got["deploy_result_APPA__TEST"])
+		assert.Equal(t, "false", got["continue"])
+	})
+
+	t.Run("a rescued retry keeps cumulative failure inherited from an earlier hop", func(t *testing.T) {
+		// A rescued retry is effective success for this pair; it must not
+		// clear an earlier hop's exhausted failure. Run on the second
+		// destination's barrier (the one that inherits a cumulative flag).
+		prodScript, _ := extractBarrierStep(t, content, "barrier-prod")
+		got := func() map[string]string {
+			scriptPath := filepath.Join(t.TempDir(), "barrier-rescued.sh")
+			require.NoError(t, os.WriteFile(scriptPath, []byte(prodScript), 0o700))
+			outFile := filepath.Join(t.TempDir(), "github_output")
+			require.NoError(t, os.WriteFile(outFile, nil, 0o600))
+			cmd := exec.Command("bash", scriptPath)
+			cmd.Env = append(os.Environ(),
+				"GITHUB_OUTPUT="+outFile,
+				"PRIOR_CONTINUE=true", "PRIOR_CUMULATIVE=true", "SELECTED_APPA=true",
+				"RESULT_APPA__0=failure", "RESULT_APPA__1=success")
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "rescued barrier:\n%s", out)
+			data, err := os.ReadFile(outFile)
+			require.NoError(t, err)
+			outputs := map[string]string{}
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				if k, v, ok := strings.Cut(line, "="); ok {
+					outputs[k] = v
+				}
+			}
+			return outputs
+		}()
+		assert.Equal(t, "success", got["deploy_result_APPA__PROD"])
+		assert.Equal(t, "true", got["continue"])
+		assert.Equal(t, "true", got["cumulative_failure"], "an earlier hop's exhausted failure still reaches the global decision")
 	})
 
 	t.Run("unplanned pair emits no conclusion", func(t *testing.T) {
@@ -483,8 +587,11 @@ func TestDeployOnlyBarrier_ReducesEveryOutcomeClass(t *testing.T) {
 		assert.Equal(t, "false", got["continue"], "a held prior hop must not unlock this one")
 	})
 
-	// The last destination inherits the cumulative decision: a failure at an
-	// earlier hop must reach the global compensation gate.
+	// The last destination inherits the cumulative decision: an exhausted
+	// failure at an earlier hop must reach the global compensation gate, while
+	// a blocked or cancelled earlier hop must not raise it. The pair runs a
+	// legal rescued-retry history (a retry runs only after a failure; the
+	// reducer refuses a second reported success as an impossible record).
 	prodScript, _ := extractBarrierStep(t, content, "barrier-prod")
 	got := func() map[string]string {
 		scriptPath := filepath.Join(t.TempDir(), "barrier-prod.sh")
@@ -495,7 +602,7 @@ func TestDeployOnlyBarrier_ReducesEveryOutcomeClass(t *testing.T) {
 		cmd.Env = append(os.Environ(),
 			"GITHUB_OUTPUT="+outFile,
 			"PRIOR_CONTINUE=true", "PRIOR_CUMULATIVE=true", "SELECTED_APPA=true",
-			"RESULT_APPA__0=success", "RESULT_APPA__1=success")
+			"RESULT_APPA__0=failure", "RESULT_APPA__1=success")
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "prod barrier:\n%s", out)
 		data, err := os.ReadFile(outFile)
@@ -508,7 +615,125 @@ func TestDeployOnlyBarrier_ReducesEveryOutcomeClass(t *testing.T) {
 		}
 		return outputs
 	}()
-	assert.Equal(t, "true", got["cumulative_failure"], "an earlier hop's failure must reach the global decision")
+	assert.Equal(t, "true", got["cumulative_failure"], "an earlier hop's exhausted failure must reach the global decision")
+}
+
+// TestDeployOnlyGraph_ExplicitStatusGates proves the disabled graph's gates
+// carry explicit status functions instead of leaning on GitHub's implicit
+// needs-success skip: a next-hop base whose ancestor base failed but was
+// rescued by its retry must be decided by the previous barrier's explicit
+// predicate, and a cancelled run must never deploy or compensate. A gate
+// without a status function is skipped by GitHub's implicit rule before the
+// explicit predicate is ever evaluated.
+func TestDeployOnlyGraph_ExplicitStatusGates(t *testing.T) {
+	content, err := NewPromoteGenerator(deployOnlyGraphConfig([]string{"dev", "test", "prod"}, 1, 1), "").Generate()
+	require.NoError(t, err)
+
+	// The next-hop base gate: explicit noncancelled status function, the
+	// previous barrier's success with explicit continue, and the handshake.
+	second := extractJobBlock(content, "deploy-appa-to-prod")
+	require.NotEmpty(t, second)
+	assert.Contains(t, second, "if: ${{ !cancelled() && ", "the base gate must lift GitHub's implicit needs-success skip with an explicit noncancelled status function")
+	assert.Contains(t, second, "needs.barrier-test.result == 'success'")
+	assert.Contains(t, second, "needs.barrier-test.outputs.continue == 'true'")
+	assert.NotContains(t, second, "always()", "a cancelled run must not deploy: !cancelled(), never always()")
+
+	// The first-hop base carries the same noncancelled gate.
+	first := extractJobBlock(content, "deploy-appa-to-test")
+	require.NotEmpty(t, first)
+	assert.Contains(t, first, "if: ${{ !cancelled() && ")
+
+	// Compensation runs on failure but never on a cancelled run.
+	rollback := extractJobBlock(content, "rollback-appa-to-test")
+	require.NotEmpty(t, rollback)
+	assert.Contains(t, rollback, "always() && !cancelled()", "compensation must keep its failure-path status handling while excluding a cancelled run")
+	assert.Contains(t, rollback, "needs.barrier-prod.outputs.cumulative_failure == 'true'")
+}
+
+// TestDeployOnlyMatrixStep_ExecutesWithStockJq executes the emitted
+// build-matrices step the way the workflow runs it — stock jq under
+// `bash -eo pipefail` — over a planned promotion: a destination the plan
+// includes emits its resolved per-env entry and joins the fan-out envs list,
+// an excluded destination emits nothing and stays out of the list, and a
+// malformed plan fails the step (guarded assignment) instead of silently
+// letting an unproven deploy proceed. This is an execution proof, not a
+// shell-structure check: the jq filter must compile under stock jq 1.7+.
+func TestDeployOnlyMatrixStep_ExecutesWithStockJq(t *testing.T) {
+	cfg := deployOnlyGraphConfig([]string{"dev", "test", "prod"}, 1, 1)
+	cfg.Deploys[0].Inputs = map[string]interface{}{"replicas": 3}
+	content, err := NewPromoteGenerator(cfg, "").Generate()
+	require.NoError(t, err)
+
+	preflight := extractJobBlock(content, "preflight")
+	require.NotEmpty(t, preflight)
+	step := extractStepBlock(preflight, "build-matrices")
+	require.NotEmpty(t, step, "the emitted preflight must carry the build-matrices step")
+	runScript := extractStepRunScript(step)
+	require.NotEmpty(t, runScript)
+
+	runMatrixStep := func(t *testing.T, promotionResult string) (exit int, outputs map[string]string) {
+		t.Helper()
+		scriptPath := filepath.Join(t.TempDir(), "build-matrices.sh")
+		require.NoError(t, os.WriteFile(scriptPath, []byte(runScript), 0o700))
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		require.NoError(t, os.WriteFile(outFile, nil, 0o600))
+		cmd := exec.Command("bash", "-eo", "pipefail", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"GITHUB_OUTPUT="+outFile,
+			"PROMOTION_RESULT="+promotionResult,
+			"DEFAULT_INPUTS_APPA={\"replicas\":3}",
+			"ENV_INPUTS_APPA={}")
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		code := 0
+		if err != nil && errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else if err != nil {
+			t.Fatalf("step could not start: %v\n%s", err, out)
+		}
+		if code != 0 {
+			t.Logf("step failed (exit %d):\n%s", code, out)
+		}
+		data, readErr := os.ReadFile(outFile)
+		require.NoError(t, readErr)
+		outputs = map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if k, v, ok := strings.Cut(line, "="); ok {
+				outputs[k] = v
+			}
+		}
+		return code, outputs
+	}
+
+	plan := `"promotions":[{"environment":"test","sha":"1010101010101010101010101010101010101010","version":"v1.0.0-rc.2","expected_deploys":["appa"]},{"environment":"prod","sha":"1111111111111111111111111111111111111111","version":"v1.0.0-rc.1","expected_deploys":[]}]`
+
+	t.Run("included destination emits its entry and joins the envs list", func(t *testing.T) {
+		code, got := runMatrixStep(t, `{`+plan+`}`)
+		require.Equal(t, 0, code, "the emitted step must run clean under stock jq with pipefail")
+		require.Contains(t, got, "deploy_appa_inputs_test")
+		testEntry := got["deploy_appa_inputs_test"]
+		assert.Contains(t, testEntry, `"environment":"test"`)
+		assert.Contains(t, testEntry, `"sha":"1010101010101010101010101010101010101010"`)
+		assert.Contains(t, testEntry, `"replicas":3`, "operator inputs resolve onto the entry")
+		assert.Equal(t, `["test"]`, got["deploy_appa_envs"])
+	})
+
+	t.Run("excluded destination emits no entry and stays out of the envs list", func(t *testing.T) {
+		// The prod promotion plans no appa deploy (its trigger scope saw no
+		// changes): the prod entry is absent and only test joins the list.
+		code, got := runMatrixStep(t, `{`+plan+`}`)
+		require.Equal(t, 0, code)
+		assert.NotContains(t, got, "deploy_appa_inputs_prod")
+		assert.NotContains(t, got["deploy_appa_envs"], "prod")
+	})
+
+	t.Run("malformed plan fails the step", func(t *testing.T) {
+		// A scalar expected_deploys is malformed: the membership jq must fail
+		// the step under set -e, never yield an empty comparison that lets an
+		// unproven deploy proceed.
+		code, _ := runMatrixStep(t, `{"promotions":[{"environment":"test","sha":"1010","version":"v1","expected_deploys":"appa"}]}`)
+		assert.NotEqual(t, 0, code, "a malformed plan must fail the step under guarded assignment")
+	})
 }
 
 // TestDeployOnlyBarrier_PreflightParseFailsClosed proves the disabled
@@ -541,3 +766,6 @@ func TestDeployOnlyBarrier_PreflightParseFailsClosed(t *testing.T) {
 			"every jq use in the disabled preflight must be a set -e-guarded assignment: %s", trimmed)
 	}
 }
+
+// TestDeployOnlyGraph_EveryBaseRequiresPromoteSuccess proves the promote plan
+// steps

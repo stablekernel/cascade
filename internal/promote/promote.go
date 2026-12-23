@@ -211,16 +211,27 @@ func NewPromoter(opts PromoterOptions, options ...Option) (*Promoter, error) {
 // so an overlaid row is never round-tripped back to the manifest as a flat
 // state.<env> node. An empty manifestKey resolves to config.DefaultManifestKey.
 func overlayComponentState(cicdFile *config.CICDFile, configPath, manifestKey, component string) error {
+	_, err := overlayComponentStateLoaded(cicdFile, configPath, manifestKey, component)
+	return err
+}
+
+// overlayComponentStateLoaded is overlayComponentState for the finalizer
+// constructor: it returns exactly the rows the overlay loaded, from the same
+// single disk read, so the validated component baseline is captured from the
+// load itself instead of being inferred from another read. The returned rows
+// are the live pointers installed into the state map; a snapshot caller must
+// serialize them (marshalEnvStateYAML) at capture time.
+func overlayComponentStateLoaded(cicdFile *config.CICDFile, configPath, manifestKey, component string) (map[string]*config.EnvState, error) {
 	if component == "" {
-		return nil
+		return nil, nil
 	}
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
-		return fmt.Errorf("failed to read config for component state: %w", err)
+		return nil, fmt.Errorf("failed to read config for component state: %w", err)
 	}
 	compState, err := config.ReadComponentState(raw, manifestKey, component)
 	if err != nil {
-		return fmt.Errorf("failed to read component state: %w", err)
+		return nil, fmt.Errorf("failed to read component state: %w", err)
 	}
 	if cicdFile.State == nil {
 		cicdFile.State = make(map[string]*config.EnvState)
@@ -228,7 +239,7 @@ func overlayComponentState(cicdFile *config.CICDFile, configPath, manifestKey, c
 	for env, st := range compState {
 		cicdFile.State[env] = st
 	}
-	return nil
+	return compState, nil
 }
 
 // applyResolvedComponentConfig swaps the working config for the named
@@ -324,6 +335,20 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 	envs := p.cicdFile.Config.EnvironmentNames()
 	if !releaseEnabled {
 		envs = p.cicdFile.Config.PromotionLadderNames()
+		// A disabled manifest whose only declared environment is the literal
+		// "release" marker filters to an empty ladder: a disabled manifest
+		// never maintains the marker, so there is no environment to promote
+		// into. Refuse before the prod-position lookup below indexes the empty
+		// slice (an enabled manifest with the same shape takes its normal path
+		// — the marker is a live virtual env there, and the up-to-date check
+		// below reports it as such).
+		if len(envs) == 0 {
+			return &PromotionResult{
+				Success: false,
+				Mode:    ModeDefault,
+				Error:   "release management is disabled (release_build.disabled: true) and the manifest declares no promotable environments (only the \"release\" marker, which a disabled manifest never maintains); nothing to promote",
+			}, nil
+		}
 	}
 
 	// Snapshot current state; include "release" since it's a virtual env

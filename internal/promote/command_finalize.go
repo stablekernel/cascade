@@ -274,13 +274,36 @@ func runFinalize() error {
 // successful rerun performs the cleanup. Without commitPush the local write is
 // the caller's durable record and cleanup follows it, as before.
 func persistAndCleanup(fin *Finalizer, commitPush bool) error {
-	if err := fin.Run(); err != nil {
-		return err
+	runErr := fin.Run()
+	if runErr != nil && !fin.StateWritten() {
+		// Run refused before any state write (invalid protocol, pair or
+		// snapshot evidence): there is nothing to persist, so the refusal is
+		// the whole story. No commit, no push, no cleanup.
+		return runErr
 	}
 	if commitPush {
+		// The state write above recorded proven successes even when the
+		// promotion outcome failed (a partial hop, a failed compensation).
+		// Those proven deltas must reach the trunk BEFORE the outcome error
+		// is returned — a later rerun merges over remote state, and a local
+		// manifest that never landed would silently drop them. A persistence
+		// failure is a real error in its own right and must not be masked by
+		// the outcome error, so both are reported; the outcome error is
+		// preserved verbatim below when persistence succeeded.
 		if err := fin.CommitAndPush(); err != nil {
-			return fmt.Errorf("failed to commit and push: %w", err)
+			persistenceErr := fmt.Errorf("failed to commit and push: %w", err)
+			if runErr != nil {
+				return fmt.Errorf("%w; the promotion outcome error remains: %v", persistenceErr, runErr)
+			}
+			return persistenceErr
 		}
+	}
+	if runErr != nil {
+		// The proven partial state is durable. Return the original nonzero
+		// outcome — the caller must see a failed promotion — and skip the
+		// lifecycle cleanup: a failed promotion authorizes no artifact
+		// removal.
+		return runErr
 	}
 	return fin.runLifecycleCleanup()
 }
