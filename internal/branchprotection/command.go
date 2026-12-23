@@ -34,18 +34,19 @@ type Options struct {
 	APIURL string
 }
 
-// NewCommand creates the branch-protection command. It reports the jobs the
-// generated workflows run; protection policy stays with the repository owner.
+// NewCommand creates the branch-protection command. It prints a static
+// ownership note that is identical for every manifest; protection policy stays
+// with the repository owner.
 func NewCommand() *cobra.Command {
 	var o Options
 
 	cmd := &cobra.Command{
 		Use:   "branch-protection",
-		Short: "Report what the generated workflows run; protection stays with the repository owner",
-		Long: `Report the branch-protection picture for a cascade-managed trunk. cascade
-does not recommend, require, clear or apply branch-protection rules: which
-checks block a merge is the repository owner's decision, made and enforced in
-GitHub.
+		Short: "Print a static branch-protection ownership note; protection stays with the repository owner",
+		Long: `Print a static branch-protection ownership note for a cascade-managed trunk.
+cascade does not recommend, require, clear or apply branch-protection rules and
+does not report which checks the generated workflows run: which checks block a
+merge is the repository owner's decision, made and enforced in GitHub.
 
 The output is a wrapper with two top-level keys:
 

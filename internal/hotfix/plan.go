@@ -350,8 +350,10 @@ type PlanResult struct {
 	// false by default; the workflow is authoritative.
 	ConflictExpected bool `json:"conflict_expected"`
 
-	// ProtectionSuggestions are ready-to-run gh/gh api commands an operator can
-	// paste to establish env/* branch protection. cascade never applies these.
+	// ProtectionSuggestions are neutral operator notes for env/* branch
+	// protection: cascade does not recommend, require or apply protection
+	// policy, so the note states that ownership boundary. cascade never
+	// applies these.
 	ProtectionSuggestions []string `json:"protection_suggestions"`
 
 	DryRun bool `json:"dry_run"`

@@ -113,7 +113,7 @@ Both carry two triggers in one file, and both drive the same deploy callbacks pr
 
 | Job | Trigger | Role |
 |-----|---------|------|
-| plan | `workflow_dispatch` | Fetch env branches and tags, run `cascade hotfix plan`, surface branch-protection suggestions. |
+| plan | `workflow_dispatch` | Fetch env branches and tags, run `cascade hotfix plan --commits`. The suggestion step's guard never passes on this chain path: `protection_suggestions` is single-plan output only, so no protection notice fires. |
 | apply | `workflow_dispatch` (not dry-run) | Cherry-pick onto each environment bottom-up; opens a resolution pull request. |
 | check | `pull_request` opened against `env/*` | Validate the manifest while the hotfix pull request is open. |
 | build | merged hotfix pull request | Build the merge SHA (a cherry-pick has no prebuilt artifact). |

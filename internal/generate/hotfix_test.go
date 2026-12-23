@@ -444,15 +444,51 @@ func TestHotfixGenerator_SeedsLabels(t *testing.T) {
 		"the label seed step must appear before the cherry-pick/open-PR step")
 }
 
-func TestHotfixGenerator_Q2BranchProtectionWarn(t *testing.T) {
-	gen := NewHotfixGenerator(threeEnvHotfixConfig(), "")
-	content, err := gen.Generate()
-	require.NoError(t, err)
+// TestHotfixGenerator_ApplyJobCarriesNoProtectionPrescription guards the
+// ownership boundary in the generated hotfix workflow: cascade never probes a
+// branch's protection, never infers a missing-check warning, and never prints
+// a PUT recipe. Which checks block a merge is the repository owner's decision;
+// the plan job's only protection-adjacent output is the planner's neutral
+// notice. Covers both the single-component and per-component fanned-out paths.
+func TestHotfixGenerator_ApplyJobCarriesNoProtectionPrescription(t *testing.T) {
+	banned := []string{
+		"Check branch protection", // the old probe step name
+		"PROT_PATH",               // protection API probe shell variable
+		"required_status_checks",  // inferred-check inspection
+		"hotfix-check",            // prescribed check name
+		"-X PUT",                  // prescribed write recipe
+		"::warning::Branch",       // inferred missing-check warning
+	}
+	for _, tc := range []struct {
+		name      string
+		component string
+	}{
+		{name: "single"},
+		{name: "component", component: "api"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gen *HotfixGenerator
+			if tc.component == "" {
+				gen = NewHotfixGenerator(threeEnvHotfixConfig(), "")
+			} else {
+				gen = NewHotfixGenerator(threeEnvHotfixConfig(), "", WithHotfixComponentName(tc.component))
+			}
+			content, err := gen.Generate()
+			require.NoError(t, err)
 
-	// gh api branch-protection call (slash URL-encoded as %2F) plus a loud warning.
-	assert.Contains(t, content, "branches/env")
-	assert.Contains(t, content, "protection")
-	assert.Contains(t, content, "::warning::")
+			for _, bannedStr := range banned {
+				assert.NotContains(t, content, bannedStr,
+					"generated hotfix workflow must not carry branch-protection prescription %q", bannedStr)
+			}
+
+			// Positive control: the apply job is still fully wired - the
+			// cherry-pick machinery and label seeding remain, so the absences
+			// above reflect removal of the prescription step, not truncated
+			// generation.
+			assert.Contains(t, content, "Cherry-pick and open resolution PRs")
+			assert.Contains(t, content, "gh label create cascade-hotfix ")
+		})
+	}
 }
 
 func TestHotfixGenerator_Q6ProtectionSuggestions(t *testing.T) {

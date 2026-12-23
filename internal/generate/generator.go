@@ -25,14 +25,11 @@ import (
 const DefaultJobTimeoutMinutes = 30
 
 // SetupJobName and FinalizeJobName are the GitHub Actions check-run names of the
-// orchestrate workflow's two cascade-controlled steps jobs. GitHub records a
-// job's check-run context under its name:, so these constants are the exact
-// contexts a branch-protection rule can require with certainty. Both jobs are
-// unconditional (the setup job has no if:, and finalize uses always()), so they
-// always report on every run, which is what makes them safe to require. The
-// branch-protection emitter references these same constants, so a rename here
-// updates both the generated workflow and the emitted protection contexts in
-// lockstep and never lets them drift apart.
+// orchestrate workflow's two cascade-controlled jobs. GitHub records a job's
+// check-run context under its name:, so these constants are the exact context
+// names those jobs report under. They identify the emitted jobs only: naming a
+// context here requires nothing, and which contexts (if any) block a merge on a
+// branch is the repository owner's decision made in GitHub.
 const (
 	SetupJobName    = "Setup"
 	FinalizeJobName = "Finalize"

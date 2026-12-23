@@ -251,12 +251,13 @@ func TestManageReleasePublish_DryRunDoesNotMutate(t *testing.T) {
 	}
 }
 
-// TestBranchProtectionApply_DryRunDoesNotMutate proves that
-// `branch-protection --apply --dry-run` issues NO protection PUT: the
-// recording server sees no requests, the command exits 0, and a dry-run
-// preview is printed. Before the fix the command PUT live branch protection
-// under --dry-run.
-func TestBranchProtectionApply_DryRunDoesNotMutate(t *testing.T) {
+// TestBranchProtectionApply_DryRunRefused proves the legacy --apply flag is
+// refused with a nonzero exit even under --dry-run: the report-only command
+// never manages branch protection, so no apply preview exists to print. The
+// refusal precedes any report output, file write, token read or network call:
+// the recording server sees no request, an existing sentinel file at the
+// output path keeps its bytes, and the token value never appears in output.
+func TestBranchProtectionApply_DryRunRefused(t *testing.T) {
 	srv, recorded := newRecordingGitHubAPI(t)
 
 	tmpDir := t.TempDir()
@@ -273,26 +274,46 @@ func TestBranchProtectionApply_DryRunDoesNotMutate(t *testing.T) {
 		t.Fatalf("writing manifest: %v", err)
 	}
 
-	stdout, stderr, err := runCLIIn(tmpDir,
+	const sentinel = `{"sentinel":true}`
+	outPath := filepath.Join(tmpDir, "existing-report.json")
+	if err := os.WriteFile(outPath, []byte(sentinel), 0o644); err != nil {
+		t.Fatalf("writing sentinel: %v", err)
+	}
+
+	const secret = "super-secret-token-value"
+	stdout, stderr, err := runCLIInEnv(tmpDir,
+		[]string{"GITHUB_API_URL=" + srv.URL, "GITHUB_TOKEN=" + secret},
 		"branch-protection",
 		"--config", manifestPath,
 		"--apply",
 		"--repo", "owner/repo",
-		"--token", "test-token",
+		"--token", secret,
 		"--api-url", srv.URL,
 		"--dry-run",
+		"--output", outPath,
 	)
-	if err != nil {
-		t.Fatalf("dry-run branch-protection --apply must not fail: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	if err == nil {
+		t.Fatalf("branch-protection --apply must be refused even under --dry-run\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 	}
 
 	if muts := recorded(); len(muts) > 0 {
-		t.Fatalf("dry-run branch-protection --apply issued real API mutations: %v", muts)
+		t.Fatalf("refused --apply issued real API mutations: %v", muts)
 	}
 
 	combined := stdout + stderr
-	if !strings.Contains(combined, "Dry run") {
-		t.Errorf("expected dry-run preview output, got:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	if strings.Contains(combined, `"protection"`) {
+		t.Errorf("the refusal must not emit the advisory report, got:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	if after, readErr := os.ReadFile(outPath); readErr != nil || string(after) != sentinel {
+		t.Fatalf("the refusal must not touch the output file\nbefore:\n%s\nafter: %v %s", sentinel, readErr, after)
+	}
+
+	// Migration guidance names the flag; neither channel echoes the token.
+	if !strings.Contains(combined, "--apply") || !strings.Contains(combined, "removed") {
+		t.Errorf("expected migration guidance naming the removed --apply mode, got:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	if strings.Contains(combined, secret) {
+		t.Error("the token value must never appear in any output")
 	}
 }
 

@@ -142,18 +142,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-      - name: Check branch protection on env branch
-        continue-on-error: true
-        run: |
-          for env in $(echo "$ENV_SEQUENCE" | tr ',' '\n'); do
-            PROT_PATH="repos/${{ github.repository }}/branches/env%2F${env}/protection"
-            PROT=$(gh api "$PROT_PATH" 2>/dev/null || echo '')
-            CHECKS=$(echo "$PROT" | jq -r '.required_status_checks.contexts[]? // empty' 2>/dev/null || echo '')
-            if [ -z "$PROT" ] || [ -z "$CHECKS" ]; then
-              echo "::warning::Branch env/${env} has no required status checks; hotfix auto-merge will NOT be gated by required checks."
-              echo "::warning::Configure protection: gh api \"$PROT_PATH\" -X PUT -f required_status_checks.strict=true -F required_status_checks.contexts[]=hotfix-check"
-            fi
-          done
       - name: Ensure hotfix labels exist
         run: |
           gh label create cascade-hotfix --color B60205 --description "Cascade hotfix resolution PR" || true

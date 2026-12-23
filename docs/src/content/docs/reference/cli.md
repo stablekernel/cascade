@@ -758,7 +758,7 @@ With `--json`:
   "branch_created": true,
   "hotfix_version_candidate": "v1.4.0-rc.2.hotfix.1",
   "conflict_expected": false,
-  "protection_suggestions": ["gh api -X PUT repos/{owner}/{repo}/branches/env/test/protection ..."],
+  "protection_suggestions": ["# Branch protection for env/test: choose and apply the rules yourself; cascade does not recommend, require or apply protection policy"],
   "dry_run": false
 }
 ```
@@ -768,11 +768,14 @@ With `--json`:
 (for example `v1.3.0` -> `v1.3.1`). See
 [Hotfix version grammar](/cascade/reference/versioning/#hotfix-version-grammar).
 
-The GHA output writes `target_env`, `fix_sha`, `branch`, `base_sha`, `no_op`,
-`branch_created`, `hotfix_version_candidate`, `conflict_expected`, `dry_run`, and the
-`protection_suggestions` commands (as JSON and as multiline text). On the `--commits` path
-the plan also writes `env_sequence` (the environments to walk bottom-up) and a
-`commits_<env>` list per environment that the apply job replays in order.
+The GHA output on the single `--commit` path writes `target_env`, `fix_sha`, `branch`,
+`base_sha`, `no_op`, `branch_created`, `hotfix_version_candidate`, `conflict_expected`,
+`dry_run`, and the `protection_suggestions` notes (as JSON and as multiline text). The
+protection note is neutral guidance only: cascade never recommends or applies
+branch-protection policy. The `--commits` path omits the `protection_suggestions` keys
+entirely; it instead writes `env_sequence` (the environments to walk bottom-up) and a
+`commits_<env>` list per environment that the apply job replays in order, so a workflow
+step guarding on `protection_suggestions != ''` skips on the chain path.
 
 #### hotfix finalize
 
@@ -1220,8 +1223,9 @@ Everything else cascade cannot fully form from the manifest is surfaced under
 
 The output is deterministic: the same manifest yields byte-identical output, and
 environments follow the manifest order. This is the sibling of the `branch-protection`
-command, using the same emit-a-config-file pattern (operator applies; cascade never calls
-the API). See [Add or change environments](/cascade/guides/environments/) for the
+command, and the two differ in shape: `environments` emits a config file the operator
+applies, while `branch-protection` emits a static ownership report with a null protection
+body — no part of it is operator-applicable policy. Neither command calls the API. See [Add or change environments](/cascade/guides/environments/) for the
 task-oriented walkthrough.
 
 #### Flags
@@ -1234,10 +1238,10 @@ task-oriented walkthrough.
 
 ### branch-protection
 
-Produce the branch-protection settings for a cascade-managed trunk. The command has two
-modes. By default it emits the JSON body for an operator to apply and makes no API call.
-Pass `--apply` and cascade PUTs the body to GitHub's branch-protection API for you using a
-caller-supplied scoped token.
+Print a static branch-protection ownership note for a cascade-managed trunk. The command never
+recommends, requires, clears or applies branch-protection rules and does not report which checks
+the generated workflows run: which checks block a merge is the repository owner's decision, made
+and enforced in GitHub.
 
 ```bash
 cascade branch-protection
@@ -1245,77 +1249,42 @@ cascade branch-protection
 
 The output is a wrapper with two top-level keys:
 
-- `protection` is the exact body to PUT to the branches protection API.
-- `operator_todo` is companion guidance and is NOT part of the PUT body.
+- `protection` is always `null`. cascade emits no protection body.
+- `operator_todo` is companion guidance and is NOT part of any API body.
 
-Apply it by sending only the `.protection` object:
+Apply nothing. If your trunk has protection rules that reference the workflows cascade
+generates, reconcile them yourself in GitHub's settings or API; cascade leaves existing
+rules untouched.
 
-```bash
-cascade branch-protection | jq .protection | \
-  gh api -X PUT repos/my-org/my-app/branches/main/protection --input -
-```
+#### Removed: the apply modes and the piped PUT
 
-#### Applying directly with `--apply`
+Earlier versions emitted a protection body for piping through
+`gh api -X PUT …/branches/main/protection` and offered `--apply` to send that PUT directly.
+Both are removed, and this removal is breaking:
 
-Instead of piping the JSON to `gh`, pass `--apply` and cascade sends the PUT itself. It
-transmits only the `.protection` object; the `operator_todo` guidance is never part of the
-request. The default emit behavior is unchanged: without `--apply` cascade still only
-prints or writes the JSON.
+- The piped-PUT recipe is gone, and the report no longer carries a protection body: piping this
+  command's output through `jq .protection` would send a `null` body to the API. Do not pipe this
+  report into a protection PUT.
+- `--apply` exits with an error before any output, file write, token lookup or network
+  call. There is no apply preview at all: the refused apply path performs no writes. The
+  ordinary run without `--apply` writes only the static report — to stdout, or to the
+  `--output` path when given — and nothing else.
+- `--token`, `--repo` and `--api-url` are accepted but ignored, so scripts that still pass
+  them get the clear refusal instead of an unknown-flag error. No credential is read, and
+  the command needs no admin token.
 
-```bash
-cascade branch-protection --apply --repo my-org/my-app --branch main
-```
+Migrating: review the emitted report, decide per repository which checks should
+block a merge, and apply the protection policy you choose yourself in GitHub's settings or
+API. Keep a copy of the current rule set before changing anything, and read the result
+back after.
 
-With `--apply`, `--branch` is the real protection target rather than just a label on the
-guidance note. cascade resolves the target repository from `--repo`, falling back to the
-`GITHUB_REPOSITORY` environment variable, and the REST API base from `--api-url`, falling
-back to `GITHUB_API_URL` and then `https://api.github.com`. A missing token or repository
-is reported before any network call, and a non-2xx response from GitHub (for example a
-`403` from an under-scoped token) is surfaced with GitHub's own rejection message.
-
-Combine `--apply` with `--dry-run` to preview the exact PUT target without sending the
-request; a token is not required to preview.
-
-Applying branch protection requires a token with repo-admin authority (the
-`Administration: write` permission). The workflow `GITHUB_TOKEN` does not carry that
-authority, so `--apply` needs a scoped personal access token supplied through `--token` or
-the `GITHUB_TOKEN` environment variable. Prefer the environment variable over the flag so
-the token stays out of process arguments and shell history.
-
-```bash
-GITHUB_TOKEN=ghp_your_admin_pat \
-  cascade branch-protection --apply --repo my-org/my-app --branch main
-```
-
-You can also pass `--output` alongside `--apply` to keep the emitted JSON on disk for your
-records; cascade writes the file first and then applies.
-
-#### What ends up required, and why it is safe
-
-The required status checks contain only the cascade-controlled `Setup` and `Finalize` jobs.
-These are the orchestrate workflow's two steps jobs; cascade knows their exact check-run
-names and both run on every pipeline run. Because of that, `.protection` applied as-is never
-creates a required check that can never report, so it never blocks a pull request on its
-own.
-
-The reusable-workflow caller jobs (validate, build, deploy) are deliberately left out of
-the required contexts. cascade knows each caller's display-name prefix (for example
-`Build (my-app)`) but not the inner job name that GitHub appends to form the real check-run
-context, which is `<DisplayName> / <inner-job>`. That inner job lives in your reusable
-workflow, which cascade does not author. Requiring a bare prefix would never match and would
-block every pull request, so cascade lists those prefixes under
-`operator_todo.complete_these_contexts` as `<DisplayName> / <inner-job>` placeholders
-instead. Replace `<inner-job>` with the job name inside each reusable workflow, then add the
-completed strings to `required_status_checks.contexts` when you want them required.
-
-In the default emit mode the `--branch` flag only labels the guidance note (with `--apply`
-it is the real apply target, as described above). Either way the required contexts are the
-same across branches and environments because they are the orchestrate-workflow steps jobs,
-so `--env` would not change them and is not offered.
+The `--branch` flag only labels the guidance note; it is never an apply target. `--env` is
+not offered for the same reason.
 
 This command complements the hotfix branch-protection advisory (see
-[Run a hotfix](/cascade/guides/hotfix/)): the advisory prints ready-to-run `gh` commands for
-env branches, while `branch-protection` emits the full PUT body for the trunk.
+[Run a hotfix](/cascade/guides/hotfix/)): the advisory prints neutral operator guidance for
+env branches, while `branch-protection` prints the ownership note for the trunk. Neither applies
+anything.
 
 #### Flags
 
@@ -1323,12 +1292,12 @@ env branches, while `branch-protection` emits the full PUT body for the trunk.
 |------|------|---------|-------------|
 | `--config`, `-c` | string | auto-detect | Path to manifest file |
 | `--manifest-key` | string | `ci` | Top-level key inside the manifest |
-| `--branch` | string | `main` | Branch the protection targets; with `--apply` this is the real apply target, otherwise it labels the guidance note only and does not change the required contexts |
-| `--output`, `-o` | string | stdout | Write to this path instead of stdout (`-` also means stdout); honored alongside `--apply` to keep the JSON for your records |
-| `--apply` | bool | `false` | PUT the `.protection` body to GitHub instead of emitting JSON (requires a repo-admin token) |
-| `--token` | string | `GITHUB_TOKEN` | Scoped repo-admin token used for `--apply`; falls back to the `GITHUB_TOKEN` environment variable |
-| `--repo` | string | `GITHUB_REPOSITORY` | `owner/repo` the apply targets; falls back to the `GITHUB_REPOSITORY` environment variable |
-| `--api-url` | string | `GITHUB_API_URL` | REST API base for `--apply`; falls back to `GITHUB_API_URL`, then `https://api.github.com` |
+| `--branch` | string | `main` | Branch label for the guidance note; never an apply target and does not change the report |
+| `--output`, `-o` | string | stdout | Write to this path instead of stdout (`-` also means stdout) |
+| `--apply` | bool | — | Removed: refused with an error before any output, file write or API call |
+| `--token` | string | — | Legacy apply input, accepted but ignored (no credential is read) |
+| `--repo` | string | — | Legacy apply input, accepted but ignored |
+| `--api-url` | string | — | Legacy apply input, accepted but ignored |
 
 ### reconcile
 

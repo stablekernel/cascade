@@ -1,7 +1,8 @@
-// Package branchprotection reports what the generated workflows run so a
-// repository owner can choose and apply branch-protection rules themselves.
-// cascade never recommends, requires, clears or applies protection policy: the
-// emitted "protection" key is always null, and the repository owner owns every
+// Package branchprotection prints a static ownership note so a repository
+// owner is reminded that protection policy is theirs to choose and apply.
+// cascade never recommends, requires, clears or applies protection policy and
+// does not report which checks the generated workflows run: the emitted
+// "protection" key is always null, and the repository owner owns every
 // protection decision.
 //
 // The emitted artifact is a small wrapper with two top-level keys:
