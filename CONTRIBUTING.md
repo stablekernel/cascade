@@ -84,6 +84,43 @@ cascade owns the third-party action pins it emits into generated workflows, and 
 - cascade's own self-heal companion is generated, not hand-written. `.github/workflows/pin-reconcile.yaml` is produced by the same reconcile generator that emits a downstream user's companion, in its own-repo variant, and is drift-locked byte-for-byte by a test so a hand-edit fails the suite. The own-repo variant differs from the user emission in exactly three ways: it installs the latest non-prerelease cascade release (never an rc or a draft, so cascade's own CI cannot self-install a prerelease), it scans both the workflow and composite-action trees for a moved pin, and it commits the regenerated workflows alongside the updated `action_pins.yaml`. Change the generator and regenerate the file; never edit the workflow by hand.
 - `DefaultCLIVersion` in `internal/config/types.go` is the setup-cli pin baked into every generated workflow whose manifest leaves `cli_version` unset, so it should be bumped to track the latest stable release tag. CI does not enforce the const against the repository's tags (a tag necessarily exists before the commit that bumps the const, so a tag-equality gate would block its own release), so keeping it current is a maintainer responsibility. When bumping it, regenerate the byte-identical baseline goldens (`go test ./internal/generate/ -run TestByteIdenticalBaseline -update`) and refresh the pinned examples in the README and docs site; `TestDefaultCLIVersion_MatchesDocsExamples` fails when the examples lag the const.
 
+## Pinned callee compatibility
+
+The Integration Gate runs a read-only callback-compatibility job on every
+non-draft pull request and merge group. Its coverage is exactly one file:
+`cascade-example-artifact-a`'s `build-shared.yaml`. The job first resolves
+that file on the callee's live ref and refuses the run when its blob no
+longer matches the independently pinned snapshot — a stale pin yields no
+test result at all. Only then does it generate the cross-repo caller
+offline and compare it against that pinned snapshot (`TestCrossRepoCall_*`
+in `internal/generate`). The check proves the modeled contract for this
+one callee only: it never executes the callee, does not observe GitHub's
+startup validation of the called workflow, and says nothing about any
+other example repository's callbacks.
+
+If you change the declared inputs of `build-shared.yaml` in
+`cascade-example-artifact-a`, expect this job to fail until the pin is
+refreshed: re-derive the embedded fixture in
+`internal/generate/cross_repo_callee_contract_test.go` from the new
+snapshot revision and update the pinned blob in the e2e workflow's
+compatibility job, in the same change — a blob-only edit to that file
+needs the same refresh. Changes to any other callback in that or another
+example repository do not trip this job. Never point the fixture at a
+live ref, and never widen the pin to make a moved callee pass.
+
+Treat the compatibility evidence as point-in-time, and ordered: the pin lookup
+resolves the callee blob *before* the contract tests run, so a stale pin is
+refused before any result exists. A green job is not standing proof. The
+workflow, the embedded fixture and the run receipt are all under pull-request
+control — none of them is protected infrastructure — so the evidence is only
+as good as the independent review of that exact revision, and it must be rerun
+after any change to the verifier, the fixture or the pin. A maintainer reviews
+every pin/input refresh against the authoritative callee source before
+merging. The check also proves the modeled contract only: provider-side
+behavior (GitHub's startup validation of the called workflow, expression and
+ref resolution) is outside its reach and needs separate, specifically
+authorized evidence. A pull-request check run does not supply it.
+
 ## Tag grammar
 
 cascade owns one canonical shape for its release tags, and that ownership rests on a few rules that any code touching version tags must keep:
