@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1198,9 +1199,11 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 			var syncErr error
 			if syncOnFailure {
 				syncErr = r.syncStateFromGitea(ctx, config)
-				if syncErr != nil {
+				if syncErr != nil && !errors.Is(syncErr, errSyncNoState) {
 					// Fixed category only: origin errors can embed response-body
-					// text, which must never leak into the log channels.
+					// text, which must never leak into the log channels. A
+					// no-state outcome is already noted by the sync itself and
+					// is not a failed read.
 					r.t.Logf("  Warning: failed to sync state from Gitea after expected failure: state read failed")
 				}
 				// The post-run snapshot is read FRESH from origin regardless of
@@ -1244,7 +1247,7 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	// Update context state from workflow results
 	// The workflow should have created tags and updated manifest
 	// We need to read the actual state from Gitea
-	if err := r.syncStateFromGitea(ctx, config); err != nil {
+	if err := r.syncStateFromGitea(ctx, config); err != nil && !errors.Is(err, errSyncNoState) {
 		r.t.Logf("  Warning: failed to sync state from Gitea: %v", err)
 	}
 
@@ -1381,7 +1384,7 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 			// wrote (for example that the env pointer did NOT advance over a failed
 			// deploy). Non-fatal, mirroring the success-path sync below.
 			if promote.SyncStateOnFailure {
-				if err := r.syncStateFromGitea(ctx, config); err != nil {
+				if err := r.syncStateFromGitea(ctx, config); err != nil && !errors.Is(err, errSyncNoState) {
 					r.t.Logf("  Warning: failed to sync state from Gitea after expected failure: %v", err)
 				}
 			}
@@ -1396,7 +1399,7 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 	}
 
 	// Sync state from Gitea
-	if err := r.syncStateFromGitea(ctx, config); err != nil {
+	if err := r.syncStateFromGitea(ctx, config); err != nil && !errors.Is(err, errSyncNoState) {
 		r.t.Logf("  Warning: failed to sync state from Gitea: %v", err)
 	}
 
@@ -1409,6 +1412,10 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// Get tags from Gitea
 	tags, err := r.harness.gitea.GetTags(ctx, r.harness.repo)
 	if err != nil {
+		// The authoritative re-read failed: drop the cached rows and flag the
+		// context so no state assertion can be satisfied by content the cache
+		// happens to hold.
+		r.ctx.MarkStateUnreadable()
 		return fmt.Errorf("failed to get tags: %w", err)
 	}
 
@@ -1437,6 +1444,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// Re-fetch tags after cleanup
 	tags, err = r.harness.gitea.GetTags(ctx, r.harness.repo)
 	if err != nil {
+		r.ctx.MarkStateUnreadable()
 		return fmt.Errorf("failed to get tags after cleanup: %w", err)
 	}
 
@@ -1475,7 +1483,9 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 		// Fixed category, no raw error: origin errors can embed response-body
 		// text. The failure must reach the caller (which logs a warning and
 		// continues) so a diagnostic never reports a stale cached row as a
-		// refreshed one.
+		// refreshed one. The cached rows are dropped and flagged so no state
+		// assertion is satisfied by them either.
+		r.ctx.MarkStateUnreadable()
 		return fmt.Errorf("state sync failed: manifest read failed")
 	}
 
@@ -1516,23 +1526,33 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 		} `yaml:"latest_release"`
 	}
 	if err := yaml.Unmarshal([]byte(manifestContent), &manifest); err != nil {
-		return fmt.Errorf("failed to parse manifest: %w", err)
+		// Fixed category, no raw error: parse failures can quote manifest
+		// content. The cached rows are dropped and flagged.
+		r.ctx.MarkStateUnreadable()
+		return fmt.Errorf("state sync failed: manifest parse failed")
 	}
 
 	// Update context state from manifest
 	// Access the "ci" key in the manifest (default manifest key)
 	ciData, ok := manifest["ci"]
 	if !ok {
-		// Absence is a valid state (a wiped or never-initialized repository),
-		// not a sync failure: the read succeeded, so the caller may trust the
-		// (now-empty) synced content.
+		// Absence is a legitimate state (a wiped or never-initialized
+		// repository), not a read failure: the fresh read succeeded, so the
+		// absence itself is authoritative. The cached rows are dropped so the
+		// context reflects that fresh absence instead of the previous sync's
+		// content, and the outcome is its own category — reporting success
+		// here would tell a caller the relevant state was refreshed when it
+		// was absent.
+		r.ctx.ClearState()
 		r.t.Logf("  Note: No 'ci' key found in manifest")
-		return nil
+		return errSyncNoState
 	}
 
 	// Clear ctx state so deletions in the manifest (e.g. finalize wiping
 	// state[prerelease] on publish) are reflected. Otherwise stale entries
-	// from prior steps make wiped: true assertions fail.
+	// from prior steps make wiped: true assertions fail. This also clears a
+	// state-unreadable flag left by an earlier failed sync: the fresh manifest
+	// content here is authoritative again.
 	r.ctx.ClearState()
 
 	for env, state := range ciData.State {
@@ -1598,6 +1618,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// config parameter shadows the config package here, so use the literal).
 	components, err := parseComponentStates(manifestContent, "ci")
 	if err != nil {
+		r.ctx.MarkStateUnreadable()
 		return fmt.Errorf("state sync failed: component state parse failed")
 	}
 	for comp, envs := range components {
@@ -1963,24 +1984,32 @@ func orchestrateFailureDiagnostic(result *ExtendedWorkflowResult, pre, post *ori
 		}
 		sort.Strings(names)
 		parts := make([]string, 0, len(names))
-		for _, name := range names {
+		for i, name := range names {
 			job := result.Jobs[name]
 			conclusion := "unknown"
 			if job != nil {
 				conclusion = conclusionToken(job.Conclusion)
 			}
-			parts = append(parts, sanitizeLine(name)+":"+conclusion)
+			// Fixed label, never the raw job id: job names come from the act
+			// stream and a hostile or look-alike id must not reach the receipt.
+			// The labels are stable per run (sorted by id) so conclusions stay
+			// comparable across runs.
+			parts = append(parts, fmt.Sprintf("j%d:%s", i+1, conclusion))
 		}
 		b.WriteString(" jobs=[" + strings.Join(parts, " ") + "]")
 
 		// The finalize job carries the Update Manifest step; its step-level
-		// outcome is the writer side of the state assertion. Exactly one
-		// finalize-ish job and one matching step is a fact; anything else
-		// (absent job, absent step, several candidates) is reported as
-		// absent/unknown or unknown rather than resolved by picking one.
+		// outcome is the writer side of the state assertion. The job is
+		// matched by its exact generated id and the step by its exact
+		// generated name — a look-alike ("not-finalize ...", "Do not Update
+		// Manifest") is a different job and must never be credited with the
+		// writer's outcome. Exactly one such job and one matching step is a
+		// fact; anything else (absent job, absent step, several candidates)
+		// is reported as absent/unknown or unknown rather than resolved by
+		// picking one.
 		var finJobs []*JobResultExtended
 		for _, name := range names {
-			if strings.Contains(name, "finalize") {
+			if name == finalizeJobName {
 				finJobs = append(finJobs, result.Jobs[name])
 			}
 		}
@@ -1994,7 +2023,7 @@ func orchestrateFailureDiagnostic(result *ExtendedWorkflowResult, pre, post *ori
 			var matches []*StepResult
 			if finJobs[0] != nil {
 				for _, step := range finJobs[0].Steps {
-					if step != nil && strings.Contains(strings.ToLower(step.Name), "update manifest") {
+					if step != nil && step.Name == updateManifestStepName {
 						matches = append(matches, step)
 					}
 				}
@@ -2065,10 +2094,14 @@ func orchestrateFailureDiagnostic(result *ExtendedWorkflowResult, pre, post *ori
 					names = append(names, name)
 				}
 				sort.Strings(names)
-				for _, name := range names {
+				for i, name := range names {
 					leaf := post.Builds[name]
-					fmt.Fprintf(&b, " builds[%s]=present sha_eq_head=%t proof_eq_sha=%t",
-						sanitizeLine(name), runSHA != "" && leaf.SHA == runSHA,
+					// Fixed index label, never the raw build key: leaf names
+					// come from whatever the origin manifest carries and a
+					// hostile key must not reach the receipt. Sorted labels
+					// keep the per-leaf facts comparable across runs.
+					fmt.Fprintf(&b, " builds[%d]=present sha_eq_head=%t proof_eq_sha=%t",
+						i+1, runSHA != "" && leaf.SHA == runSHA,
 						leaf.SuccessfulSHA != "" && leaf.SuccessfulSHA == leaf.SHA)
 				}
 			}
@@ -2101,42 +2134,56 @@ func snapshotCount(s *originStateSnapshot) string {
 // line. Anything unrecognized reports unknown.
 func conclusionToken(c string) string {
 	switch c {
-	case "success", "failure", "skipped", "cancelled":
+	case "success", "failure", "skipped", "cancelled", "conflict":
 		return c
 	default:
 		return "unknown"
 	}
 }
 
-// sanitizeLine strips control characters and newlines from a parsed name so a
-// hostile job or step name cannot forge additional diagnostic lines.
-func sanitizeLine(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, s)
+// finalizeJobName is the exact job id the orchestrate generator emits for the
+// finalize job, and updateManifestStepName the exact step name the state-write
+// emission carries. The expected-failure diagnostic matches both exactly, so a
+// look-alike job or step can never be credited with the writer's outcome.
+const (
+	finalizeJobName        = "finalize"
+	updateManifestStepName = "Update Manifest"
+)
+
+// canonicalVersionTokenRE bounds a version token to a canonical shape: an
+// optional leading v, up to four dot-separated numeric segments, and an
+// optional bounded pre-release/build suffix. Banner text, canaries and free
+// text are not versions and render unknown.
+var canonicalVersionTokenRE = regexp.MustCompile(`^v?[0-9]{1,9}(\.[0-9]{1,9}){0,3}([-+][0-9A-Za-z.\-]{1,32})?$`)
+
+// isCanonicalVersionToken reports whether s is a canonical version token the
+// diagnostic receipt is allowed to carry verbatim.
+func isCanonicalVersionToken(s string) bool {
+	return s != "" && len(s) <= 64 && canonicalVersionTokenRE.MatchString(s)
 }
 
-// actVersionToken renders the captured act version, or unknown when the
-// runner never reported one.
+// actVersionToken renders the captured act version. captureActVersion only
+// returns a canonical version token, so a banner, a canary or a missing
+// capture renders unknown rather than echoing raw output.
 func actVersionToken(v string) string {
-	if v == "" {
+	if !isCanonicalVersionToken(v) {
 		return "unknown"
 	}
-	return sanitizeLine(v)
+	return v
 }
 
 // syncToken renders the state re-sync outcome as a fixed signal token: ok
-// only when the sync completed with no error, failed otherwise. An unobserved
-// sync (diagnostics disabled) reports unobserved rather than ok.
+// only when the sync completed and the fresh state was actually processed,
+// absent when the fresh read found no ci state at all, failed otherwise. An
+// unobserved sync (diagnostics disabled) reports unobserved rather than ok.
 func syncToken(err error) string {
 	switch {
 	case err == nil:
 		return "ok"
 	case errors.Is(err, errSyncUnobserved):
 		return "unobserved"
+	case errors.Is(err, errSyncNoState):
+		return "absent"
 	default:
 		return "failed"
 	}
@@ -2145,6 +2192,12 @@ func syncToken(err error) string {
 // errSyncUnobserved marks a diagnostic rendered without a sync attempt, so
 // the line says unobserved instead of implying the sync ran.
 var errSyncUnobserved = errors.New("state sync not attempted")
+
+// errSyncNoState marks a sync whose fresh origin read completed but found no
+// ci key at all. Absence is a legitimate state, but it is not a refreshed
+// copy of the previous rows: the caller must not read it as sync ok, and the
+// cached rows are dropped so no stale leaf can satisfy a state assertion.
+var errSyncNoState = errors.New("state sync completed without a ci state row")
 
 // originStateSnapshot captures the origin facts the expected-failure
 // diagnostic compares before and after a failed run. Every field is a

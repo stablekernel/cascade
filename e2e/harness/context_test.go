@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestExecutionContext_TrackCommits(t *testing.T) {
@@ -52,6 +53,33 @@ func TestExecutionContext_ClearState(t *testing.T) {
 	// Recording state after clear should work normally
 	ctx.RecordState("dev", "new-sha", "v1.0.0")
 	assert.Equal(t, "new-sha", ctx.GetState("dev").SHA)
+}
+
+func TestExecutionContext_StateUnreadable(t *testing.T) {
+	// A failed authoritative read drops the cached rows AND flags the
+	// context: stale content must not survive for any consumer, and a merely
+	// cleared context would let a wiped: true expectation pass on unreadable
+	// data.
+	ctx := NewExecutionContext()
+	ctx.RecordState("prerelease", "stale-sha", "v1.0.0-rc.0")
+	ctx.RecordBuildState("prerelease", "app", "stale-sha", "stale-sha", "artifact")
+	require.False(t, ctx.StateUnreadable())
+
+	ctx.MarkStateUnreadable()
+	assert.True(t, ctx.StateUnreadable(), "the flag must be set after a failed read")
+	assert.Equal(t, "", ctx.GetState("prerelease").SHA, "stale rows must be dropped, not retained")
+	assert.False(t, ctx.HasState("prerelease"), "no row survives the failed read")
+
+	// A fresh legitimate read (successful sync or explicit absence) clears
+	// the flag via ClearState: the context holds fresh truth again.
+	ctx.ClearState()
+	assert.False(t, ctx.StateUnreadable(), "ClearState lifts the unreadable flag")
+
+	// A clone carries the flag, so a snapshot taken while unreadable cannot
+	// feed an unchanged comparison from stale-looking zeros.
+	ctx.MarkStateUnreadable()
+	clone := ctx.Clone()
+	assert.True(t, clone.StateUnreadable(), "the flag must survive the clone")
 }
 
 func TestExecutionContext_GetCommitCount(t *testing.T) {

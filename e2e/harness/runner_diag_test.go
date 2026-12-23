@@ -42,19 +42,24 @@ func TestOrchestrateFailureDiagnostic_AllPhasesObserved(t *testing.T) {
 	got := orchestrateFailureDiagnostic(result, pre, post, "prerelease", "aaaa", nil, "")
 
 	assert.Contains(t, got, "cascade-e2e-diag:")
-	// Runner identity: the version is captured at container setup; a runner
-	// that never reported one says unknown rather than implying a known act.
+	// Runner identity: the version is captured at container setup as a
+	// canonical token; a runner that never reported one says unknown rather
+	// than implying a known act.
 	assert.Contains(t, got, "act=unknown crashed=false exec_error=false")
-	assert.Contains(t, got, "jobs=[build-app:failure deploy-ship:skipped finalize:success setup:success]")
+	// Jobs render as fixed labels (sorted by id), never raw job names: a
+	// hostile id in the act stream must not reach the receipt.
+	assert.Contains(t, got, "jobs=[j1:failure j2:skipped j3:success j4:success]")
 	assert.Contains(t, got, "update_manifest_step=present/success")
 	assert.Contains(t, got, "state_sync=ok")
 	// Tip comparison across the two snapshots: both known and different.
 	assert.Contains(t, got, "tip=changed manifest_before=present manifest_after=present")
 	assert.Contains(t, got, "aggregate[prerelease]_before=absent aggregate[prerelease]_after=present")
 	assert.Contains(t, got, "builds_before=unobserved builds_after=2")
-	// Leaf facts come from the fresh post-run origin snapshot.
-	assert.Contains(t, got, "builds[app]=present sha_eq_head=true proof_eq_sha=false")
-	assert.Contains(t, got, "builds[web]=present sha_eq_head=true proof_eq_sha=true")
+	// Leaf facts come from the fresh post-run origin snapshot, under fixed
+	// index labels (sorted by key) so a hostile build key never reaches the
+	// receipt.
+	assert.Contains(t, got, "builds[1]=present sha_eq_head=true proof_eq_sha=false")
+	assert.Contains(t, got, "builds[2]=present sha_eq_head=true proof_eq_sha=true")
 	// Secret-free and compact: no revision values, no log text.
 	assert.NotContains(t, got, "aaaa")
 	assert.NotContains(t, got, "bbbb")
@@ -159,19 +164,26 @@ func TestOrchestrateFailureDiagnostic_CrashAndExecErrorFlags(t *testing.T) {
 }
 
 func TestOrchestrateFailureDiagnostic_ActVersionCaptured(t *testing.T) {
-	// A captured, validated act version names the runner that executed;
-	// anything else stays unknown.
-	got := orchestrateFailureDiagnostic(nil, nil, nil, "prerelease", "", nil, "act version 1.28.0")
-	assert.Contains(t, got, "act=act version 1.28.0")
+	// A captured, canonical act version token names the runner that executed;
+	// banner text, a canary or anything non-canonical stays unknown.
+	got := orchestrateFailureDiagnostic(nil, nil, nil, "prerelease", "", nil, "1.28.0")
+	assert.Contains(t, got, "act=1.28.0")
+	got = orchestrateFailureDiagnostic(nil, nil, nil, "prerelease", "", nil, "0.2.70")
+	assert.Contains(t, got, "act=0.2.70")
 	got = orchestrateFailureDiagnostic(nil, nil, nil, "prerelease", "", nil, "")
 	assert.Contains(t, got, "act=unknown")
+	// The raw banner is not a token: echoing it back would carry whatever the
+	// runner printed into the receipt.
+	got = orchestrateFailureDiagnostic(nil, nil, nil, "prerelease", "", nil, "act version VERSION_CANARY")
+	assert.Contains(t, got, "act=unknown")
+	assert.NotContains(t, got, "VERSION_CANARY")
 }
 
-func TestOrchestrateFailureDiagnostic_SanitizesHostileStreamValues(t *testing.T) {
+func TestOrchestrateFailureDiagnostic_HostileStreamValues(t *testing.T) {
 	// Parsed job names and conclusions come from the act stream: a hostile or
 	// corrupted value must never forge additional diagnostic lines or inject
-	// raw text. Control characters are stripped; unrecognized conclusions
-	// collapse to unknown.
+	// raw text into the receipt. Jobs render as fixed labels with allowlisted
+	// conclusions, so the hostile value contributes nothing readable.
 	result := &ExtendedWorkflowResult{
 		Conclusion: "failure",
 		Jobs: map[string]*JobResultExtended{
@@ -179,12 +191,11 @@ func TestOrchestrateFailureDiagnostic_SanitizesHostileStreamValues(t *testing.T)
 		},
 	}
 	got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
-	// A control character is stripped and the conclusion is allowlisted, so
-	// the hostile value renders as one safe token: no forged second line, no
-	// arbitrary conclusion text.
+	// No forged second line, no raw name, no arbitrary conclusion text.
 	assert.False(t, strings.Contains(got, "\n"), "a hostile name must not forge a second line")
 	assert.NotContains(t, got, "fake-canary")
-	assert.Contains(t, got, ":unknown")
+	assert.NotContains(t, got, "INJECTED")
+	assert.Contains(t, got, "jobs=[j1:unknown]")
 }
 
 func TestOrchestrateFailureDiagnostic_BeforeAfterSignals(t *testing.T) {
@@ -285,23 +296,50 @@ func TestOrchestrateFailureDiagnostic_EventReplay(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, result.Jobs, "app")
 		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
-		assert.Contains(t, got, "jobs=[app:failure finalize:success setup:success]")
+		assert.Contains(t, got, "jobs=[j1:failure j2:success j3:success]")
 		assert.Contains(t, got, "update_manifest_step=present/success")
 	})
 
-	t.Run("step without output is absent from parsed data", func(t *testing.T) {
-		// The parser attaches a step only when an unindented output event
-		// carries it; a step that printed nothing to the JSON stream leaves no
-		// StepResult, so the diagnostic reports absent/unknown — a parser-data
-		// boundary, not evidence the writer never ran. The step-START line
-		// ("Run " prefix) is consumed by the job-start case.
+	t.Run("a step that starts silently is tracked from its start and result", func(t *testing.T) {
+		// Step tracking is independent of output: the start event records the
+		// step, and its later result names it. A silent step's success must be
+		// credited to the writer, not reported as absent because the step
+		// never printed an unindented output line.
 		events := []ev{start, setupOK, appStart, appFail, finStart,
 			{job: "finalize", msg: "⭐ Run Update Manifest", step: "Update Manifest"},
+			{job: "finalize", msg: "✅ Success", step: "Update Manifest", stepResult: "success"},
 			finOK}
 		result, err := ParseActOutput(stream(events))
 		require.NoError(t, err)
 		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
-		assert.Contains(t, got, "update_manifest_step=absent/unknown")
+		assert.Contains(t, got, "update_manifest_step=present/success")
+		assert.NotContains(t, got, "update_manifest_step=absent/unknown")
+	})
+
+	t.Run("repeated output lines are one step, not two", func(t *testing.T) {
+		// Two output lines for one step created two same-named StepResults and
+		// the single success was obscured by the ambiguity. Start/output
+		// recording is idempotent per step name, so one writer with one result
+		// reports exactly that result.
+		events := []ev{start, setupOK, appStart, appFail, finStart,
+			{job: "finalize", msg: "⭐ Run Update Manifest", step: "Update Manifest"},
+			{job: "finalize", msg: "writing", step: "Update Manifest"},
+			{job: "finalize", msg: "pushing", step: "Update Manifest"},
+			{job: "finalize", msg: "✅ Success", step: "Update Manifest", stepResult: "success"},
+			finOK}
+		result, err := ParseActOutput(stream(events))
+		require.NoError(t, err)
+		// The stream names only Update Manifest: the start line is consumed by
+		// the job-start case, and the two output lines plus the result event
+		// all name the same step. Deduplication collapses those mentions into
+		// exactly one named step; no Check for Failures exists in this fixture
+		// to be counted second.
+		require.Len(t, result.Jobs["finalize"].Steps, 1)
+		require.Equal(t, "Update Manifest", result.Jobs["finalize"].Steps[0].Name)
+		require.Equal(t, "success", result.Jobs["finalize"].Steps[0].Conclusion)
+		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
+		assert.Contains(t, got, "update_manifest_step=present/success")
+		assert.NotContains(t, got, "update_manifest_step=unknown/")
 	})
 
 	t.Run("started step without a result event reports unknown", func(t *testing.T) {
@@ -346,10 +384,10 @@ func TestOrchestrateFailureDiagnostic_EventReplay(t *testing.T) {
 	})
 
 	t.Run("a named result for an invisible step is not guessed onto a neighbor", func(t *testing.T) {
-		// The result event names a step that never became visible (no output
-		// line). The named lookup finds nothing and applies nothing: the
-		// visible neighbor keeps its own (absent) conclusion rather than
-		// inheriting someone else's.
+		// The result event names a step that never became visible (no start
+		// event, no output line). The named lookup finds nothing and applies
+		// nothing: the visible neighbor keeps its own (absent) conclusion
+		// rather than inheriting someone else's.
 		events := []ev{start, setupOK, appStart, appFail, finStart,
 			{job: "finalize", msg: "Comparing results", step: "Check for Failures"},
 			{job: "finalize", msg: "✅ Success", step: "Update Manifest", stepResult: "success"},
@@ -358,5 +396,85 @@ func TestOrchestrateFailureDiagnostic_EventReplay(t *testing.T) {
 		require.NoError(t, err)
 		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
 		assert.Contains(t, got, "update_manifest_step=absent/unknown")
+	})
+
+	t.Run("a nameless result attaches to nothing", func(t *testing.T) {
+		// A result event that names no step cannot be attributed by inferring
+		// from the last unfinished step: a stranger's failure (or success)
+		// must never land on the Update Manifest writer. The step stays
+		// unknown and the job conclusion still carries the failure.
+		events := []ev{start, setupOK, appStart, appFail, finStart,
+			{job: "finalize", msg: "⭐ Run Update Manifest", step: "Update Manifest"},
+			{job: "finalize", msg: "writing", step: "Update Manifest"},
+			{job: "finalize", msg: "❌ Failure", stepResult: "failure"},
+			finOK}
+		result, err := ParseActOutput(stream(events))
+		require.NoError(t, err)
+		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
+		assert.Contains(t, got, "update_manifest_step=present/unknown")
+		assert.NotContains(t, got, "update_manifest_step=present/failure")
+	})
+
+	t.Run("conflicting results report conflict, never success", func(t *testing.T) {
+		// A step that received both a success and a failure result has
+		// conflicting evidence: crediting either direction (the historical
+		// behavior kept the first, here success) would let a broken run read
+		// as a landed write.
+		events := []ev{start, setupOK, appStart, appFail, finStart,
+			{job: "finalize", msg: "⭐ Run Update Manifest", step: "Update Manifest"},
+			{job: "finalize", msg: "writing", step: "Update Manifest"},
+			{job: "finalize", msg: "✅ Success", step: "Update Manifest", stepResult: "success"},
+			{job: "finalize", msg: "❌ Failure", step: "Update Manifest", stepResult: "failure"},
+			finOK}
+		result, err := ParseActOutput(stream(events))
+		require.NoError(t, err)
+		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
+		assert.Contains(t, got, "update_manifest_step=present/conflict")
+		assert.NotContains(t, got, "update_manifest_step=present/success")
+
+		// The reverse order conflicts identically.
+		events[7] = ev{job: "finalize", msg: "❌ Failure", step: "Update Manifest", stepResult: "failure"}
+		events[8] = ev{job: "finalize", msg: "✅ Success", step: "Update Manifest", stepResult: "success"}
+		result, err = ParseActOutput(stream(events))
+		require.NoError(t, err)
+		got = orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
+		assert.Contains(t, got, "update_manifest_step=present/conflict")
+		assert.NotContains(t, got, "update_manifest_step=present/success")
+	})
+
+	t.Run("a look-alike finalize job is not credited", func(t *testing.T) {
+		// Substring matching credited a job whose id merely contains
+		// "finalize" with the writer's success. Only the exact generated job
+		// id counts; anything else leaves the writer phase absent.
+		events := []ev{
+			{job: "not-finalize JOB_CANARY", msg: "⭐ Run Set up job"},
+			{job: "not-finalize JOB_CANARY", msg: "⭐ Run Update Manifest", step: "Update Manifest"},
+			{job: "not-finalize JOB_CANARY", msg: "writing", step: "Update Manifest"},
+			{job: "not-finalize JOB_CANARY", msg: "✅ Success", step: "Update Manifest", stepResult: "success"},
+			{job: "not-finalize JOB_CANARY", msg: "🏁 Job failed", jobResult: "failure"},
+		}
+		result, err := ParseActOutput(stream(events))
+		require.NoError(t, err)
+		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
+		assert.Contains(t, got, "update_manifest_step=absent/unknown")
+		assert.NotContains(t, got, "present/success")
+		// The look-alike id itself never reaches the receipt.
+		assert.NotContains(t, got, "JOB_CANARY")
+		assert.Contains(t, got, "jobs=[j1:failure]")
+	})
+
+	t.Run("a look-alike Update Manifest step is not credited", func(t *testing.T) {
+		// Substring matching credited a step whose name merely contains
+		// "update manifest". Only the exact generated step name counts.
+		events := []ev{start, setupOK, appStart, appFail, finStart,
+			{job: "finalize", msg: "⭐ Run Do not Update Manifest", step: "Do not Update Manifest"},
+			{job: "finalize", msg: "writing", step: "Do not Update Manifest"},
+			{job: "finalize", msg: "✅ Success", step: "Do not Update Manifest", stepResult: "success"},
+			finOK}
+		result, err := ParseActOutput(stream(events))
+		require.NoError(t, err)
+		got := orchestrateFailureDiagnostic(result, nil, nil, "prerelease", "", nil, "")
+		assert.Contains(t, got, "update_manifest_step=absent/unknown")
+		assert.NotContains(t, got, "present/success")
 	})
 }

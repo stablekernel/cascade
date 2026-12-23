@@ -269,9 +269,11 @@ func installActWithVerify(ctx context.Context, exec containerExecer, maxAttempts
 	return "", fmt.Errorf("failed to install act after %d attempt(s): %w", maxAttempts, lastErr)
 }
 
-// captureActVersion execs `act --version` and sanitizes the first output line
-// to a bounded printable token. Any failure or odd shape returns an error so
-// the caller reports unknown rather than trusting an unvalidated string.
+// captureActVersion execs `act --version` and returns only a canonical
+// version token parsed from act's fixed banner. Any failure or odd shape
+// returns an error so the caller reports unknown rather than trusting an
+// unvalidated string: banner text, canaries or free-form output must never
+// reach the diagnostic receipt.
 func captureActVersion(ctx context.Context, exec containerExecer) (string, error) {
 	code, reader, err := exec.Exec(ctx, []string{"bash", "-c", "act --version 2>/dev/null | head -1"}, tcexec.Multiplexed())
 	if err != nil {
@@ -281,15 +283,15 @@ func captureActVersion(ctx context.Context, exec containerExecer) (string, error
 		return "", fmt.Errorf("act version exited %d", code)
 	}
 	out := strings.TrimSpace(readExecOutput(reader))
-	if out == "" || len(out) > 64 {
-		return "", fmt.Errorf("act version output missing or oversized (%d bytes)", len(out))
+	const banner = "act version "
+	if !strings.HasPrefix(out, banner) {
+		return "", fmt.Errorf("act version output missing the expected banner (%d bytes)", len(out))
 	}
-	for _, r := range out {
-		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("act version output carries control characters")
-		}
+	token := strings.TrimSpace(strings.TrimPrefix(out, banner))
+	if !isCanonicalVersionToken(token) {
+		return "", fmt.Errorf("act version output is not a canonical version token (%d bytes)", len(token))
 	}
-	return out, nil
+	return token, nil
 }
 
 // assertNodeMajorAtLeast execs `node --version` inside the act container and

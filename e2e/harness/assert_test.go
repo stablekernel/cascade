@@ -494,6 +494,87 @@ func TestAssertState_ZeroExpectationIsError(t *testing.T) {
 	}
 }
 
+// TestAssertState_UnreadableStateIsError proves a failed authoritative read
+// fails state-dependent assertions instead of letting absence or stale cache
+// content satisfy them: a wiped expectation over unreadable data must not
+// pass, and an unchanged comparison must not trust a flagged snapshot.
+func TestAssertState_UnreadableStateIsError(t *testing.T) {
+	t.Run("unreadable context fails every state expectation", func(t *testing.T) {
+		ctx := NewExecutionContext()
+		ctx.MarkStateUnreadable()
+		for _, expect := range []*StateExpect{
+			{Wiped: true},
+			{SHA: "abc123"},
+			{Unchanged: true},
+		} {
+			errs := AssertState(ctx, nil, "dev", expect)
+			require.Len(t, errs, 1, "unreadable state must fail the expectation")
+			assert.Contains(t, errs[0].Error(), "state read failed")
+		}
+	})
+
+	t.Run("a later successful read re-enables assertions", func(t *testing.T) {
+		ctx := NewExecutionContext()
+		ctx.MarkStateUnreadable()
+		ctx.ClearState()
+		ctx.RecordState("dev", "abc123", "v1.0.0")
+		errs := AssertState(ctx, nil, "dev", &StateExpect{SHA: "abc123"})
+		assert.Empty(t, errs)
+	})
+
+	t.Run("an unreadable pre-state snapshot fails unchanged", func(t *testing.T) {
+		ctx := NewExecutionContext()
+		ctx.RecordState("dev", "abc123", "v1.0.0")
+		pre := NewExecutionContext()
+		pre.MarkStateUnreadable()
+		errs := AssertState(ctx, pre, "dev", &StateExpect{Unchanged: true})
+		require.Len(t, errs, 1)
+		assert.Contains(t, errs[0].Error(), "state read failed")
+	})
+
+	t.Run("recovery with a real pre-step clone keeps current-only assertions live", func(t *testing.T) {
+		// Scenario 51 shape: an orchestrate sync fails (rows dropped, context
+		// poisoned), the runner then clones that poisoned context as the next
+		// step's pre-state, and a successful fresh sync lifts the poison from
+		// the live context. The fresh wiped and version assertions read only
+		// current state, so the stale clone must not veto them; unchanged is
+		// the one expectation that compares the snapshot and stays rejected.
+		ctx := NewExecutionContext()
+		ctx.RecordState("dev", "abc123", "v1.0.0")
+		ctx.MarkStateUnreadable() // the failed orchestrate sync
+		pre := ctx.Clone()        // the runner's pre-step clone, carrying the poison
+		ctx.ClearState()          // a later fresh sync succeeds and lifts the poison
+		ctx.RecordState("api-prod", "def456", "api-0.1.0")
+
+		errs := AssertState(ctx, pre, "web-prod", &StateExpect{Wiped: true})
+		assert.Empty(t, errs, "wiped reads fresh absence; the stale clone must not veto it")
+
+		errs = AssertState(ctx, pre, "api-prod", &StateExpect{Version: "api-0.1.0"})
+		assert.Empty(t, errs, "version reads fresh state; the stale clone must not veto it")
+
+		ctx.RecordState("dev", "abc123", "v1.0.0")
+		errs = AssertState(ctx, pre, "dev", &StateExpect{Unchanged: true})
+		require.Len(t, errs, 1, "unchanged compares the poisoned snapshot and must stay rejected")
+		assert.Contains(t, errs[0].Error(), "state read failed")
+	})
+
+	t.Run("the legacy matcher fails on unreadable state too", func(t *testing.T) {
+		ctx := NewExecutionContext()
+		ctx.MarkStateUnreadable()
+		failures := 0
+		assertState(counterT{inc: func() { failures++ }}, ctx, "dev", &StateExpect{Wiped: true})
+		assert.Equal(t, 1, failures, "wiped must not pass over unreadable data")
+	})
+}
+
+// counterT adapts a func into the testingT surface assertState needs.
+type counterT struct {
+	inc func()
+}
+
+func (c counterT) Errorf(format string, args ...interface{}) { c.inc() }
+func (c counterT) Helper()                                   {}
+
 // TestAssertState_UnknownEnvIsError proves a positive expectation against an env
 // the scenario never produced fails loudly. A typo'd env name used to read back
 // a zero EnvState, so only an expectation of "" could match it, and the step

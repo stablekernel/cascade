@@ -21,6 +21,12 @@ type ExecutionContext struct {
 	tags           map[string]bool                            // tag -> exists
 	releases       map[string]*ReleaseInfo                    // tag -> release info
 	externalState  map[string]map[string]*ExternalDeployState // env -> deploy -> state
+	// stateUnreadable is set when the authoritative state re-read failed: the
+	// cached rows were dropped, and state-dependent assertions must fail
+	// rather than evaluate against nothing (or against whatever a later
+	// non-authoritative write happens to record). A successful sync or a
+	// fresh legitimate absence clears it (see ClearState).
+	stateUnreadable bool
 }
 
 // EnvState tracks environment state
@@ -246,11 +252,35 @@ func (c *ExecutionContext) RecordStatePreviousVersions(env string, versions []st
 // ClearState removes all env state. Used by sync routines that need to
 // rebuild ctx from an authoritative source (the manifest), so deletions in
 // that source (e.g. finalize wiping state[prerelease] on publish) are
-// reflected rather than leaving stale ctx entries.
+// reflected rather than leaving stale ctx entries. Clearing on a successful
+// or explicitly-absent fresh read also lifts the state-unreadable flag a
+// prior failed sync left behind: the context holds fresh truth again.
 func (c *ExecutionContext) ClearState() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.state = make(map[string]*EnvState)
+	c.stateUnreadable = false
+}
+
+// MarkStateUnreadable drops every cached state row and flags the context so
+// state-dependent assertions fail instead of trusting a cache that a failed
+// authoritative read can no longer confirm. Dropping the rows matters as much
+// as the flag: stale content must not survive a failed re-read for any
+// consumer, and a cleared-but-unflagged context would let a wiped: true
+// expectation pass on unreadable data.
+func (c *ExecutionContext) MarkStateUnreadable() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.state = make(map[string]*EnvState)
+	c.stateUnreadable = true
+}
+
+// StateUnreadable reports whether the last authoritative state read failed,
+// meaning the context carries no trustworthy state rows.
+func (c *ExecutionContext) StateUnreadable() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stateUnreadable
 }
 
 // GetState returns the current state for an environment
@@ -354,6 +384,7 @@ func (c *ExecutionContext) Clone() *ExecutionContext {
 	}
 	clone.commitSteps = c.commitSteps
 	clone.commitSeq = append([]string{}, c.commitSeq...)
+	clone.stateUnreadable = c.stateUnreadable
 	for k, v := range c.state {
 		clone.state[k] = &EnvState{
 			SHA:              v.SHA,

@@ -484,7 +484,7 @@ func TestInstallActWithVerify_TransientInstallFailureThenSuccess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, fake.installCalls, "install should be retried once after the transient failure")
 	assert.Equal(t, 1, fake.verifyCalls, "verify runs once, after the successful install")
-	assert.Equal(t, "act version 1.2.3", version, "the captured version feeds the diagnostic's runner identity")
+	assert.Equal(t, "1.2.3", version, "the captured version is a canonical token feeding the diagnostic's runner identity")
 }
 
 // TestInstallActWithVerify_BinaryMissingThenRecovers proves the install path
@@ -510,7 +510,67 @@ func TestInstallActWithVerify_BinaryMissingThenRecovers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, fake.installCalls, "install should be retried after the binary check failed")
 	assert.Equal(t, 2, fake.verifyCalls, "verify runs once per attempt")
-	assert.Equal(t, "act version 1.2.3", version)
+	assert.Equal(t, "1.2.3", version)
+}
+
+// TestCaptureActVersion_RejectsNonCanonicalOutput proves the version capture
+// returns only a canonical token parsed from act's fixed banner: banner-less,
+// canary-bearing or free-form output errors, so the diagnostic receipt renders
+// unknown instead of echoing raw runner output. Rejection is asserted on
+// captureActVersion directly: the wrapper deliberately treats a rejected
+// capture as non-fatal, so it returns no error to assert here.
+func TestCaptureActVersion_RejectsNonCanonicalOutput(t *testing.T) {
+	cases := []struct {
+		name    string
+		output  string
+		want    string
+		wantErr bool
+	}{
+		{name: "canonical banner", output: "act version 0.2.70\n", want: "0.2.70"},
+		{name: "canonical with prerelease", output: "act version 1.2.3-rc.1\n", want: "1.2.3-rc.1"},
+		{name: "missing banner", output: "1.2.3\n", wantErr: true},
+		{name: "banner with canary", output: "act version VERSION_CANARY\n", wantErr: true},
+		{name: "banner with spaces", output: "act version not a version\n", wantErr: true},
+		{name: "empty output", output: "\n", wantErr: true},
+		{name: "oversized token", output: "act version 1.2.3-" + strings.Repeat("x", 80) + "\n", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeExecer{
+				versionResponses: []scriptedExec{{exitCode: 0, output: tc.output}},
+			}
+			version, err := captureActVersion(context.Background(), fake)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Empty(t, version, "a rejected capture must not hand back raw output")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, version)
+		})
+	}
+}
+
+// TestInstallActWithVerify_RejectedVersionCaptureIsNonfatal preserves the
+// wrapper's deliberate mapping: a rejected version capture leaves the install
+// itself verified, so runner startup continues with ("", nil) and only the
+// diagnostic's runner identity stays unknown. Promoting the capture error to a
+// failure would needlessly retry or abort an install that already succeeded.
+func TestInstallActWithVerify_RejectedVersionCaptureIsNonfatal(t *testing.T) {
+	noInstallBackoff(t)
+
+	fake := &fakeExecer{
+		installResponses: []scriptedExec{{exitCode: 0, output: ""}},
+		verifyResponses:  []scriptedExec{{exitCode: 0, output: "/usr/local/bin/act"}},
+		versionResponses: []scriptedExec{{exitCode: 0, output: "act version VERSION_CANARY\n"}},
+	}
+
+	version, err := installActWithVerify(context.Background(), fake, 1)
+	require.NoError(t, err, "a rejected version capture must not fail the verified install")
+	assert.Empty(t, version, "no unvalidated version token may reach the diagnostic receipt")
+	assert.Equal(t, 1, fake.installCalls, "install runs once; a rejected capture must not trigger a retry")
+	assert.Equal(t, 1, fake.verifyCalls)
+	assert.Equal(t, 1, fake.versionCalls)
 }
 
 // TestInstallActWithVerify_AllAttemptsFail proves the bounded retry gives up and

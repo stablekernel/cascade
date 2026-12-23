@@ -179,6 +179,44 @@ func infraLogs(result *ExtendedWorkflowResult) string {
 	return result.Logs
 }
 
+// Act event kinds returned by ClassifyActEvent. Fixed tokens: consumers
+// switch on the kind instead of re-matching act's message text, so every
+// consumer reads the same event association from the same rules.
+const (
+	ActEventJobStart   = "job-start"
+	ActEventJobResult  = "job-result"
+	ActEventStepStart  = "step-start"
+	ActEventStepResult = "step-result"
+	ActEventStepOutput = "step-output"
+	ActEventOther      = "other"
+)
+
+// ClassifyActEvent maps one act JSON event to exactly one lifecycle kind.
+// The rules are exact: a step start is the "⭐ Run " message carrying a step
+// name, a job start is a Run message carrying none, and a result event is
+// classified by its result field rather than by where it sits in the stream.
+// Kind detection is independent of step output: a step that starts silently
+// is still a start, and repeated output lines for one step are still one
+// step. This function is the narrow event classifier shared with the
+// expected-failure classifier work (#746); it depends on nothing but the
+// event itself.
+func ClassifyActEvent(event ActEvent) string {
+	switch {
+	case strings.Contains(event.Msg, "Job failed") || strings.Contains(event.Msg, "Job succeeded"):
+		return ActEventJobResult
+	case event.StepResult == "failure" || event.StepResult == "success":
+		return ActEventStepResult
+	case event.Step != "" && strings.HasPrefix(event.Msg, "⭐ Run "):
+		return ActEventStepStart
+	case event.Step == "" && (strings.Contains(event.Msg, "Run Set up job") || strings.Contains(event.Msg, "Run ")):
+		return ActEventJobStart
+	case event.Step != "" && !strings.HasPrefix(event.Msg, "  "):
+		return ActEventStepOutput
+	default:
+		return ActEventOther
+	}
+}
+
 // JobResultExtended contains detailed result of a single job
 type JobResultExtended struct {
 	Name       string
@@ -231,12 +269,9 @@ func ParseActOutput(output string) (*ExtendedWorkflowResult, error) {
 			continue
 		}
 
-		// Handle job lifecycle events based on msg patterns
-		// Use Unicode-safe string matching
-		msg := event.Msg
-		switch {
-		case strings.Contains(msg, "Run Set up job") || strings.Contains(msg, "Run "):
-			// Job starting (⭐ Run Set up job or similar)
+		// Handle job lifecycle events by kind, not by re-matching msg text
+		// here: ClassifyActEvent owns the association rules.
+		registerJob := func() {
 			if _, exists := result.Jobs[jobID]; !exists {
 				result.Jobs[jobID] = &JobResultExtended{
 					Name:    jobID,
@@ -244,8 +279,14 @@ func ParseActOutput(output string) (*ExtendedWorkflowResult, error) {
 				}
 				currentSteps[jobID] = []*StepResult{}
 			}
+		}
 
-		case strings.Contains(msg, "Job failed") || strings.Contains(msg, "Job succeeded"):
+		switch ClassifyActEvent(event) {
+		case ActEventJobStart:
+			// Job starting (⭐ Run Set up job or similar)
+			registerJob()
+
+		case ActEventJobResult:
 			// Job ended (🏁 Job failed/succeeded) - capture result
 			if job, exists := result.Jobs[jobID]; exists {
 				job.Conclusion = event.JobResult
@@ -255,29 +296,37 @@ func ParseActOutput(output string) (*ExtendedWorkflowResult, error) {
 				}
 			}
 
-		case event.StepResult == "failure":
-			// Step failed (❌ Failure). Attribute to the NAMED step when the
-			// event carries one: a later step's start must not steal an earlier
-			// step's result (two visible steps, result events arriving for the
-			// first, would otherwise misattribute success to the second). A
-			// nameless result keeps the historical last-step behavior, but only
-			// when that step is still awaiting a conclusion — an ambiguous
-			// stream must leave steps unknown, never guess.
-			applyStepResult(currentSteps[jobID], event.Step, "failure")
+		case ActEventStepStart:
+			// A step started (⭐ Run <name>). Recording the start makes the
+			// step visible whether or not it ever prints an output line: a
+			// silent step's later result must still land on it.
+			registerJob()
+			currentSteps[jobID] = ensureStep(currentSteps[jobID], event.Step)
 
-		case event.StepResult == "success":
-			// Step succeeded (✅ Success) — same named-step attribution.
-			applyStepResult(currentSteps[jobID], event.Step, "success")
+		case ActEventStepResult:
+			// Step result (❌ Failure / ✅ Success) — attributed to the step
+			// the event names, never inferred onto a neighbor.
+			applyStepResult(currentSteps[jobID], event.Step, event.StepResult)
 
-		case event.Step != "" && !strings.HasPrefix(msg, "  "):
-			// New step starting (not an indented sub-message)
+		case ActEventStepOutput:
+			// Step output (an unindented line carrying the step name). A step
+			// becomes visible here too, and repeated output lines for one step
+			// stay one step, so a second output cannot obscure the single
+			// result the step actually received.
 			if _, exists := result.Jobs[jobID]; exists {
-				step := &StepResult{
-					Name:    event.Step,
-					Outputs: make(map[string]string),
-				}
-				currentSteps[jobID] = append(currentSteps[jobID], step)
+				currentSteps[jobID] = ensureStep(currentSteps[jobID], event.Step)
 			}
+		}
+	}
+
+	// Attach accumulated steps to any job that has none: a job whose end
+	// event was lost (a truncated stream, a crash) still ran observable
+	// steps, and the diagnostic must see a step that started and received a
+	// named result rather than report the writer absent. Jobs that did end
+	// keep the steps attached at their end event.
+	for id, job := range result.Jobs {
+		if job != nil && len(job.Steps) == 0 {
+			job.Steps = currentSteps[id]
 		}
 	}
 
@@ -292,31 +341,48 @@ func ParseActOutput(output string) (*ExtendedWorkflowResult, error) {
 	return result, scanner.Err()
 }
 
+// stepConflictConclusion marks a step that received more than one different
+// result. Neither outcome may claim the step: conflicting evidence reports as
+// itself, never as success.
+const stepConflictConclusion = "conflict"
+
 // applyStepResult records a step conclusion on the step the result event
-// actually names. act's result events carry the step name, but the historical
-// parser applied every result to the most recently appended step, so a result
-// arriving after a later step had started (two visible steps, no output
-// between them) was attributed to the wrong one — the Update Manifest writer
-// could read as unknown while a later step's failure took the credit. The
-// named lookup resolves that; an unnamed result keeps the last-step fallback
-// only when that step is still undecided, and a named step that never became
-// visible is ignored rather than guessed onto a neighbor.
+// actually names. act's result events carry the step name; a result that
+// names no step attaches to nothing, because inferring from the last
+// unfinished step let a stranger's outcome land on the Update Manifest
+// writer. A named step that never became visible is ignored rather than
+// guessed onto a neighbor. A second, different result for an already-decided
+// step marks the evidence conflicting.
 func applyStepResult(steps []*StepResult, name, conclusion string) {
-	if name != "" {
-		for i := len(steps) - 1; i >= 0; i-- {
-			if steps[i] != nil && steps[i].Name == name {
-				if steps[i].Conclusion == "" {
-					steps[i].Conclusion = conclusion
-				}
-				return
-			}
-		}
+	if name == "" {
 		return
 	}
 	for i := len(steps) - 1; i >= 0; i-- {
-		if steps[i] != nil && steps[i].Conclusion == "" {
-			steps[i].Conclusion = conclusion
-			return
+		s := steps[i]
+		if s == nil || s.Name != name {
+			continue
+		}
+		if s.Conclusion == "" || s.Conclusion == conclusion {
+			s.Conclusion = conclusion
+		} else {
+			s.Conclusion = stepConflictConclusion
+		}
+		return
+	}
+}
+
+// ensureStep records a step the first time any event makes it visible — a
+// start event or an output line — and is idempotent per step name, so two
+// output lines for one writer are one step with one result, not two
+// candidates that leave the outcome ambiguous.
+func ensureStep(steps []*StepResult, name string) []*StepResult {
+	for _, s := range steps {
+		if s != nil && s.Name == name {
+			return steps
 		}
 	}
+	return append(steps, &StepResult{
+		Name:    name,
+		Outputs: make(map[string]string),
+	})
 }
