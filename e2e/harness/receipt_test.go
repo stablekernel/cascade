@@ -306,6 +306,87 @@ func TestBuildOrchestrateReceipt_MarkerAttribution(t *testing.T) {
 	}
 }
 
+// TestBuildOrchestrateReceipt_MarkerTerminalRecordTerminator proves the
+// hosted marker shape classifies: act's raw stdout line writer hands the
+// logger each line with its terminal LF still attached and the --json
+// formatter keeps that LF inside the msg field, so a decoded marker msg ends
+// with the record terminator. That shape is the shard-1 hosted failure: the
+// marker was attributed, yet the terminator-riding token classified other.
+// The token is the line's payload: exactly one record terminator is
+// normalized, never a second LF, a CR, or any other suffix, which all stay
+// near misses (class other).
+func TestBuildOrchestrateReceipt_MarkerTerminalRecordTerminator(t *testing.T) {
+	outputEvent := func(jobID, step, msg string) string {
+		return fmt.Sprintf("{\"jobID\":%q,\"step\":%q,\"msg\":%q,\"level\":\"info\"}\n", jobID, step, msg)
+	}
+
+	tests := []struct {
+		name         string
+		events       string
+		wantMock     string
+		wantCallback string
+	}{
+		{
+			name:         "one terminal LF is the record terminator, mock dev",
+			events:       outputEvent("finalize", "Mock release management", "mock-manage-release environment=dev\n"),
+			wantMock:     "dev",
+			wantCallback: "absent",
+		},
+		{
+			name:         "one terminal LF is the record terminator, callback build",
+			events:       outputEvent("build", "Emit callback exit marker", "callback-exit build\n"),
+			wantMock:     "absent",
+			wantCallback: "build",
+		},
+		{
+			name:         "two LFs leave payload, other",
+			events:       outputEvent("finalize", "Mock release management", "mock-manage-release environment=dev\n\n"),
+			wantMock:     "other",
+			wantCallback: "absent",
+		},
+		{
+			name:         "a CR is payload, other",
+			events:       outputEvent("finalize", "Mock release management", "mock-manage-release environment=dev\r\n"),
+			wantMock:     "other",
+			wantCallback: "absent",
+		},
+		{
+			name:         "trailing words with LF, other",
+			events:       outputEvent("finalize", "Mock release management", "mock-manage-release environment=dev extra\n"),
+			wantMock:     "other",
+			wantCallback: "absent",
+		},
+		{
+			name:         "quoted suffix with LF, other",
+			events:       outputEvent("finalize", "Mock release management", "mock-manage-release environment=dev\"X\n"),
+			wantMock:     "other",
+			wantCallback: "absent",
+		},
+		{
+			name:         "near miss with LF, other",
+			events:       outputEvent("finalize", "Mock release management", "mock-manage-release environment=devops\n"),
+			wantMock:     "other",
+			wantCallback: "absent",
+		},
+		{
+			name:         "callback near miss with LF, other",
+			events:       outputEvent("build", "Emit callback exit marker", "callback-exit builds\n"),
+			wantMock:     "absent",
+			wantCallback: "other",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := ParseActOutput(tt.events)
+			require.NoError(t, err)
+
+			receipt := BuildOrchestrateReceipt(result)
+			assert.Equal(t, tt.wantMock, receiptField(t, receipt, "mock-stdout"))
+			assert.Equal(t, tt.wantCallback, receiptField(t, receipt, "callback-exit"))
+		})
+	}
+}
+
 func TestBuildOrchestrateReceipt_ConflictingMockStdout(t *testing.T) {
 	stream := `{"jobID":"finalize","step":"Mock release management","msg":"mock-manage-release environment=dev","level":"info"}
 {"jobID":"finalize","step":"Mock release management","msg":"mock-manage-release environment=prerelease","level":"info"}
@@ -412,6 +493,17 @@ func TestAssertExpectMarkers(t *testing.T) {
 `
 	nearMiss := `{"jobID":"finalize","step":"Mock release management","msg":"mock-manage-release environment=devops","level":"info"}
 `
+	// Hosted shard-1 shape: act's line writer keeps each marker line's
+	// terminal LF inside the msg field. The exact attributed classes must
+	// still pass, and a near miss or double terminator must still fail.
+	terminalLF := `{"jobID":"finalize","step":"Mock release management","msg":"mock-manage-release environment=dev\n","level":"info"}
+`
+	terminalLFCallback := `{"jobID":"build","step":"Emit callback exit marker","msg":"callback-exit build\n","level":"info"}
+`
+	terminalLFDouble := `{"jobID":"finalize","step":"Mock release management","msg":"mock-manage-release environment=dev\n\n","level":"info"}
+`
+	terminalLFCR := `{"jobID":"finalize","step":"Mock release management","msg":"mock-manage-release environment=dev\r\n","level":"info"}
+`
 
 	tests := []struct {
 		name    string
@@ -432,6 +524,10 @@ func TestAssertExpectMarkers(t *testing.T) {
 		{"contradictory job conclusions fail", jobConflict, map[string]string{"mock": "prerelease"}, true},
 		{"unknown marker key fails", attributed, map[string]string{"environmen": "dev"}, true},
 		{"unknown expectation class fails", attributed, map[string]string{"mock": "prereleaseX"}, true},
+		{"terminal-LF dev passes", terminalLF, map[string]string{"mock": "dev"}, false},
+		{"terminal-LF callback passes", terminalLFCallback, map[string]string{"callback": "build"}, false},
+		{"terminal-LF double terminator fails", terminalLFDouble, map[string]string{"mock": "dev"}, true},
+		{"terminal-LF CR suffix fails", terminalLFCR, map[string]string{"mock": "dev"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

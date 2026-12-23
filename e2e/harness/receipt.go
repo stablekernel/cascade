@@ -406,11 +406,20 @@ func AssertExpectMarkers(logs string, want map[string]string) []error {
 // suffix or any other trailing content make the token a near miss (class
 // other, never echoed) instead of the clean class a malformed line would
 // fake.
+//
+// Exactly one record terminator is normalized away first. act's raw stdout
+// line writer reads each line up to and including its '\n' delimiter, so a
+// marker line reaches the raw logger with its terminal LF still attached, and
+// the --json formatter keeps that LF inside the msg field this decoder sees.
+// That exact pipeline reproduces the shard-1 hosted failure shape: the marker
+// was attributed to its emitting step yet its token classified as other. After
+// the strip the token is the line's payload and nothing more — a second LF, a
+// CR, or any other suffix still makes the token a near miss.
 func receiptMarkerToken(msg, prefix string) (string, bool) {
 	if !strings.HasPrefix(msg, prefix) {
 		return "", false
 	}
-	return msg[len(prefix):], true
+	return strings.TrimSuffix(msg[len(prefix):], "\n"), true
 }
 
 // receiptJobLabel renders one job id exactly as the receipt's jobs field
