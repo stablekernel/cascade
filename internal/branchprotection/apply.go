@@ -76,10 +76,22 @@ func resolveToken(flagValue string) string {
 // apply PUTs the protection body to
 // {baseURL}/repos/{repo}/branches/{branch}/protection with a Bearer token. Only
 // the Protection object is sent; the operator_todo guidance is never part of the
-// request. A non-2xx response is returned as an error that includes the status
+// request. A body with no required status checks is refused at this boundary —
+// an applicable-but-empty replacement set would silently drop every existing
+// requirement on the branch, and the command path already refuses unreconciled
+// applies before reaching here, so hitting this guard means a caller bypassed
+// its gate. A non-2xx response is returned as an error that includes the status
 // and a bounded slice of the response body so a 403 from an under-scoped token
 // is legible to the operator.
 func (a *applier) apply(ctx context.Context, repo, branch string, protection Protection) error {
+	// Empty-context backstop: the command's reconciliation gate refuses an
+	// unreviewed apply before reaching this boundary, so hitting it means a
+	// caller bypassed its gate; refuse before the PUT can leave the process.
+	if len(protection.RequiredStatusChecks.Contexts) == 0 {
+		return fmt.Errorf("refusing to PUT branch protection for %s/branches/%s: the replacement set has no required status checks; "+
+			"supply the operator-reviewed complete set with --required-check", repo, branch)
+	}
+
 	// Dry-run backstop: the command's explicit gate previews and returns before
 	// reaching this boundary, so hitting it under --dry-run means a caller
 	// missed its gate; refuse before the PUT can leave the process.

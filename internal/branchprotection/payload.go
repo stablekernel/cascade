@@ -1,39 +1,41 @@
 // Package branchprotection emits the JSON body an operator applies to GitHub's
-// branch-protection API for a cascade-managed trunk. cascade EMITS the file; the
-// operator APPLIES it. cascade never calls the GitHub API.
+// branch-protection API for a cascade-managed trunk. By default cascade EMITS
+// the wrapper for review only — "protection": null until the operator
+// reconciles a complete set — so the default emission is not applicable and
+// never touches the network. Only a reviewed, non-null body is applicable;
+// with --apply cascade PUTs that reviewed body itself.
 //
 // The emitted artifact is a small wrapper with two top-level keys:
 //
 //	{
-//	  "protection":    { ... },  // the EXACT body to PUT to the branches API
-//	  "operator_todo": { ... }   // companion guidance, NOT part of the PUT body
+//	  "protection":    { ... } | null,  // the body to PUT, or null (see below)
+//	  "operator_todo": { ... }          // companion guidance, NOT part of the PUT body
 //	}
 //
-// An operator applies it with, for example:
-//
-//	cascade branch-protection | jq .protection | \
-//	  gh api -X PUT repos/OWNER/REPO/branches/main/protection --input -
-//
-// The safety invariant is that the ".protection" object, applied verbatim, never
-// creates a required status check that can never report. Only the two cascade
-// controlled steps jobs (Setup and Finalize) are required, because cascade knows
-// their exact check-run names and both run unconditionally on every run. The
-// reusable-workflow caller jobs (validate, build, deploy) are deliberately left
-// out of the required contexts: cascade knows their display-name prefix but not
-// the inner job name that GitHub appends to form the real context, so requiring a
-// bare prefix would block every pull request. Those prefixes are surfaced under
-// operator_todo.complete_these_contexts as "<DisplayName> / <inner-job>"
-// placeholders for the operator to complete once they know their reusable
-// workflow's inner job names.
+// cascade CANNOT know which check-run contexts report on pull requests: the
+// orchestrate workflow runs on push (when the topology enables it) and
+// workflow_dispatch, not on pull_request,
+// so its jobs (Setup, and Finalize gated on setup's success) never report on a
+// pull request, and the reusable-workflow caller jobs' inner names live in
+// workflows cascade does not author. Requiring a context that does not report
+// on pull requests could block every pull request (an unrelated producer
+// reporting the same name would keep one green — a matching name alone proves
+// neither the producer's identity nor its success). The default payload
+// therefore emits "protection": null and refuses to guess. An operator who has
+// reconciled the complete set of checks that actually report on their pull
+// requests passes it with --required-check (one flag per context, a complete
+// replacement set); only then does cascade emit — or, with --apply, send — a
+// real body.
 package branchprotection
 
 import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/stablekernel/cascade/internal/config"
-	"github.com/stablekernel/cascade/internal/generate"
 )
 
 // Default protection settings. These mirror the hotfix branch-protection
@@ -51,16 +53,20 @@ const (
 	defaultRequiredConversationResolve  = true
 )
 
-// innerJobPlaceholder is the token appended to a reusable-caller DisplayName so
-// the operator can see exactly what to fill in. GitHub forms the real check-run
-// context as "<DisplayName> / <inner-job-name>", and cascade does not author the
-// reusable workflow, so it cannot know the inner job name.
+// innerJobPlaceholder is the placeholder token cascade no longer emits: the
+// default payload recommends no body at all instead of guessing inner names,
+// and BuildReviewed refuses a supplied context that still carries the token (a
+// reviewed set must name the real check-run context). GitHub forms the real
+// check-run context as "<DisplayName> / <inner-job-name>", and cascade does not
+// author the reusable workflow, so it cannot know the inner job name.
 const innerJobPlaceholder = "<inner-job>"
 
-// Payload is the full emitted artifact. The "protection" object is the exact PUT
-// body; "operator_todo" is sibling guidance that must never be sent to GitHub.
+// Payload is the full emitted artifact. Without an operator-reviewed
+// required-check set, Protection is nil and marshals to null — there is no
+// applicable body. "operator_todo" is sibling guidance that must never be sent
+// to GitHub.
 type Payload struct {
-	Protection   Protection   `json:"protection"`
+	Protection   *Protection  `json:"protection"`
 	OperatorTodo OperatorTodo `json:"operator_todo"`
 }
 
@@ -79,8 +85,8 @@ type Protection struct {
 }
 
 // RequiredStatusChecks lists the checks GitHub requires before merge. contexts
-// holds ONLY cascade-controlled steps-job names whose check-run context cascade
-// knows exactly, kept sorted for deterministic output.
+// is the operator-reviewed complete replacement set, kept sorted for
+// deterministic output; the default payload has no body at all.
 type RequiredStatusChecks struct {
 	Strict   bool     `json:"strict"`
 	Contexts []string `json:"contexts"`
@@ -109,64 +115,110 @@ type OperatorTodo struct {
 	CompleteTheseContexts []string `json:"complete_these_contexts"`
 }
 
-// Build assembles the Payload from a resolved manifest. The required contexts are
-// exactly the cascade-controlled steps jobs (Setup and Finalize), referenced from
-// generate.SetupJobName and generate.FinalizeJobName so a rename in the generator
-// updates both the workflow and these contexts together. Every reusable-workflow
-// caller job (validate, build, deploy) is surfaced under operator_todo as a
-// "<DisplayName> / <inner-job>" placeholder rather than required directly, because
-// requiring a context cascade cannot fully name would block every pull request.
+// Build assembles the default Payload from a resolved manifest. cascade cannot
+// know which check-run contexts report on pull requests — the orchestrate jobs
+// run on push/workflow_dispatch, and reusable-caller inner names are unknown —
+// so the default payload emits "protection": null, an empty
+// complete_these_contexts, and guidance naming the target branch, the
+// reconciliation requirement, and the no-apply condition. Use BuildReviewed
+// once the operator has reconciled a complete replacement set.
 func Build(cfg *config.TrunkConfig, branch string) Payload {
-	contexts := []string{generate.SetupJobName, generate.FinalizeJobName}
-	sort.Strings(contexts)
-
-	graph := generate.BuildDependencyGraph(cfg)
-	todo := make([]string, 0, len(graph.Order))
-	for _, jobID := range graph.Order {
-		node := graph.Nodes[jobID]
-		todo = append(todo, fmt.Sprintf("%s / %s", node.DisplayName, innerJobPlaceholder))
-	}
-	sort.Strings(todo)
-
 	return Payload{
-		Protection: Protection{
-			RequiredStatusChecks: RequiredStatusChecks{
-				Strict:   defaultStrictStatusChecks,
-				Contexts: contexts,
-			},
-			EnforceAdmins: defaultEnforceAdmins,
-			RequiredPullRequestReviews: RequiredPullRequestReviews{
-				RequiredApprovingReviewCount: defaultRequiredApprovingReviewCount,
-				DismissStaleReviews:          defaultDismissStaleReviews,
-				RequireCodeOwnerReviews:      defaultRequireCodeOwnerReviews,
-			},
-			Restrictions:                   nil,
-			RequiredLinearHistory:          defaultRequiredLinearHistory,
-			AllowForcePushes:               defaultAllowForcePushes,
-			AllowDeletions:                 defaultAllowDeletions,
-			RequiredConversationResolution: defaultRequiredConversationResolve,
-		},
+		Protection: nil,
 		OperatorTodo: OperatorTodo{
 			Note:                  operatorNote(branch),
-			CompleteTheseContexts: todo,
+			CompleteTheseContexts: []string{},
 		},
 	}
 }
 
-// operatorNote returns the human guidance string for the given branch. It states
-// the safe-by-construction contract and tells the operator how to apply the body.
+// BuildReviewed assembles the Payload for an operator-reviewed COMPLETE
+// replacement set of required status checks. The contexts are applied exactly
+// as supplied: blank or placeholder entries are refused, exact duplicates
+// collapse, and the emitted order is sorted. The retained protection defaults
+// (one approval, enforce admins, strict, linear history, conversation
+// resolution) ride along only in this reviewed body — the default payload
+// never recommends them. The PUT this body backs replaces the branch's entire
+// protection configuration, so anything not expressible here (rulesets,
+// app-bound checks, nondefault restrictions) must be reconciled externally
+// before applying.
+func BuildReviewed(cfg *config.TrunkConfig, branch string, contexts []string) (Payload, error) {
+	if len(contexts) == 0 {
+		return Payload{}, fmt.Errorf("no required checks supplied: pass --required-check once per context " +
+			"to supply the complete operator-reviewed replacement set")
+	}
+
+	cleaned := make([]string, 0, len(contexts))
+	seen := make(map[string]bool, len(contexts))
+	for _, c := range contexts {
+		if strings.TrimSpace(c) == "" {
+			return Payload{}, fmt.Errorf("required checks must not be blank: pass --required-check once per context for the complete operator-reviewed replacement set")
+		}
+		if !utf8.ValidString(c) {
+			return Payload{}, fmt.Errorf("required check context %q is not valid UTF-8: contexts are applied exactly as supplied, and a later JSON encode would silently rewrite invalid bytes (U+FFFD), so the applied name would not match the reviewed name", c)
+		}
+		if strings.Contains(c, innerJobPlaceholder) {
+			return Payload{}, fmt.Errorf("required checks must not contain the %s placeholder: pass --required-check with the real check-run context", innerJobPlaceholder)
+		}
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		cleaned = append(cleaned, c)
+	}
+	sort.Strings(cleaned)
+
+	p := Build(cfg, branch)
+	p.Protection = &Protection{
+		RequiredStatusChecks: RequiredStatusChecks{
+			Strict:   defaultStrictStatusChecks,
+			Contexts: cleaned,
+		},
+		EnforceAdmins: defaultEnforceAdmins,
+		RequiredPullRequestReviews: RequiredPullRequestReviews{
+			RequiredApprovingReviewCount: defaultRequiredApprovingReviewCount,
+			DismissStaleReviews:          defaultDismissStaleReviews,
+			RequireCodeOwnerReviews:      defaultRequireCodeOwnerReviews,
+		},
+		Restrictions:                   nil,
+		RequiredLinearHistory:          defaultRequiredLinearHistory,
+		AllowForcePushes:               defaultAllowForcePushes,
+		AllowDeletions:                 defaultAllowDeletions,
+		RequiredConversationResolution: defaultRequiredConversationResolve,
+	}
+	p.OperatorTodo.Note = reviewedNote(branch, cleaned)
+	return p, nil
+}
+
+// operatorNote returns the human guidance for the default payload: why no body
+// is recommended, what the operator must reconcile, and that apply refuses
+// until they do.
 func operatorNote(branch string) string {
 	return fmt.Sprintf(
-		"PUT only the .protection object to "+
-			"repos/{owner}/{repo}/branches/%s/protection (for example: "+
-			"jq .protection | gh api -X PUT ... --input -). The required contexts "+
-			"contain only the cascade-controlled Setup and Finalize jobs, which run "+
-			"on every pipeline run, so .protection applied as-is never blocks a pull "+
-			"request. complete_these_contexts lists the reusable-workflow caller jobs "+
-			"as \"<DisplayName> / <inner-job>\" placeholders. Replace <inner-job> with "+
-			"the job name inside each reusable workflow and add the completed context "+
-			"strings to required_status_checks.contexts when you want them required.",
+		"No protection body is recommended for repos/{owner}/{repo}/branches/%s/protection. "+
+			"cascade cannot know which check-run contexts report on your pull requests: the "+
+			"orchestration jobs run on push (when the topology enables it) and workflow_dispatch, "+
+			"not pull_request, and the "+
+			"reusable-workflow caller jobs' inner names live in workflows cascade does not author. "+
+			"Requiring a context that never reports on pull requests could block every pull "+
+			"request (an unrelated producer reporting the same name would keep it green). "+
+			"Reconcile the complete set of checks that actually report on your pull requests "+
+			"yourself, then pass it with --required-check (one flag per context) for an "+
+			"applicable body; until then --apply refuses to change protection.",
 		branch,
+	)
+}
+
+// reviewedNote returns the human guidance for a reviewed payload: what was
+// applied and that the PUT replaces the branch's entire protection.
+func reviewedNote(branch string, contexts []string) string {
+	return fmt.Sprintf(
+		"Reviewed protection body for repos/{owner}/{repo}/branches/%s/protection with "+
+			"the operator-supplied complete replacement set: %s. This PUT replaces the "+
+			"branch's entire protection configuration; export the current settings first, "+
+			"and reconcile anything this simplified PUT cannot express (rulesets, app-bound "+
+			"checks, nondefault restrictions) externally before applying.",
+		branch, strings.Join(contexts, ", "),
 	)
 }
 

@@ -1235,9 +1235,10 @@ task-oriented walkthrough.
 ### branch-protection
 
 Produce the branch-protection settings for a cascade-managed trunk. The command has two
-modes. By default it emits the JSON body for an operator to apply and makes no API call.
-Pass `--apply` and cascade PUTs the body to GitHub's branch-protection API for you using a
-caller-supplied scoped token.
+modes. By default it emits a JSON wrapper that recommends no protection body and makes no
+API call. Pass a complete operator-reviewed set of required checks with `--required-check`
+and cascade emits the full body; pass `--apply` as well and cascade PUTs it to GitHub's
+branch-protection API using a caller-supplied scoped token.
 
 ```bash
 cascade branch-protection
@@ -1245,25 +1246,61 @@ cascade branch-protection
 
 The output is a wrapper with two top-level keys:
 
-- `protection` is the exact body to PUT to the branches protection API.
+- `protection` is the body to PUT to the branches protection API, or `null` when no
+  reviewed set has been supplied.
 - `operator_todo` is companion guidance and is NOT part of the PUT body.
 
-Apply it by sending only the `.protection` object:
+#### Why the default body is null
+
+cascade cannot know which check-run contexts report on your pull requests. The
+orchestrate workflow's jobs (`Setup`, and `Finalize` gated on setup's success)
+run on push (when the topology
+enables it) and `workflow_dispatch`, never on `pull_request`, and the
+reusable-workflow caller jobs' inner names live in
+workflows cascade does not author. Required status checks are evaluated on pull requests,
+so requiring a context that does not report there could block every pull request for as long
+as that requirement stood (an unrelated producer reporting the same name would keep a pull
+request green — a matching name alone proves neither the producer's identity nor its success). The
+default payload therefore refuses to guess: `protection` is `null`, `complete_these_contexts`
+is empty, and the guidance says what the operator must reconcile.
+
+#### Reconciling and applying
+
+Reconcile the complete set of checks that actually report on your pull requests yourself:
+export the branch's current settings first, verify which contexts each producer runs on
+real pull requests and merge-queue groups (a path-filtered check misses a pull request
+outside its filter, and a merge-group check never runs on an ordinary pull request), then
+pass the complete replacement set:
 
 ```bash
-cascade branch-protection | jq .protection | \
-  gh api -X PUT repos/my-org/my-app/branches/main/protection --input -
+cascade branch-protection --required-check 'ci / validate' --required-check 'e2e / integration'
 ```
+
+Treat migration as a reviewed replacement, not a merge. Verify the issuer of each context
+against the actual pull request and merge-group SHAs (including path misses, where a
+producer reports nothing) rather than trusting a matching name; diff the emitted body
+against the exported settings; apply; then read the protection back from GitHub and keep
+the exported settings so the change can be reverted. If an app-bound check, ruleset or
+nondefault restriction must survive, do not use this PUT — reconcile those externally.
+
+Each `--required-check` value is one context, exactly as supplied — no comma splitting,
+no trimming. Blank or placeholder entries are refused, exact duplicates collapse, and the
+emitted order is sorted. With a set supplied, `protection` carries the full body: your
+contexts plus the retained defaults (one approving review, dismiss stale reviews, enforce
+admins, strict, linear history, conversation resolution, no push restriction).
+
+That PUT replaces the branch's entire protection configuration. Anything it cannot express
+(rulesets, app-bound checks, nondefault restrictions) must be reconciled externally; do not
+use this simplified PUT for a branch that relies on them.
 
 #### Applying directly with `--apply`
 
-Instead of piping the JSON to `gh`, pass `--apply` and cascade sends the PUT itself. It
-transmits only the `.protection` object; the `operator_todo` guidance is never part of the
-request. The default emit behavior is unchanged: without `--apply` cascade still only
-prints or writes the JSON.
+Pass `--apply` and cascade sends the PUT itself. It transmits only the `.protection` object;
+the `operator_todo` guidance is never part of the request. The default emit behavior is
+unchanged: without `--apply` cascade still only prints or writes the JSON.
 
 ```bash
-cascade branch-protection --apply --repo my-org/my-app --branch main
+cascade branch-protection --apply --required-check 'ci / validate' --required-check 'e2e / integration' --repo my-org/my-app --branch main
 ```
 
 With `--apply`, `--branch` is the real protection target rather than just a label on the
@@ -1273,8 +1310,11 @@ back to `GITHUB_API_URL` and then `https://api.github.com`. A missing token or r
 is reported before any network call, and a non-2xx response from GitHub (for example a
 `403` from an under-scoped token) is surfaced with GitHub's own rejection message.
 
+Without `--required-check`, `--apply` refuses before any network call — even with a token,
+repository and `--output` file all available — because there is no reviewed body to send.
 Combine `--apply` with `--dry-run` to preview the exact PUT target without sending the
-request; a token is not required to preview.
+request; a token is not required to preview. An unreconciled dry-run previews the refusal
+without failing.
 
 Applying branch protection requires a token with repo-admin authority (the
 `Administration: write` permission). The workflow `GITHUB_TOKEN` does not carry that
@@ -1284,38 +1324,26 @@ the token stays out of process arguments and shell history.
 
 ```bash
 GITHUB_TOKEN=ghp_your_admin_pat \
-  cascade branch-protection --apply --repo my-org/my-app --branch main
+  cascade branch-protection --apply --required-check 'ci / validate' --required-check 'e2e / integration' --repo my-org/my-app --branch main
 ```
 
 You can also pass `--output` alongside `--apply` to keep the emitted JSON on disk for your
-records; cascade writes the file first and then applies.
+records; cascade writes the file first and then applies. Keep the exported prior settings
+with it so the change can be reverted.
 
-#### What ends up required, and why it is safe
+#### What ends up required, and why
 
-The required status checks contain only the cascade-controlled `Setup` and `Finalize` jobs.
-These are the orchestrate workflow's two steps jobs; cascade knows their exact check-run
-names and both run on every pipeline run. Because of that, `.protection` applied as-is never
-creates a required check that can never report, so it never blocks a pull request on its
-own.
-
-The reusable-workflow caller jobs (validate, build, deploy) are deliberately left out of
-the required contexts. cascade knows each caller's display-name prefix (for example
-`Build (my-app)`) but not the inner job name that GitHub appends to form the real check-run
-context, which is `<DisplayName> / <inner-job>`. That inner job lives in your reusable
-workflow, which cascade does not author. Requiring a bare prefix would never match and would
-block every pull request, so cascade lists those prefixes under
-`operator_todo.complete_these_contexts` as `<DisplayName> / <inner-job>` placeholders
-instead. Replace `<inner-job>` with the job name inside each reusable workflow, then add the
-completed strings to `required_status_checks.contexts` when you want them required.
+Nothing is required by default: `protection` is `null` because no generated job's check-run
+can be guaranteed to report on pull requests. The required contexts in a reviewed body are
+exactly the operator-supplied set — cascade adds no inferred names of its own.
 
 In the default emit mode the `--branch` flag only labels the guidance note (with `--apply`
-it is the real apply target, as described above). Either way the required contexts are the
-same across branches and environments because they are the orchestrate-workflow steps jobs,
-so `--env` would not change them and is not offered.
+it is the real apply target, as described above). Either way no required contexts are
+inferred from the manifest, so `--env` would not change them and is not offered.
 
 This command complements the hotfix branch-protection advisory (see
 [Run a hotfix](/cascade/guides/hotfix/)): the advisory prints ready-to-run `gh` commands for
-env branches, while `branch-protection` emits the full PUT body for the trunk.
+env branches, while `branch-protection` emits the reviewed body for the trunk.
 
 #### Flags
 
@@ -1323,9 +1351,10 @@ env branches, while `branch-protection` emits the full PUT body for the trunk.
 |------|------|---------|-------------|
 | `--config`, `-c` | string | auto-detect | Path to manifest file |
 | `--manifest-key` | string | `ci` | Top-level key inside the manifest |
-| `--branch` | string | `main` | Branch the protection targets; with `--apply` this is the real apply target, otherwise it labels the guidance note only and does not change the required contexts |
+| `--branch` | string | `main` | Branch the protection targets; with `--apply` this is the real apply target, otherwise it labels the guidance note only |
 | `--output`, `-o` | string | stdout | Write to this path instead of stdout (`-` also means stdout); honored alongside `--apply` to keep the JSON for your records |
-| `--apply` | bool | `false` | PUT the `.protection` body to GitHub instead of emitting JSON (requires a repo-admin token) |
+| `--required-check` | string array | none | One required status check context per flag; the COMPLETE operator-reviewed replacement set (exact names, no comma splitting). Without it `protection` is null and `--apply` refuses |
+| `--apply` | bool | `false` | PUT the `.protection` body to GitHub instead of emitting JSON (requires a reviewed set and a repo-admin token) |
 | `--token` | string | `GITHUB_TOKEN` | Scoped repo-admin token used for `--apply`; falls back to the `GITHUB_TOKEN` environment variable |
 | `--repo` | string | `GITHUB_REPOSITORY` | `owner/repo` the apply targets; falls back to the `GITHUB_REPOSITORY` environment variable |
 | `--api-url` | string | `GITHUB_API_URL` | REST API base for `--apply`; falls back to `GITHUB_API_URL`, then `https://api.github.com` |

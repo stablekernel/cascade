@@ -12,8 +12,9 @@ import (
 )
 
 // TestApplier_DryRunGuardRefusesPUT simulates a caller that reaches the
-// protection PUT without an explicit --dry-run gate. The backstop in the
-// applier must refuse loudly and the request must never reach the server.
+// protection PUT without an explicit --dry-run gate, with a body that already
+// passed the empty-context guard. The backstop in the applier must refuse
+// loudly and the request must never reach the server.
 func TestApplier_DryRunGuardRefusesPUT(t *testing.T) {
 	globals.SetDryRun(true)
 	t.Cleanup(func() { globals.SetDryRun(false) })
@@ -28,7 +29,9 @@ func TestApplier_DryRunGuardRefusesPUT(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := newApplier(srv.URL, "test-token").apply(context.Background(), "owner/repo", "main", Protection{})
+	err := newApplier(srv.URL, "test-token").apply(context.Background(), "owner/repo", "main", Protection{
+		RequiredStatusChecks: RequiredStatusChecks{Contexts: []string{"ci/orchestrate"}},
+	})
 	if err == nil {
 		t.Fatal("an ungated protection PUT under dry-run must be refused by the guard, got nil error")
 	}
