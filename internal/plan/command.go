@@ -41,6 +41,7 @@ plan is read-only: it never writes files, runs git, or modifies the repository.`
 	cmd.Flags().StringVar(&o.ActionFolder, "action-folder", "manage-release", "Folder name for the manage-release composite action")
 	cmd.Flags().StringVarP(&o.OutputPath, "output", "o", ".github/workflows/orchestrate.yaml", "Path of the orchestrate workflow")
 	cmd.Flags().StringVar(&o.PromoteOutputPath, "promote-output", ".github/workflows/promote.yaml", "Path of the promote workflow")
+	cmd.Flags().StringVar(&o.CLIInstall, "cli-install", "action", "How the planned workflows install the cascade CLI: \"action\" (setup-cli action, default) or \"binary\" (self-contained install). Must match the mode generate-workflow ran with, or plan reports diffs that do not exist")
 
 	return cmd
 }

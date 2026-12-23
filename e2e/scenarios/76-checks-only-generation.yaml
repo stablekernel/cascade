@@ -1,0 +1,120 @@
+name: "Checks-Only Generation and Drift"
+description: |
+  Exercises the opt-in checks_only adoption mode (#732) end to end. A manifest
+  that sets checks_only: true with drift_check and validate_check enabled
+  generates exactly those two cascade-owned check workflows and nothing else:
+  no orchestrate, no promote, no manage-release action, no state writer. After
+  regenerating, verify against pristine output is clean (exit 0), proving the
+  reduced set round-trips through the same verify the drift check embeds.
+  Stale cascade-owned artifacts then fail verify (exit 1): first a stranded
+  manage-release action alone — proving the orphan scan covers
+  .github/actions, not just .github/workflows — then, after that fixture is
+  removed, an orphaned workflow copy alone, so each case proves its own
+  detector rather than the accumulated report. generate-workflow never
+  deletes, so the final case leaves the workflow copy in place;
+  --allow-orphans suppresses the report and exits clean.
+
+config:
+  trunk_branch: main
+  environments: [dev, prod]
+  checks_only: true
+  # The checks-only contract requires an explicit CLI pin: the built-in
+  # default predates the mode. The checks here run against the CLI built from
+  # this repo, so the pin is inert in the scenario, but the manifest must
+  # still be one a real adoption could validate: replace the placeholder with
+  # a release you have verified includes checks_only support (a moving ref
+  # like beta tracks a branch, not a verified release).
+  cli_version: vX.Y.Z
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+  deploys:
+    - name: cdk
+      workflow: deploy.yaml
+      triggers: ["cdk/**"]
+  validate_check:
+    enabled: true
+  drift_check:
+    enabled: true
+
+steps:
+  - name: "Initial feature commit"
+    action: commit
+    commit:
+      message: "feat: add app feature"
+      files:
+        src/app.go: |
+          package main
+
+          func main() {}
+    expect:
+      workflow_files:
+        # The drift check runs read-only: top-level contents: read, and the
+        # embedded verify command is the same one this scenario runs below.
+        - path: ".github/workflows/cascade-drift-check.yaml"
+          contains:
+            - "permissions:\n  contents: read\n"
+            - "cascade verify --config .github/manifest.yaml"
+          not_contains:
+            - "contents: write"
+            - "pull-requests: write"
+        - path: ".github/workflows/cascade-validate.yaml"
+          contains:
+            - "permissions:\n  contents: read\n"
+          not_contains:
+            - "contents: write"
+        # Checks-only installs no writer of any kind: assert their absence
+        # positively, so a leaked orchestrate/promote/release artifact or a
+        # stranded manage-release action fails the step instead of passing.
+        - path: ".github/workflows/orchestrate.yaml"
+          not_exists: true
+        - path: ".github/workflows/promote.yaml"
+          not_exists: true
+        - path: ".github/actions/manage-release/action.yaml"
+          not_exists: true
+
+  - name: "Verify clean against pristine checks-only output"
+    action: verify
+    verify:
+      regenerate: true
+      expect_exit: 0
+
+  - name: "Stale manage-release action alone is an orphan"
+    action: verify
+    verify:
+      regenerate: true
+      # Seed the stranded action by copying an existing cascade-owned file,
+      # carrying the generation marker without restating it here. The checks-only
+      # install staged no .github/actions tree, so this also proves the harness
+      # creates the destination directory for a stale-artifact fixture.
+      create_path: ".github/actions/manage-release/action.yaml"
+      create_from: ".github/workflows/cascade-validate.yaml"
+      expect_exit: 1
+
+  - name: "Remove the stale action so the next case is isolated"
+    action: verify
+    verify:
+      regenerate: true
+      # The action alone is now gone: the workflow orphan detector below must
+      # catch its own fixture, not ride the previous case's report.
+      remove_path: ".github/actions/manage-release/action.yaml"
+      expect_exit: 0
+
+  - name: "Copied cascade-owned check workflow alone is an orphan"
+    action: verify
+    verify:
+      regenerate: true
+      create_path: ".github/workflows/cascade-drift-check-old.yaml"
+      create_from: ".github/workflows/cascade-drift-check.yaml"
+      expect_exit: 1
+
+  - name: "Orphans with --allow-orphans; verify is clean"
+    action: verify
+    verify:
+      # The stale workflow copy from the prior step is still in place
+      # (generate-workflow never deletes); --allow-orphans suppresses the
+      # report.
+      regenerate: true
+      allow_orphans: true
+      expect_exit: 0
