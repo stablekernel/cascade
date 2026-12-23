@@ -10,9 +10,10 @@ import (
 
 // TestHotfixGenerator_Component_ApplyLaneUsesComponentEnvBranch proves the
 // per-component apply lane creates and operates on env/<component>/<env>: the
-// branch is materialized, the resolution PRs base against it, and the
-// branch-protection probe URL-encodes the nested prefix. The flat env/${env}
-// form must not appear as a base ref in a component workflow.
+// branch is materialized and the resolution PRs base against it. The flat
+// env/${env} form must not appear as a base ref in a component workflow.
+// (The old branch-protection probe URL assertion is gone with the probe itself:
+// the generated workflow no longer calls the protection API at all.)
 func TestHotfixGenerator_Component_ApplyLaneUsesComponentEnvBranch(t *testing.T) {
 	gen := NewHotfixGenerator(threeEnvHotfixConfig(), "", WithHotfixComponentName("web"))
 	content, err := gen.Generate()
@@ -22,8 +23,6 @@ func TestHotfixGenerator_Component_ApplyLaneUsesComponentEnvBranch(t *testing.T)
 		"apply lane must materialize the component-scoped env branch")
 	assert.Contains(t, content, `--base "env/web/${env}"`,
 		"resolution PRs must base against the component-scoped env branch")
-	assert.Contains(t, content, `branches/env%2Fweb%2F${env}/protection`,
-		"branch-protection probe must URL-encode the nested component prefix")
 	assert.NotContains(t, content, `--base "env/${env}"`,
 		"a component workflow must not base a PR on the flat env/${env} branch")
 }
@@ -74,7 +73,6 @@ func TestHotfixGenerator_SingleComponent_ApplyLaneFlatByteIdentical(t *testing.T
 
 	assert.Contains(t, content, `--base "env/${env}"`)
 	assert.Contains(t, content, `refs/heads/env/${env}`)
-	assert.Contains(t, content, `branches/env%2F${env}/protection`)
 	assert.Contains(t, content, `TARGET_ENV="${BASE_REF#env/}"`)
 	// No component-scoped branch name leaks into the single-component workflow.
 	assert.NotContains(t, content, "env/web/")

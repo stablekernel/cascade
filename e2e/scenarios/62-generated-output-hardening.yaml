@@ -24,6 +24,12 @@ description: |
      splice the step output into the script source where a backtick or ${
      in the body would break or extend the script.
 
+  4. Branch-protection ownership boundary: the generated hotfix workflow
+     carries no protection probe, no inferred missing-check warning and no
+     PUT recipe. The plan job plans with --commits, whose output omits
+     protection_suggestions, so the guarded suggestion step skips and no
+     notice fires (suggestions are single --commit plan output only).
+
   Generator-output verification only.
 
 config:
@@ -92,3 +98,19 @@ steps:
           not_contains:
             - "CASCADE_EOF"
             - "`${{ steps.summary.outputs.body }}`"
+        # Ownership boundary: the generated hotfix workflow never probes a
+        # branch's protection, infers a missing-check warning, or prints a PUT
+        # recipe. Protection policy is the repository owner's; the plan job
+        # plans with --commits, whose output omits protection_suggestions, so
+        # the guarded suggestion step skips and no notice fires. The
+        # cherry-pick step must stay present, proving the file is a complete
+        # generation, not a truncation.
+        - path: ".github/workflows/cascade-hotfix.yaml"
+          contains:
+            - "Cherry-pick and open resolution PRs"
+          not_contains:
+            - "Check branch protection"
+            - "PROT_PATH"
+            - "required_status_checks"
+            - "-X PUT"
+            - "::warning::Branch"
