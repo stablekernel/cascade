@@ -231,6 +231,7 @@ components:
       prefix: api-
     trunk_branch: other
     cli_version: v9.9.9
+    cli_source: acme/cascade
 `)
 	errs := Validate(cfg)
 	if !hasErrContaining(errs, "components.api.trunk_branch is a top-level-only field") {
@@ -238,6 +239,9 @@ components:
 	}
 	if !hasErrContaining(errs, "components.api.cli_version is a top-level-only field") {
 		t.Errorf("expected cli_version global-override rejection, got %v", errs)
+	}
+	if !hasErrContaining(errs, "components.api.cli_source is a top-level-only field") {
+		t.Errorf("expected cli_source global-override rejection, got %v", errs)
 	}
 }
 

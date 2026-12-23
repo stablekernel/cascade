@@ -204,8 +204,33 @@ These fields pin the cascade CLI and third-party actions the generated workflows
 |-------|--------|------|---------|-------------|
 | `cli_version` | emitted | string | latest | cascade CLI version the generated workflows install via setup-cli. Use `latest`, a prerelease channel, or a specific `vX.Y.Z`. |
 | `cli_version_sha` | emitted | string | - | 40-hex commit SHA that `cli_version` resolves to. Under `pin_mode: sha`, the generated setup-cli ref pins to this commit. |
+| `cli_source` | emitted | string | `stablekernel/cascade` | `owner/repo` distribution the generated workflows install the CLI from. See [cli_source](#cli_source). |
 | `pin_mode` | emitted | string | `tag` | Third-party action pin policy: `tag` emits `<action>@<major-tag>`; `sha` emits `<action>@<commit-sha>` with the version as a trailing comment. |
 | `action_pins` | emitted | map | - | Per-action ref overrides keyed by action path (for example `actions/checkout`), applied regardless of `pin_mode`. |
+
+### cli_source
+
+`cli_source` names the repository whose releases supply the cascade CLI: the `setup-cli` composite action reference in action mode, and the release downloads plus the cosign certificate identity in binary mode. Unset, every reference points at `stablekernel/cascade` and the generated output is byte-identical to the historical behavior.
+
+A fork that owns its supply chain sets its own slug:
+
+```yaml
+cli_source: acme/cascade
+cli_version: v0.16.2
+pin_mode: sha
+cli_version_sha: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4
+```
+
+The value must be a literal `owner/repo` slug; a URL, a ref, or an expression is rejected at validation. It is global: components cannot override it, because one repository installs exactly one CLI. A nondefault source rides with these requirements:
+
+- **Action mode requires a reviewed, immutable pin.** A custom cli_source referencing a composite action must set a concrete `cli_version` (never `latest` or `beta`), `pin_mode: sha`, and the matching 40-hex `cli_version_sha`. Generation refuses anything softer, because a movable ref could resolve to a setup-cli action that predates source awareness and silently install the upstream CLI. Until reviewed action bytes exist under the pinned commit, bootstrap the fork with a trusted local generator and `--cli-install=binary`; binary mode references no action, so the pin contract does not apply.
+- **The pinned action bytes are checked before they run.** Action mode emits a `Verify setup-cli action identity` step before the setup action: it reads the pinned commit's Git tree from the configured distribution and requires the `.github/actions/setup-cli` directory to carry exactly the reviewed composite's tree id. A legacy, altered or unreadable composite aborts the job before anything installs. The consumer's token needs read access to the distribution, which it already needs for the release downloads.
+- **Custom installs verify a signature, with no fallback.** A custom source's install (action mode, binary mode, and a fork's own reconcile companion) runs the strict custom installer: the signature bundle must be present, the pinned cosign verifier the preamble installs (handed over by absolute path as `COSIGN_BIN`) must be executable, and keyless verification with that exact file must succeed — an ambient PATH cosign is never trusted. The sha256-only fallback the default installer tolerates is a downgrade a custom install must never take, so a custom release without a verifiable signature aborts the install.
+- **The identity matches the literal repository.** The cosign certificate identity anchors both the host and the slug (dots escaped), so a lookalike repository name or host cannot verify against the release.
+- **A custom install bypasses PATH and cache trust.** The setup-cli action ignores any preinstalled cascade, restores nothing from cache, verifies the freshly installed executable by absolute path, and only then publishes the install directory on PATH. The generated confirmation step re-checks the resolved source before the job continues.
+- **Releases may be private.** A fork's release assets can live behind the fork's own access controls; the `token` input authenticates both the release downloads and the tree read.
+
+`reconcile` on a fork's own repository installs its latest stable release from the same source through the same strict installer (signature mandatory), threaded through own-repo mode so regeneration cannot silently switch the companion to the downstream variant. Fleet-repin's separate `cascade_repo` input and the module/docs identities of other products are unrelated to this field.
 
 ### cli_version values
 

@@ -9,6 +9,10 @@ inputs:
   token:
     description: 'GitHub token for private repo access'
     required: true
+  source:
+    description: 'owner/repo cascade distribution this action and its releases come from. Must match the repository this action executes from; the default is the upstream distribution.'
+    required: false
+    default: 'stablekernel/cascade'
 
 outputs:
   version:
@@ -17,15 +21,74 @@ outputs:
   cache-hit:
     description: 'Whether CLI was restored from cache'
     value: ${{ steps.cache.outputs.cache-hit }}
+  source:
+    description: 'CLI source repository this action confirmed and installed from'
+    value: ${{ steps.source.outputs.source }}
 
 runs:
   using: 'composite'
   steps:
+    - name: Confirm CLI source
+      # Fail closed before anything installs when a nondefault cli_source does
+      # not match the repository this action is executing from. A fork revision
+      # of this action that predates source awareness would ignore the source
+      # input and install the upstream CLI; the consuming workflow's
+      # confirmation step (emitted after Setup CLI) catches that by requiring
+      # the source output this step always produces.
+      id: source
+      shell: bash
+      env:
+        EXPECTED_SOURCE: ${{ inputs.source }}
+      run: |
+        repo="${GITHUB_ACTION_REPOSITORY:-}"
+        # The slug is spliced into the install directory name and compared
+        # against the executing repository, so it must be a well-formed
+        # owner/repo literal before anything derives from it: reject an empty,
+        # malformed or relative ("."/"..") segment at the entry point itself,
+        # not only in the generator's validation.
+        slug_ok=true
+        case "$EXPECTED_SOURCE" in
+          */*) ;;
+          *) slug_ok=false ;;
+        esac
+        case "$EXPECTED_SOURCE" in
+          *..* | */./* | ./* | */. | . | ..)
+            slug_ok=false
+            ;;
+        esac
+        IFS=/ read -r owner repo_name extra <<SEGMENT_EOF
+        $EXPECTED_SOURCE
+        SEGMENT_EOF
+        if [ -z "$owner" ] || [ -z "$repo_name" ] || [ -n "$extra" ]; then
+          slug_ok=false
+        fi
+        case "$owner" in .|..|"") slug_ok=false ;; esac
+        case "$repo_name" in .|..|"") slug_ok=false ;; esac
+        if [ "$slug_ok" != true ]; then
+          echo "::error::configured cli_source is not a well-formed owner/repo slug; refusing to derive anything from it."
+          exit 1
+        fi
+        if [ "$EXPECTED_SOURCE" != "stablekernel/cascade" ] && [ "$repo" != "$EXPECTED_SOURCE" ]; then
+          echo "::error::configured cli_source '$EXPECTED_SOURCE' does not match the executing action repository '$repo'."
+          exit 1
+        fi
+        # The source output is published only after the slug and repository
+        # checks pass, so a mismatched or malformed source can never be read
+        # back as confirmed.
+        echo "source=$EXPECTED_SOURCE" >> "$GITHUB_OUTPUT"
+        custom=$([ "$EXPECTED_SOURCE" != "stablekernel/cascade" ] && echo true || echo false)
+        echo "custom=$custom" >> "$GITHUB_OUTPUT"
+
     - name: Check if CLI already installed
       id: check
       shell: bash
+      env:
+        CUSTOM: ${{ steps.source.outputs.custom }}
       run: |
-        if command -v cascade &> /dev/null; then
+        # A preinstalled cascade must only satisfy the DEFAULT distribution: a
+        # binary already on PATH could be the upstream CLI, which must never
+        # stand in for a custom source's verified install.
+        if [ "$CUSTOM" != "true" ] && command -v cascade &> /dev/null; then
           echo "installed=true" >> "$GITHUB_OUTPUT"
         else
           echo "installed=false" >> "$GITHUB_OUTPUT"
@@ -38,6 +101,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         VERSION: ${{ inputs.version }}
+        SOURCE: ${{ steps.source.outputs.source }}
       run: |
         # Resolve "latest" to the concrete release tag so the cache key is
         # stable across version bumps and never aliases multiple releases.
@@ -45,7 +109,7 @@ runs:
         # semantics (and the pin-reconcile resolvers): a default caller must
         # never install an rc or dryrun build.
         if [[ "$VERSION" == "latest" ]]; then
-          TAG=$(gh release list -R stablekernel/cascade -L 1 --exclude-pre-releases --exclude-drafts --json tagName -q '.[0].tagName')
+          TAG=$(gh release list -R "$SOURCE" -L 1 --exclude-pre-releases --exclude-drafts --json tagName -q '.[0].tagName')
         else
           TAG="$VERSION"
         fi
@@ -65,8 +129,34 @@ runs:
         echo "name=cascade_${OS}_${ARCH}" >> "$GITHUB_OUTPUT"
         echo "pattern=cascade_*_${OS}_${ARCH}.tar.gz" >> "$GITHUB_OUTPUT"
 
+    - name: Determine install location
+      # A custom distribution installs into its own isolated directory so it
+      # can never collide with (or be satisfied by) a preinstalled or default-
+      # cached upstream binary. The directory is prepended to PATH only AFTER
+      # the verified probe (see the Verify step): a directory on PATH before
+      # its binary is verified would let a poisoned or stale file resolve as
+      # cascade.
+      id: location
+      shell: bash
+      env:
+        CUSTOM: ${{ steps.source.outputs.custom }}
+        SOURCE: ${{ steps.source.outputs.source }}
+      run: |
+        if [ "$CUSTOM" = "true" ]; then
+          dir="/opt/cascade-$(printf '%s' "$SOURCE" | tr '/' '-')/bin"
+          mkdir -p "$dir"
+        else
+          dir="/usr/local/bin"
+        fi
+        echo "install_dir=$dir" >> "$GITHUB_OUTPUT"
+
     - name: Restore CLI from cache
-      if: steps.check.outputs.installed != 'true'
+      # A custom distribution must never restore cached bytes: the cache key
+      # proves what a download was named, not what was verified, and a restored
+      # binary would skip the mandatory signature gate entirely. Only the
+      # default distribution (whose installer keeps the historical tolerance)
+      # may use the cache.
+      if: steps.check.outputs.installed != 'true' && steps.source.outputs.custom != 'true'
       id: cache
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -78,7 +168,8 @@ runs:
       # binary is on PATH, and only falls back to the sha256 gate (with a loud
       # warning) when it is absent. Stock runners do not ship cosign, so install
       # it here to keep the authenticity gate active. cosign-installer no-ops if
-      # cosign is already present, and this only runs when a download is due.
+      # cosign is already present, and this only runs when a download is due
+      # (always for a custom source: its cache is bypassed outright).
       if: steps.check.outputs.installed != 'true' && steps.cache.outputs.cache-hit != 'true'
       uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
@@ -89,16 +180,72 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         TAG: ${{ steps.resolve.outputs.tag }}
         ARCHIVE_PATTERN: ${{ steps.binary.outputs.pattern }}
+        CASCADE_INSTALL_DIR: ${{ steps.location.outputs.install_dir }}
+        CASCADE_CLI_SOURCE: ${{ steps.source.outputs.source }}
       run: |
-        # The download/verify/install logic lives in install.sh so shellcheck
-        # lints it and internal/setupcli exercises it hermetically (good
-        # checksum, tampered checksum, missing entry, rejected signature).
-        bash "$GITHUB_ACTION_PATH/install.sh"
+        # The download/verify/install logic lives in the installer scripts so
+        # shellcheck lints them and internal/setupcli exercises them hermetically
+        # (good checksum, tampered checksum, missing entry, rejected signature,
+        # missing bundle). A custom source runs the strict custom installer
+        # (mandatory signature, no sha256-only fallback); the default runs the
+        # historical installer.
+        if [ "${{ steps.source.outputs.custom }}" = "true" ]; then
+          bash "$GITHUB_ACTION_PATH/install-custom.sh"
+        else
+          bash "$GITHUB_ACTION_PATH/install.sh"
+        fi
+
+    - name: Verify the installed executable
+      # A custom install must prove what it installed before the executable
+      # becomes the repository's cascade: run the freshly installed binary by
+      # its absolute path (never whatever an earlier PATH entry would resolve),
+      # and only publish the directory on PATH after the probe succeeds. The
+      # probe output is echoed for the run log; the consuming workflow's
+      # confirmation step additionally re-checks the resolved source.
+      if: steps.source.outputs.custom == 'true'
+      id: verify
+      shell: bash
+      env:
+        EXPECTED_SOURCE: ${{ steps.source.outputs.source }}
+        INSTALL_DIR: ${{ steps.location.outputs.install_dir }}
+      run: |
+        bin="$INSTALL_DIR/cascade"
+        if [ ! -x "$bin" ]; then
+          echo "::error::the custom-source install did not produce an executable at $bin."
+          exit 1
+        fi
+        "$bin" version
+        echo "verified-path=$bin" >> "$GITHUB_OUTPUT"
+
+    - name: Publish the verified install on PATH
+      # PATH is extended only after the verified probe: earlier PATH entries
+      # (a preinstalled upstream binary, a poisoned cache) must never satisfy a
+      # custom source's CLI resolution.
+      if: steps.source.outputs.custom == 'true' && steps.verify.outputs.verified-path != ''
+      shell: bash
+      env:
+        INSTALL_DIR: ${{ steps.location.outputs.install_dir }}
+      run: echo "$INSTALL_DIR" >> "$GITHUB_PATH"
 
     - name: Get CLI version
       id: version
       shell: bash
+      env:
+        CUSTOM: ${{ steps.source.outputs.custom }}
+        VERIFIED_PATH: ${{ steps.verify.outputs.verified-path }}
       run: |
+        # A custom install must prove that the cascade this step resolves is
+        # the verified binary, not whatever an earlier PATH entry (a
+        # preinstalled upstream CLI, a stale sentinel) happens to be. The
+        # verified directory was published on PATH only after its probe, so a
+        # mismatch here means the resolution escaped the verified install.
+        if [ "$CUSTOM" = "true" ]; then
+          resolved="$(command -v cascade || true)"
+          if [ "$resolved" != "$VERIFIED_PATH" ]; then
+            echo "::error::the cascade on PATH is not the verified custom install ($VERIFIED_PATH); refusing to probe an unverified executable."
+            exit 1
+          fi
+        fi
         # Robustly capture a single-line version, sanitized for GHA's output
         # file format. Older form `echo "version=$RAW" >> $GITHUB_OUTPUT`
         # produced `##[error]Invalid format 'unknown'` against the v1.1.0

@@ -19,6 +19,35 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Added
 
+- **generate:** a `cli_source` manifest field (#679) names the `owner/repo`
+  distribution the generated workflows install the cascade CLI from. Action
+  mode references that distribution's setup-cli action, binds its `source:`
+  input and follows with a fail-closed `Confirm CLI source` step; binary mode
+  points the release downloads and the cosign certificate identity at it (dots
+  in a custom slug are escaped so the identity matches literally). Unset, every
+  generated file is byte-identical to the upstream behavior. The value is validated
+  as a literal owner/repo slug and is global — components cannot override it —
+  and the fork must carry the pinned `cli_version` ref plus a source-aware
+  setup-cli action.
+
+- **generate:** a custom `cli_source` in action mode requires a reviewed,
+  immutable action pin (a concrete `cli_version`, `pin_mode: sha`, and the
+  matching `cli_version_sha`); a movable ref could resolve to a setup-cli
+  action that predates source awareness and silently install the upstream CLI.
+  Generation refuses a softer pin, and the emitted workflows verify the pinned
+  commit's setup-cli action bytes against the reviewed composite before the
+  action runs. A custom distribution's install — action mode, binary mode, and
+  a fork's own reconcile companion — runs the strict custom installer: the
+  signature bundle must be present, cosign must be available, and keyless
+  verification against the source-anchored identity must succeed, with no
+  sha256-only fallback (the default installer keeps its documented fallback).
+  The setup-cli action ignores any preinstalled cascade, bypasses the cache,
+  and publishes the install directory on PATH only after the verified
+  executable probe, so a restored or poisoned binary can never satisfy a
+  custom source. A fork's own reconcile regeneration stays in own-repo mode
+  with the tree's existing install mode, so a pin adoption cannot flip the
+  self-install to another distribution.
+
 - **lint:** `cascade lint --check-callees` fetches every cross-repo callback
   workflow at its ref through the `gh` CLI and fails on any input the
   generated call passes that the callee doesn't declare, or requires that the

@@ -113,6 +113,8 @@ The controls above harden the pipelines cascade generates. This section covers t
 
 Note the boundary: these guarantees cover cascade's own release artifacts. Provenance for artifacts your generated pipeline builds remains your registry's job (see [What remains future work](#what-remains-future-work)).
 
+A manifest that sets [`cli_source`](/cascade/reference/manifest/#cli_source) redirects the generated installs to that distribution: substitute its release page and repository name for `stablekernel/cascade` in the commands below. The generated install anchors the cosign certificate identity on the configured source (both the host and the repository name escaped, so the identity matches literally) and never falls back to the upstream distribution — a custom-source install requires the signature bundle, a cosign binary, and a successful verification, with no sha256-only fallback; the identity your fork's releases must carry is `https://github.com/<your-org>/cascade/.github/workflows/release.yaml`. A custom source in action mode additionally requires a reviewed immutable action pin (a concrete `cli_version`, `pin_mode: sha`, and the matching `cli_version_sha`), and the generated workflows verify the pinned commit's setup-cli action bytes against the reviewed composite before anything runs.
+
 ### Cosign signatures (recommended)
 
 Releases are signed with keyless [cosign](https://github.com/sigstore/cosign) via Sigstore, so there is no key to distribute or manage. Download `checksums.txt`, `checksums.txt.bundle`, and the archives from the [release page](https://github.com/stablekernel/cascade/releases), then verify the checksums file:

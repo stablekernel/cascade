@@ -1,6 +1,11 @@
 package generate
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/stablekernel/cascade/internal/config"
+)
 
 // ownRepoCompanionWorkflowName is the workflow name cascade's own self-heal
 // companion runs under.
@@ -196,27 +201,61 @@ func (g *ReconcileGenerator) writeOwnRepoResolveStep(sb *strings.Builder) {
 // difference from a naive `-L 1`: without them cascade's own CI would happily
 // self-install an rc or a draft and reconcile against an unpublished binary.
 func (g *ReconcileGenerator) writeOwnRepoInstallStep(sb *strings.Builder) {
+	// A fork's own-repo companion installs from its own distribution slug, not
+	// the upstream one; the default resolves to the historical literal.
+	source := g.config.GetCLISource()
+	custom := source != config.DefaultCLISource
 	sb.WriteString("      - name: Install released cascade CLI\n")
 	sb.WriteString("        if: steps.resolve.outputs.proceed == 'true'\n")
+	if custom {
+		// A custom distribution shares the strict custom install the setup-cli
+		// action and binary mode use: release downloads only from the configured
+		// slug, a source-anchored cosign identity, and a MANDATORY signature
+		// verification (no sha256-only fallback). The embedded pair is the same
+		// bytes binary mode splices into its workflows, so every custom install
+		// path verifies against one reviewed contract. The companion wants the
+		// latest stable release, which is exactly what the custom preamble's
+		// latest resolution produces.
+		sb.WriteString("        env:\n")
+		fmt.Fprintf(sb, "          CASCADE_CLI_SOURCE: %s\n", source)
+		sb.WriteString("          CASCADE_INSTALL_DIR: /usr/local/bin\n")
+		sb.WriteString("        run: |\n")
+		writeCustomInstallBody(sb, "          ", true)
+		sb.WriteString("\n")
+		return
+	}
 	sb.WriteString("        run: |\n")
 	sb.WriteString("          set -euo pipefail\n")
 	sb.WriteString("          # Install a PINNED cascade CLI from its published release asset, never\n")
 	sb.WriteString("          # a binary built off pull request head. The --exclude-pre-releases and\n")
 	sb.WriteString("          # --exclude-drafts filters keep cascade's own CI on a stable release,\n")
 	sb.WriteString("          # never self-installing one of its own rc or draft tags.\n")
-	sb.WriteString("          tag=\"$(gh release list -R stablekernel/cascade --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')\"\n")
+	fmt.Fprintf(sb, "          tag=\"$(gh release list -R %s --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')\"\n", source)
 	sb.WriteString("          if [ -z \"$tag\" ]; then\n")
 	sb.WriteString("            echo \"::error::no published cascade release to install; cannot reconcile.\"\n")
 	sb.WriteString("            exit 1\n")
 	sb.WriteString("          fi\n")
 	sb.WriteString("          echo \"Installing cascade ${tag} from its released asset.\"\n")
 	sb.WriteString("          tmp=\"$(mktemp -d)\"\n")
-	sb.WriteString("          gh release download \"$tag\" \\\n")
-	sb.WriteString("            -R stablekernel/cascade \\\n")
-	sb.WriteString("            -p 'cascade_*_linux_amd64.tar.gz' \\\n")
-	sb.WriteString("            -D \"$tmp\"\n")
-	sb.WriteString("          tar -xzf \"$tmp\"/*.tar.gz -C \"$tmp\"\n")
-	sb.WriteString("          install -m 0755 \"$tmp/cascade\" /usr/local/bin/cascade\n")
+	fmt.Fprintf(sb, "          gh release download \"$tag\" \\\n")
+	fmt.Fprintf(sb, "            -R %s \\\n", source)
+	if source == config.DefaultCLISource {
+		// The historical bytes, unchanged for the default distribution.
+		sb.WriteString("            -p 'cascade_*_linux_amd64.tar.gz' \\\n")
+		sb.WriteString("            -D \"$tmp\"\n")
+		sb.WriteString("          tar -xzf \"$tmp\"/*.tar.gz -C \"$tmp\"\n")
+		sb.WriteString("          install -m 0755 \"$tmp/cascade\" /usr/local/bin/cascade\n")
+	} else {
+		// A custom distribution gets the same integrity gate the shared install
+		// script enforces: nothing is installed until the downloaded archive's
+		// sha256 matches the release's published checksums.txt.
+		sb.WriteString("            -p 'cascade_*_linux_amd64.tar.gz' \\\n")
+		sb.WriteString("            -D \"$tmp\"\n")
+		sb.WriteString("          gh release download \"$tag\" -R " + source + " -p checksums.txt -D \"$tmp\"\n")
+		sb.WriteString("          grep \"$(sha256sum \"$tmp\"/cascade_*_linux_amd64.tar.gz | cut -d' ' -f1)\" \"$tmp\"/checksums.txt >/dev/null\n")
+		sb.WriteString("          tar -xzf \"$tmp\"/cascade_*_linux_amd64.tar.gz -C \"$tmp\"\n")
+		sb.WriteString("          install -m 0755 \"$tmp/cascade\" /usr/local/bin/cascade\n")
+	}
 	sb.WriteString("          rm -rf \"$tmp\"\n")
 	sb.WriteString("          cascade version\n")
 	sb.WriteString("\n")

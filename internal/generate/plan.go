@@ -106,6 +106,13 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 		return nil, fmt.Errorf("config validation failed: %s", errs[0])
 	}
 
+	// Enforce the custom-distribution pin contract before anything is planned:
+	// Plan must agree with generate-workflow (command.go) on the pin rules, so
+	// verify and the own-repo reconcile path cannot plan around them.
+	if err := validateCLISourcePinning(cfg, installMode); err != nil {
+		return nil, err
+	}
+
 	baseDir := resolveBaseDir(configPath)
 
 	outputPath := opts.OutputPath
@@ -260,8 +267,14 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 	//     cascade-reconcile-companion.yaml when reconcile.enabled. This mirrors the
 	//     generate command's default reconcile path (no own-repo gating), so verify
 	//     sees the same two files generate writes and reports no drift on a clean
-	//     tree.
-	if gen := NewReconcileGenerator(cfg, baseDir); gen.Enabled() {
+	//     tree. Own-repo mode threads WithOwnRepo for the same reason the generate
+	//     command does: cascade's own reconciliation must emit the self-hosted
+	//     companion, never the downstream third-party variant.
+	reconcileOpts := []ReconcileOption{}
+	if opts.OwnRepo {
+		reconcileOpts = append(reconcileOpts, WithOwnRepo())
+	}
+	if gen := NewReconcileGenerator(cfg, baseDir, reconcileOpts...); gen.Enabled() {
 		gen.setInstallMode(installMode)
 		content, err = gen.Generate()
 		if err != nil {
@@ -274,6 +287,20 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 			return nil, fmt.Errorf("generating reconcile-companion workflow: %w", cerr)
 		}
 		planned = append(planned, PlannedFile{Path: ".github/workflows/cascade-reconcile-companion.yaml", Content: companionContent})
+	}
+
+	// Own-repo mode plans cascade's own self-heal companion alongside the
+	// generated set, independent of reconcile.enabled: the companion is
+	// cascade's own release plumbing, and a custom cli_source must re-address
+	// its install step instead of leaving upstream downloads behind. The
+	// default source renders the historical bytes, so a clean own-repo tree
+	// plans what is already committed. The downstream companions above stay
+	// gated on reconcile.enabled — this entry never adds them for a manifest
+	// that plans no reconcile lane. verify --own-repo drift-checks the same
+	// bytes against the committed file, so plan, generate and verify agree on
+	// one file set.
+	if opts.OwnRepo {
+		planned = append(planned, PlannedFile{Path: OwnRepoCompanionPath, Content: OwnRepoCompanionContent(cfg, baseDir)})
 	}
 
 	// 11. composite action -> baseDir/.github/actions/<folder>/action.yaml.

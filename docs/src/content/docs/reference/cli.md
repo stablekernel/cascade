@@ -144,7 +144,10 @@ selects how:
 
 - `action` (default): the workflow uses the `setup-cli` composite action
   (`stablekernel/cascade/.github/actions/setup-cli`). This is unchanged from prior
-  releases.
+  releases. A manifest that sets `cli_source` references the configured
+  distribution's action instead, binds its `source:` input, and follows the
+  setup step with a fail-closed `Confirm CLI source` step — see
+  [`cli_source`](/cascade/reference/manifest/#cli_source).
 - `binary`: the workflow installs the CLI with a self-contained step that uses no
   third-party action at all. It resolves the release tag, detects the runner
   OS/arch, installs a checksum-verified [cosign](https://github.com/sigstore/cosign)

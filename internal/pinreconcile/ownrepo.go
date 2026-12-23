@@ -98,7 +98,7 @@ func RunOwnRepo(opts OwnRepoOptions) (bool, error) {
 		return false, err
 	}
 
-	if err := regenerate(manifestPath, manifestKey, opts.ActionPinsPath); err != nil {
+	if err := regenerate(manifestPath, manifestKey, opts.ActionPinsPath, true); err != nil {
 		return false, err
 	}
 

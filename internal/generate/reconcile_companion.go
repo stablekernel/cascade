@@ -87,6 +87,24 @@ func (g *ReconcileGenerator) Enabled() bool {
 	return g.config.Reconcile != nil && g.config.Reconcile.Enabled
 }
 
+// OwnRepoCompanionContent renders cascade's own self-heal companion
+// (.github/workflows/pin-reconcile.yaml) for the resolved configuration,
+// independent of the manifest's reconcile.enabled setting: the companion is
+// cascade's own release plumbing, maintained by the reconcile command rather
+// than planned by generate-workflow, so its bytes must be checkable even on a
+// manifest that plans no downstream companion. A custom cli_source renders
+// the strict custom install; the default renders the historical bytes. Callers
+// use this to drift-check the committed companion against the generator's
+// current contract.
+func OwnRepoCompanionContent(cfg *config.TrunkConfig, baseDir string) string {
+	g := NewReconcileGenerator(cfg, baseDir, WithOwnRepo())
+	return g.generateOwnRepoCompanion()
+}
+
+// OwnRepoCompanionPath is the repository-relative path of cascade's own
+// self-heal companion workflow.
+const OwnRepoCompanionPath = ".github/workflows/pin-reconcile.yaml"
+
 // getCLIRef returns the Git ref for the cascade self-action. The default
 // (cli_version unset or "latest") resolves to an immutable release tag, so
 // consumers never run an unpinned mutable ref; "beta" opts in to "master".
@@ -151,6 +169,7 @@ func (g *ReconcileGenerator) writeCheckJob(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 	})
 	sb.WriteString("\n")
@@ -418,6 +437,7 @@ func (g *ReconcileGenerator) writeCompanionSetupCLIStep(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 		ifExpr:      "steps.resolve.outputs.relevant == 'true'",
 	})

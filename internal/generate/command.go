@@ -142,6 +142,13 @@ func runGenerateWorkflow(opts generateOptions) error {
 		return fmt.Errorf("config validation failed")
 	}
 
+	// Enforce the custom-distribution pin contract before anything is written:
+	// a custom cli_source in action mode must pin the reviewed action bytes.
+	if err := validateCLISourcePinning(cfg, opts.cliInstallMode); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+		return err
+	}
+
 	// Get base directory for workflow file resolution
 	// Workflow paths are relative to repo root
 	configDir := filepath.Dir(configPath)
@@ -444,7 +451,16 @@ func runGenerateWorkflow(opts generateOptions) error {
 	// Generate the opt-in emitted pin-reconcile lane (reconcile.enabled):
 	// the pull_request detector plus its workflow_run companion. Absent or
 	// disabled reconcile emits nothing, so existing manifests are unaffected.
-	reconcileGen := NewReconcileGenerator(cfg, baseDir)
+	// Own-repo mode threads WithOwnRepo so cascade's own reconciliation emits
+	// the self-hosted companion (self-install from its own releases) rather
+	// than the downstream companion (which would install the CLI as if it were
+	// a third-party distribution) — the same own-repo semantics the orchestrate
+	// path already threads via orchestrateTargets.
+	reconcileOpts := []ReconcileOption{}
+	if opts.ownRepo {
+		reconcileOpts = append(reconcileOpts, WithOwnRepo())
+	}
+	reconcileGen := NewReconcileGenerator(cfg, baseDir, reconcileOpts...)
 	reconcileGen.setInstallMode(opts.cliInstallMode)
 	if reconcileGen.Enabled() {
 		content, err := reconcileGen.Generate()
@@ -477,6 +493,31 @@ func runGenerateWorkflow(opts generateOptions) error {
 			}
 			generatedFiles = append(generatedFiles, companionOutPath)
 			fmt.Printf("Generated workflow: %s\n", companionOutPath)
+		}
+	}
+
+	// Own-repo mode also regenerates cascade's own self-heal companion
+	// (.github/workflows/pin-reconcile.yaml), independent of the manifest's
+	// reconcile.enabled: the companion is cascade's own release plumbing, and
+	// a custom cli_source must re-address its install step instead of leaving
+	// upstream downloads behind after reconcile adopted a fork pin. The
+	// default source renders the historical bytes, so a clean own-repo tree
+	// regenerates byte-identically and reports up-to-date rather than
+	// churning the file. The downstream companions above stay gated on
+	// reconcile.enabled — this block never emits them for a manifest that
+	// plans no reconcile lane.
+	if opts.ownRepo {
+		companion := OwnRepoCompanionContent(cfg, baseDir)
+		if opts.dryRun {
+			fmt.Println("\n=== pin-reconcile.yaml (own-repo companion) ===")
+			fmt.Print(companion)
+		} else if existing, readErr := os.ReadFile(OwnRepoCompanionPath); readErr == nil && string(existing) == companion { //nolint:gosec // fixed repository-relative companion path.
+			fmt.Printf("Up to date: %s\n", OwnRepoCompanionPath)
+		} else if err := writeWorkflow(OwnRepoCompanionPath, companion, opts.force); err != nil {
+			return fmt.Errorf("writing own-repo pin-reconcile companion: %w", err)
+		} else {
+			generatedFiles = append(generatedFiles, OwnRepoCompanionPath)
+			fmt.Printf("Generated workflow: %s\n", OwnRepoCompanionPath)
 		}
 	}
 

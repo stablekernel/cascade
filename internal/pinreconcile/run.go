@@ -86,7 +86,7 @@ func Run(opts Options) (bool, error) {
 		return false, fmt.Errorf("writing manifest: %w", err)
 	}
 
-	if err := regenerate(manifestPath, manifestKey, ""); err != nil {
+	if err := regenerate(manifestPath, manifestKey, "", false); err != nil {
 		return false, err
 	}
 
@@ -159,11 +159,27 @@ func governedActions() (map[string]bool, error) {
 // non-empty, the on-disk pin table there overlays cfg.ActionPins first (the
 // own-repo mode seam, see RunOwnRepo), so the regenerate reflects a pin change
 // a stale compiled-in binary would otherwise miss.
-func regenerate(manifestPath, manifestKey, pinOverridesPath string) error {
+//
+// ownRepo threads generate.Plan's own-repo variant: RunOwnRepo regenerates
+// cascade's own tree, whose reconcile companion must stay the self-hosted
+// variant (WithOwnRepo), never the downstream third-party one a mode-less Plan
+// would emit — a mode flip here would silently re-address cascade's own
+// self-install to the upstream distribution.
+//
+// The CLI install mode is detected from the tree's existing generated
+// orchestrate output rather than re-derived: --cli-install is a generator
+// flag, not a manifest key, so a mode-less Plan cannot know whether the tree
+// was generated with binary mode. Detecting from the emitted bytes keeps the
+// round trip mode-stable (a binary-mode tree regenerates binary-mode); when no
+// generated output exists yet there is nothing to flip, and the default action
+// mode applies.
+func regenerate(manifestPath, manifestKey, pinOverridesPath string, ownRepo bool) error {
 	planned, err := generate.Plan(generate.PlanOptions{
 		ConfigPath:       manifestPath,
 		ManifestKey:      manifestKey,
 		PinOverridesPath: pinOverridesPath,
+		OwnRepo:          ownRepo,
+		CLIInstall:       detectCLIInstallMode(manifestPath),
 	})
 	if err != nil {
 		return fmt.Errorf("planning regenerate: %w", err)
@@ -183,4 +199,43 @@ func regenerate(manifestPath, manifestKey, pinOverridesPath string) error {
 		}
 	}
 	return nil
+}
+
+// detectCLIInstallMode infers the CLI install mode a tree's existing generated
+// orchestrate output was produced with. --cli-install is a generator flag, not
+// a manifest key, so a mode-less regenerate cannot learn it from the manifest;
+// reading the emitted bytes keeps the regenerate mode-stable (a binary-mode
+// tree regenerates binary-mode, an action-mode tree action-mode) instead of
+// silently flipping the install path. Only orchestrate*.yaml files are
+// inspected: they are the one file every configuration emits, and the Setup
+// CLI step is the only place the mode is visible (action mode emits a
+// "uses: ...setup-cli@" reference; binary mode emits a run: script and no
+// uses: at all). No generated output, or a file without a Setup CLI step,
+// returns "" — the default action mode, which is also what a first generation
+// would use; with nothing on disk there is no mode to flip.
+func detectCLIInstallMode(manifestPath string) string {
+	baseDir := generate.ResolveBaseDir(manifestPath)
+	wfDir := filepath.Join(baseDir, ".github", "workflows")
+	entries, err := os.ReadDir(wfDir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || name != "orchestrate.yaml" && !strings.HasPrefix(name, "orchestrate-") || !strings.HasSuffix(name, ".yaml") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(wfDir, name))
+		if err != nil {
+			continue
+		}
+		if !strings.Contains(string(raw), "name: Setup CLI") {
+			continue
+		}
+		if strings.Contains(string(raw), "setup-cli@") {
+			return "action"
+		}
+		return "binary"
+	}
+	return ""
 }
