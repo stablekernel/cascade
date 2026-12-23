@@ -4,6 +4,8 @@ import (
 	_ "embed"
 	"fmt"
 	"strings"
+
+	"github.com/stablekernel/cascade/internal/config"
 )
 
 // setup_cli_install.sh is a byte-identical copy of the composite action's
@@ -70,12 +72,62 @@ func parseCLIInstallMode(s string) (cliInstallMode, error) {
 // setter without duplicating either across the dozen generator types.
 type installModeHolder struct {
 	installMode cliInstallMode
+	// reduceManifestPath marks a generator rendering for the checks-only
+	// install (#732): its files are written at the manifest root, so embedded
+	// manifest references must resolve from there, not from the generating
+	// working directory. Full generation keeps relativeManifestPath's
+	// byte-identical resolution.
+	reduceManifestPath bool
 }
 
 // setInstallMode records the CLI install mode for a generator. The generate
 // command sets it from the --cli-install flag; unset leaves the default action
 // mode, which keeps output byte-identical.
 func (h *installModeHolder) setInstallMode(mode cliInstallMode) { h.installMode = mode }
+
+// setReducedPathScope records that this generator renders the checks-only
+// file set (#732); called only from the checks-only renderer, never from full
+// generation.
+func (h *installModeHolder) setReducedPathScope(reduced bool) { h.reduceManifestPath = reduced }
+
+// manifestPathForEmbed resolves the manifest path a generator embeds, honoring
+// the checks-only root (#732) when set. This is the plain spelling: YAML list
+// items and comments embed it verbatim, exactly as before #732. Shell run:
+// contexts that need a metacharacter-safe argument wrap it with
+// shellSafeManifestArg at the embed site (see getManifestFileArg callers).
+func (h *installModeHolder) manifestPathForEmbed(cfg *config.TrunkConfig, baseDir string) string {
+	if h.reduceManifestPath {
+		return relativeManifestPathAtManifestRoot(cfg, baseDir)
+	}
+	return relativeManifestPath(cfg, baseDir)
+}
+
+// manifestFileArg is the shell-argument form of the resolved manifest path.
+// Only the checks-only render may quote: a normal install embeds the
+// historical unquoted spelling so its committed workflows never drift across
+// this change. Ordinary generators never call this.
+func (h *installModeHolder) manifestFileArg(cfg *config.TrunkConfig, baseDir string) string {
+	path := h.manifestPathForEmbed(cfg, baseDir)
+	if !h.reduceManifestPath {
+		return path
+	}
+	return shellSafeManifestArg(path)
+}
+
+// manifestFileAssignment renders the right-hand side of a MANIFEST_FILE=
+// shell assignment with exactly one quoting layer (#732). A normal install
+// keeps the historical plain path inside double quotes so its committed
+// workflows stay byte-identical. The checks-only render reuses the single
+// shell-quoted argument verbatim: as an assignment value it is already one
+// complete quoting layer, and wrapping it a second time would turn its
+// quotes into literal filename bytes.
+func (h *installModeHolder) manifestFileAssignment(cfg *config.TrunkConfig, baseDir string) string {
+	path := h.manifestPathForEmbed(cfg, baseDir)
+	if !h.reduceManifestPath {
+		return "\"" + path + "\""
+	}
+	return shellSafeManifestArg(path)
+}
 
 // setupCLIStep describes a single emission of the "Setup CLI" step that installs
 // the cascade binary. Every generator routes its setup-cli emission through

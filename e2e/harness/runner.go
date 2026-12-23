@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -27,14 +28,22 @@ type Runner struct {
 	lastHotfixComponent string           // component of that apply ("" for single-component)
 	lastHotfixBody      string           // PR body (with trailers) of that apply
 	prByLabel           map[string]int64 // label -> most recent PR index opened with it
+	// verifyFixtureFiles records the checkout-relative paths this scenario's
+	// verify steps created via create_path. remove_path may only delete a
+	// file from this set: a removal targeting anything the scenario did not
+	// create is a fixture bug, and executing it could delete a seeded
+	// callback or reach outside the mock checkout through a traversal or a
+	// linked directory (#732 scenario coverage).
+	verifyFixtureFiles map[string]bool
 }
 
 // NewRunner creates a new scenario runner
 func NewRunner(t *testing.T, h *Harness) *Runner {
 	return &Runner{
-		t:       t,
-		ctx:     NewExecutionContext(),
-		harness: h,
+		t:                  t,
+		ctx:                NewExecutionContext(),
+		harness:            h,
+		verifyFixtureFiles: make(map[string]bool),
 	}
 }
 
@@ -445,9 +454,13 @@ func (r *Runner) executeVerify(ctx context.Context, step *VerifyStep) error {
 	}
 
 	if step.MutatePath != "" {
+		// mkdir -p first: a stale-artifact step may target a path whose parent
+		// directory does not exist in this scenario's install (a checks-only
+		// repo stages no manage-release action, so .github/actions is absent).
+		// The append must create the path, not fail before verify runs.
 		mutateCmd := []string{"bash", "-c", fmt.Sprintf(
-			"cd /tmp/repo && printf '%%s' %s >> %s",
-			shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
+			"cd /tmp/repo && mkdir -p \"$(dirname %s)\" && printf '%%s' %s >> %s",
+			shellQuote(step.MutatePath), shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
 		)}
 		exitCode, reader, err := r.harness.act.Container().Exec(ctx, mutateCmd)
 		if err != nil {
@@ -463,9 +476,11 @@ func (r *Runner) executeVerify(ctx context.Context, step *VerifyStep) error {
 	}
 
 	if step.CreatePath != "" {
+		// mkdir -p the destination parent: a stale-artifact fixture may target
+		// .github/actions/<folder>/, which a checks-only install never creates.
 		copyCmd := []string{"bash", "-c", fmt.Sprintf(
-			"cd /tmp/repo && cp %s %s",
-			shellQuote(step.CreateFrom), shellQuote(step.CreatePath),
+			"cd /tmp/repo && mkdir -p \"$(dirname %s)\" && cp %s %s",
+			shellQuote(step.CreatePath), shellQuote(step.CreateFrom), shellQuote(step.CreatePath),
 		)}
 		exitCode, reader, err := r.harness.act.Container().Exec(ctx, copyCmd)
 		if err != nil {
@@ -477,6 +492,44 @@ func (r *Runner) executeVerify(ctx context.Context, step *VerifyStep) error {
 		}
 		if exitCode != 0 {
 			return fmt.Errorf("verify: create failed (exit %d): %s", exitCode, out.String())
+		}
+		// Record the fixture for the remove_path ownership check below.
+		r.verifyFixtureFiles[filepath.Clean(step.CreatePath)] = true
+	}
+
+	if step.RemovePath != "" {
+		// Delete a previously created fixture so the next orphan case starts
+		// clean: generate-workflow never deletes, and an accumulated stale
+		// artifact would make the following case assert the combined report
+		// instead of its own detector.
+		//
+		// The removal is confined to files this scenario created earlier via
+		// create_path (#732): a removal targeting anything else is a fixture
+		// bug, and executing it could delete a seeded callback or reach
+		// outside the mock checkout through traversal, an absolute path, an
+		// option-shaped operand, or a linked directory. Every refusal is
+		// static and happens before the exec.
+		target, err := validateRemoveFixturePath(step.RemovePath, r.verifyFixtureFiles)
+		if err != nil {
+			return fmt.Errorf("verify: remove refused: %w", err)
+		}
+		// Refuse a symlinked target or ancestor inside the container before
+		// rm: a link planted between create and remove would redirect the
+		// deletion outside the fixture.
+		rmGuard := fmt.Sprintf(
+			`p=%s; a="$p"; while [ "$a" != "." ]; do [ -L "$a" ] && { echo "refusing symlink at $a"; exit 64; }; a=$(dirname "$a"); done; rm -f "$p"`,
+			shellQuote(target))
+		rmCmd := []string{"bash", "-c", "cd /tmp/repo && " + rmGuard}
+		exitCode, reader, err := r.harness.act.Container().Exec(ctx, rmCmd)
+		if err != nil {
+			return fmt.Errorf("verify: remove exec failed: %w", err)
+		}
+		var out bytes.Buffer
+		if reader != nil {
+			_, _ = io.Copy(&out, reader)
+		}
+		if exitCode != 0 {
+			return fmt.Errorf("verify: remove failed (exit %d): %s", exitCode, out.String())
 		}
 	}
 
@@ -535,9 +588,14 @@ func (r *Runner) executePlan(ctx context.Context, step *PlanStep) error {
 	}
 
 	if step.MutatePath != "" {
+		// Same mkdir -p guard as the verify flow: the plan flow's stale-artifact
+		// steps can also target a parent directory the scenario never created.
+		// Argument order matches the verify flow's mutate: the format string
+		// consumes the path in mkdir/append/target order, so the append text —
+		// not the filename — is what lands in the file.
 		mutateCmd := []string{"bash", "-c", fmt.Sprintf(
-			"cd /tmp/repo && printf '%%s' %s >> %s",
-			shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
+			"cd /tmp/repo && mkdir -p \"$(dirname %s)\" && printf '%%s' %s >> %s",
+			shellQuote(step.MutatePath), shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
 		)}
 		exitCode, reader, err := r.harness.act.Container().Exec(ctx, mutateCmd)
 		if err != nil {
@@ -1848,4 +1906,25 @@ func truncateSHA(sha string) string {
 		return sha[:7]
 	}
 	return sha
+}
+
+// validateRemoveFixturePath confines a verify step's remove_path to a file
+// the same scenario created earlier via create_path (#732). It rejects an
+// absolute path, an option-shaped operand (a leading dash would reparse as a
+// flag to rm), any traversal outside the checkout, and a path the scenario
+// never created; the caller also refuses a symlinked target or ancestor in
+// the container before removing. Returns the cleaned checkout-relative path
+// on success.
+func validateRemoveFixturePath(removePath string, created map[string]bool) (string, error) {
+	if filepath.IsAbs(removePath) || strings.HasPrefix(removePath, "-") {
+		return "", fmt.Errorf("remove_path %q must be a checkout-relative path to a file this scenario created", removePath)
+	}
+	target := filepath.Clean(removePath)
+	if target == "." || target == ".." || strings.HasPrefix(target, "..") {
+		return "", fmt.Errorf("remove_path %q must stay inside the mock checkout", removePath)
+	}
+	if !created[target] {
+		return "", fmt.Errorf("remove_path %q was not created by an earlier create_path step in this scenario; only scenario-created fixtures may be removed", removePath)
+	}
+	return target, nil
 }

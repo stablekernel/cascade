@@ -19,6 +19,30 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Added
 
+- **generator:** `checks_only: true` installs a reduced, read-only cascade
+  (#732). `plan`, `generate-workflow`, and `verify` all agree on the same
+  file set: only the enabled check lanes (`validate_check`, `merge_queue`,
+  `pr_preview`, `drift_check`) and nothing else — no orchestrate, promote,
+  release, hotfix, rollback, reconcile, state write, or manage-release
+  action — so a repo can adopt cascade for review before installing any
+  writer, with no release or deployment credential. Validation requires at
+  least one enabled lane and refuses the write-capable companions
+  (`drift_check.comment`, `pr_preview.comment`, `reconcile.enabled`), a
+  custom `manifest_key`, an unpinned default `cli_version` (the checks run the
+  pinned CLI, and the mode postdates the built-in pin), and the writer-side
+  generate flags — including a writer output path that merely ends in the
+  default file name under another directory; `checks_only`
+  is top-level only. Generation roots the checks at the manifest root, refuses
+  to overwrite a symlink or an unmarked existing file even under `--force`,
+  and `--validate-only` exits before rendering anything. `verify` now scans
+  cascade-marked
+  `.github/actions/*/action.{yaml,yml}` for orphans too (skipping symlinked
+  actions directories, which are outside the managed surface), so a transition
+  in either direction reports every stranded cascade-owned file instead of
+  passing as falsely clean; hand-written files are never deleted. The binary
+  install mode's drift repair hint now names `--cli-install=binary`.
+  `cascade plan` gained `--cli-install`, matching verify.
+
 - **lint:** `cascade lint --check-callees` fetches every cross-repo callback
   workflow at its ref through the `gh` CLI and fails on any input the
   generated call passes that the callee doesn't declare, or requires that the

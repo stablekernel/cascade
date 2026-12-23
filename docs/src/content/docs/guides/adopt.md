@@ -107,6 +107,40 @@ Environment count is structural, and positional: the last environment is always 
 
 `cascade init --topology <name>` scaffolds any of these for you, or use `--envs` for a custom ordered list (for example `--envs staging,production`). See [Add or change environments](/cascade/guides/environments/) once your topology is running and you need to reshape it.
 
+## Adopt read-only first with checks_only
+
+A repository can adopt cascade for review before installing any writer. Set
+[`checks_only: true`](/cascade/reference/manifest/#checks_only) alongside at least one
+check lane, and `plan`, `generate-workflow`, and `verify` all agree on a reduced,
+read-only file set: the enabled checks and nothing else. No orchestrate, promote,
+release, state write, or manage-release action is installed, so no release or deployment
+credential is needed:
+
+```yaml
+ ci:
+   config:
+     trunk_branch: main
+     checks_only: true
+     # checks-only needs a CLI that supports the mode: pin a cascade release
+     # you have verified includes it (the built-in default pin predates
+     # checks_only, and a moving ref like beta tracks a branch, not a
+     # verified release). The generated checks fail closed on an
+     # incompatible CLI either way.
+     cli_version: vX.Y.Z
+     drift_check:
+       enabled: true
+```
+
+The mode has its own contract: write-capable companions (`drift_check.comment`,
+`pr_preview.comment`, `reconcile.enabled`), a custom `manifest_key`, an unpinned default
+`cli_version`, and the writer-side generate flags are all refused, and `verify` reports
+every stranded cascade-marked file if you transition in either direction. Generation roots
+the checks at the manifest root and refuses to overwrite a symlink or an unmarked file
+(even under `--force`), so a retained callback at a managed path stops the run instead of
+being clobbered. Review and remove reported files by hand; cascade never deletes, and
+hand-written files are never touched. When the review period ends, unset `checks_only` and
+regenerate to install the full pipeline.
+
 ---
 
 **Prerequisite:** [Getting Started](/cascade/start/getting-started/) for install and a first pipeline.

@@ -217,3 +217,49 @@ func TestDriftCheckGenerator_BinaryMode_PassesCLIInstallFlag(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, content, "cascade verify --config .github/manifest.yaml --cli-install=binary > drift-report.txt")
 }
+
+// TestDriftCheckGenerator_RepairHintByteParity pins the repair hint to the
+// checks-only mode: only a checks-only binary-mode install may name
+// --cli-install=binary in its repair hint. Every other combination must emit
+// the original single hint byte for byte, so a workflow committed by an
+// earlier release (binary mode included) does not report spurious drift on
+// its own repair line the moment verify is upgraded.
+func TestDriftCheckGenerator_RepairHintByteParity(t *testing.T) {
+	base := func() *config.TrunkConfig {
+		return &config.TrunkConfig{
+			TrunkBranch:  "main",
+			Environments: config.EnvNames("dev", "prod"),
+			CLIVersion:   "v9.9.9-local",
+			DriftCheck:   &config.DriftCheckConfig{Enabled: true},
+		}
+	}
+	action, binary := cliInstallModeAction, cliInstallModeBinary
+	tests := []struct {
+		name        string
+		checksOnly  bool
+		installMode cliInstallMode
+		wantHint    string
+	}{
+		{name: "action mode default", checksOnly: false, installMode: action, wantHint: "Run: cascade generate-workflow --config .github/manifest.yaml --force"},
+		{name: "binary mode default keeps the original hint", checksOnly: false, installMode: binary, wantHint: "Run: cascade generate-workflow --config .github/manifest.yaml --force"},
+		{name: "checks-only absent keeps the original hint", checksOnly: false, installMode: binary, wantHint: "Run: cascade generate-workflow --config .github/manifest.yaml --force"},
+		{name: "checks-only action mode keeps the original hint", checksOnly: true, installMode: action, wantHint: "Run: cascade generate-workflow --config .github/manifest.yaml --force"},
+		{name: "checks-only binary mode names the installer", checksOnly: true, installMode: binary, wantHint: "Run: cascade generate-workflow --config .github/manifest.yaml --cli-install=binary --force"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base()
+			cfg.ChecksOnly = tt.checksOnly
+			gen := NewDriftCheckGenerator(cfg, t.TempDir())
+			gen.setInstallMode(tt.installMode)
+			content, err := gen.Generate()
+			require.NoError(t, err)
+			assert.Contains(t, content, tt.wantHint)
+			if tt.checksOnly && tt.installMode == binary {
+				assert.NotContains(t, content, "Run: cascade generate-workflow --config .github/manifest.yaml --force\n")
+			} else {
+				assert.NotContains(t, content, "--cli-install=binary --force")
+			}
+		})
+	}
+}

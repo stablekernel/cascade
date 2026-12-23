@@ -353,6 +353,7 @@ var globalOnlyComponentFields = map[string]struct{}{
 	"reconcile":       {},
 	"pin_mode":        {},
 	"action_pins":     {},
+	"checks_only":     {},
 	"telemetry":       {},
 	"merge_queue":     {},
 	"components":      {},

@@ -314,6 +314,50 @@ func relativeManifestPath(cfg *config.TrunkConfig, baseDir string) string {
 	return ".github/manifest.yaml"
 }
 
+// relativeManifestPathAtManifestRoot is relativeManifestPath for the
+// checks-only render (#732). The reduced file set is written at the manifest
+// root — the directory the verify this set feeds resolves the manifest from —
+// so a relative --config spelling that resolves outside the generating
+// working directory must be re-expressed relative to baseDir before it is
+// embedded. A relative path that already resolves inside baseDir is returned
+// as given; a path escaping baseDir is left as given so the generated verify
+// fails loudly instead of reading the wrong file; an absolute path and the
+// fallback follow relativeManifestPath.
+func relativeManifestPathAtManifestRoot(cfg *config.TrunkConfig, baseDir string) string {
+	manifestPath := cfg.GetManifestFile()
+	if !filepath.IsAbs(manifestPath) && baseDir != "" {
+		if abs, aerr := filepath.Abs(manifestPath); aerr == nil {
+			if rel, rerr := filepath.Rel(baseDir, abs); rerr == nil && !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(rel)
+			}
+		}
+	}
+	return relativeManifestPath(cfg, baseDir)
+}
+
+// shellSafeManifestArg renders the manifest path for the checks-only embed
+// (#732): script. The default spelling — and any path built from
+// shell-inert characters — is returned unchanged so existing output stays
+// byte-identical; a path the shell would otherwise split (a space or another
+// metacharacter) is emitted single-quoted with embedded quotes escaped, so
+// the manifest at an unusual location still reaches the embedded command as
+// one argument. Only the checks-only reduced render routes through this
+// helper; ordinary generation embeds the historical unquoted spelling.
+func shellSafeManifestArg(path string) string {
+	if path == "" {
+		return path
+	}
+	for _, r := range path {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '/' || r == '.' || r == '_' || r == '-':
+		default:
+			return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+		}
+	}
+	return path
+}
+
 // getManifestFilePath returns the manifest file path for use in generated scripts.
 // Converts absolute paths to repo-relative paths since workflows run in checked out repos.
 func (g *Generator) getManifestFilePath() string {

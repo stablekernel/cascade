@@ -34,6 +34,45 @@ The fleet fans out in sequenced lanes so peak live concurrency on its one shared
 
 Promotion runs on positive evidence only. Auto-promote consumes the evidence artifact the fleet produced for that exact run — the resolved version, the peeled candidate commit, the full-coverage flag and the run's own id and attempt — and refuses with a stated reason when it is missing, selective, inconsistent or from another run. There is no fallback to a branch name or tag listing. If promotion was refused, do not retry the fleet run or reuse its artifacts: re-run the full fleet to produce fresh evidence for a new attempt, and confirm the rc tag still points at the validated commit before promoting. Recovering a stale or failed candidate with an old evidence set is the failure mode this gate exists to prevent. If the artifact download itself failed, the same recovery applies: re-run the full fleet rather than reusing a partially downloaded evidence set.
 
+### The pinned-callee compatibility check (modeled, every ready pull request)
+
+Cross-repo callers get one more layer the fleet cannot run on demand. Its
+coverage is exactly one file: `cascade-example-artifact-a`'s
+`build-shared.yaml`. The Integration Gate runs a read-only compatibility
+job that first resolves that file on the callee's live ref and refuses the
+run when its blob no longer matches the independently pinned snapshot —
+a stale pin yields no test result at all. Only then does it generate the
+cross-repo caller offline and compare it against that pinned snapshot
+(`TestCrossRepoCall_*` in `internal/generate`). The job publishes a
+receipt naming the commit it tested, and the gate requires that receipt
+to match the revision under test before passing, so a stale or mismatched
+run cannot satisfy it. The check runs on every non-draft pull request and
+merge group, independent of shard selection: a docs-only change skips the
+heavy suite but must still keep the generated cross-repo caller
+consistent with the pinned contract.
+
+This check proves the modeled contract for this one callee: the emitted
+call matches what `build-shared.yaml` declared at the pinned revision,
+and the pin is still fresh. It does not execute the callee, does not
+cover any other example repository's callbacks, and cannot observe
+GitHub's own startup validation of the called workflow — that stays on
+the platform ceiling below. When `build-shared.yaml` changes its
+declared inputs, the job fails until the snapshot and pin are re-derived
+from the new revision; the refresh responsibility is documented in
+`CONTRIBUTING.md`.
+
+Two boundaries on what this evidence is. First, it is point-in-time and
+ordered: the job resolves the callee blob before the contract tests run, so a
+stale pin refuses before any result exists, and a green job says nothing about
+a later revision. Second, it is not protected evidence: the workflow, the
+embedded fixture and the run receipt are all under pull-request control, so a
+pass is only as trustworthy as the independent review of that exact revision.
+Independent review must cover the source change, the pin and the verifier
+itself, and the check must be rerun after any of them changes. Changes that
+are provider-only (startup validation, expression or ref resolution) stay on
+the platform ceiling and need separate, specifically authorized evidence; a
+pull-request run of this job does not supply it.
+
 ### Unit tests (pure logic)
 
 Underneath both layers, the Go packages carry conventional unit tests for the pure logic: version calculation, change detection, changelog assembly, manifest parsing and validation. These run on every build and are the fastest feedback loop.
@@ -85,6 +124,7 @@ Some behavior depends on GitHub platform features and real cloud outcomes that n
 - **The Verified signed-commit badge.** Cascade can drive a signed state commit, but the Verified badge is awarded by GitHub against your key, not something a local runner can produce.
 - **GitHub App token minting.** The release-token and state-token app-mint steps are guarded to the real platform and asserted at emission; an installation token can only be minted against github.com.
 - **Real cloud deploy outcomes.** Cascade orchestrates your build and deploy callbacks; what those callbacks do against your cloud is yours to test.
+- **Cross-repo callee startup rejection.** The compatibility check proves the emitted call against the pinned snapshot and refuses a moved callee file; GitHub's own startup validation of the called workflow (undeclared or missing inputs) is enforced by the platform when the caller actually runs.
 
 For each of these, cascade asserts the part it owns: the generated workflow structure and the orchestration around the call. It treats the platform-enforced outcome as a contract validated by review, because executing it would require faking the platform rather than testing cascade.
 
