@@ -256,6 +256,12 @@ type OrchestrateStep struct {
 	// A bare source grep for the absent "push:" string cannot distinguish a
 	// suppressed trigger from a malformed on: block that would still fire.
 	ExpectNoRun bool `yaml:"expect_no_run,omitempty"`
+	// Receipt opts this orchestrate step into the sanitized one-line
+	// expected-failure receipt (receipt.go). The receipt is a draft-status
+	// diagnostic (#746) with fixed labels and event-correlated stdout-only
+	// marker classification, so it is emitted only for steps that ask for it —
+	// never for every unrelated scenario's orchestrate run.
+	Receipt bool `yaml:"receipt,omitempty"`
 }
 
 // RunWorkflowStep defines a "run_workflow" action: a generic act run of a chosen
@@ -449,6 +455,14 @@ type StepExpect struct {
 	// the same run result the Jobs assertion reads, so it applies to any step that
 	// ran a workflow (orchestrate, promote).
 	ExpectLog string `yaml:"expect_log,omitempty"`
+	// ExpectMarkers asserts exact attributed runtime marker classes (#746),
+	// classified from the same captured event stream the expected-failure
+	// receipt reads: a class passes only when the marker's stdout ran at its
+	// exact emitting job/step. A command preview, a wrong job or step, a
+	// conflict, a near-miss environment (devops, prereleaseX) or a missing
+	// marker all fail. Keys: "mock" (classes dev|prerelease|other) and
+	// "callback" (build|other); no other key or class is accepted.
+	ExpectMarkers map[string]string `yaml:"expect_markers,omitempty"`
 }
 
 // ManifestExpect asserts substrings against the live manifest read from Gitea.

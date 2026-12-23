@@ -1146,6 +1146,18 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	// Store workflow result for assertions
 	r.lastWorkflowResult = result
 
+	// Sanitized receipt for expected-failure orchestrate diagnostics (#746),
+	// only for steps that opt in (orchestrate: receipt: true): the receipt is
+	// a draft-status-scoped diagnostic, not general-purpose logging for every
+	// unrelated scenario. Emitted before the expected-failure early return
+	// below so an assertion failure on a failed run still carries the job
+	// starts/results, finalize stages and mock stdout classification that
+	// localize it. Fixed labels only; see receipt.go for the sanitization
+	// contract.
+	if orch != nil && orch.Receipt {
+		r.t.Logf("  Orchestrate receipt: %s", BuildOrchestrateReceipt(result))
+	}
+
 	// Handle the suppressed-trigger case: the workflow scheduled no jobs because
 	// the event matches none of its triggers. act marks a zero-job targeted run
 	// as a "failure" (missing/unloadable workflow); ExpectNoRun reinterprets that
@@ -1711,6 +1723,16 @@ func (r *Runner) assertStep(ctx context.Context, step *Step, preState *Execution
 		if !strings.Contains(r.lastWorkflowResult.Logs, expect.ExpectLog) {
 			allErrs = append(allErrs, fmt.Errorf("expected workflow logs to contain %q but did not", expect.ExpectLog))
 		}
+	}
+
+	// Exact attributed runtime markers (#746), classified from the same
+	// captured event stream the expected-failure receipt reads. Unlike a raw
+	// substring, a class passes only when the marker's stdout ran at its
+	// exact emitting job/step, so a command preview, a wrong job or step, a
+	// conflict or a near-miss environment all fail. Skipped in unit-test mode
+	// where no workflow ran.
+	if len(expect.ExpectMarkers) > 0 && r.lastWorkflowResult != nil {
+		allErrs = append(allErrs, AssertExpectMarkers(r.lastWorkflowResult.Logs, expect.ExpectMarkers)...)
 	}
 
 	return allErrs
