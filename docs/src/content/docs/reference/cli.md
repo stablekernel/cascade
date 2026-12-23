@@ -263,6 +263,7 @@ summary of how many files would change.
 | `--action-folder` | string | `manage-release` | Folder for the manage-release composite action |
 | `--output`, `-o` | string | `.github/workflows/orchestrate.yaml` | Path of the orchestrate workflow |
 | `--promote-output` | string | `.github/workflows/promote.yaml` | Path of the promote workflow |
+| `--cli-install` | string | `action` | How the planned workflows install the cascade CLI: `action` or `binary`. Must match the mode `generate-workflow` ran with, or plan reports diffs that do not exist |
 
 #### Exit codes
 

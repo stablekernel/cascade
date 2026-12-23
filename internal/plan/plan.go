@@ -28,6 +28,10 @@ type Options struct {
 	ActionFolder      string
 	OutputPath        string
 	PromoteOutputPath string
+	// CLIInstall mirrors generate-workflow's --cli-install flag so a
+	// binary-mode-generated repo can be planned back in its own install mode
+	// instead of assuming the action-mode default (same default as verify).
+	CLIInstall string
 }
 
 // Run renders a per-file unified diff of every file the manifest would generate
@@ -51,6 +55,7 @@ func Run(o Options, stdout, stderr io.Writer) error {
 		ActionFolder:      o.ActionFolder,
 		OutputPath:        o.OutputPath,
 		PromoteOutputPath: o.PromoteOutputPath,
+		CLIInstall:        o.CLIInstall,
 	})
 	if err != nil {
 		return fmt.Errorf("planning workflows: %w", err)
@@ -66,6 +71,22 @@ func Run(o Options, stdout, stderr io.Writer) error {
 		configPath = config.FindConfigFile("")
 	}
 	baseDir := generate.ResolveBaseDir(configPath)
+
+	// A managed path that is a symlink — the leaf itself, or a directory
+	// between baseDir and it — is outside cascade's managed surface: the bytes
+	// behind the link belong to whatever it points at, so comparing against
+	// them would report a false clean (or a false diff) for an install
+	// cascade does not actually own. Refuse before reading any of them.
+	readPaths := make([]string, len(planned))
+	for i, p := range planned {
+		readPaths[i] = p.Path
+		if !filepath.IsAbs(readPaths[i]) {
+			readPaths[i] = filepath.Join(baseDir, readPaths[i])
+		}
+	}
+	if err := generate.RefuseManagedSymlinks(baseDir, readPaths); err != nil {
+		return fmt.Errorf("plan refuses to read through a symlink: %w", err)
+	}
 
 	changed := 0
 	for _, p := range planned {
