@@ -164,6 +164,14 @@ func runGenerateWorkflow(opts generateOptions) error {
 		baseDir = filepath.Dir(configDir)
 	}
 
+	// Checks-only mode (#732): generate exactly the reduced read-only set and
+	// nothing else. Writer-side flags are rejected before anything renders or
+	// writes, so a checks-only invocation can never stage an orchestrate,
+	// promote, release, or manage-release artifact by accident.
+	if cfg.ChecksOnly {
+		return generateChecksOnly(cfg, opts, baseDir)
+	}
+
 	// Determine which workflows to generate
 	generateOrchestrate := !opts.promoteOnly
 	generatePromote := !opts.orchestrateOnly

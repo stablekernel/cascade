@@ -108,9 +108,30 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 
 	// Enforce the custom-distribution pin contract before anything is planned:
 	// Plan must agree with generate-workflow (command.go) on the pin rules, so
-	// verify and the own-repo reconcile path cannot plan around them.
+	// verify and the own-repo reconcile path cannot plan around them. This
+	// runs before the checks-only early return for the same reason command.go
+	// validates before its own checks-only branch: a checks-only manifest with
+	// a custom cli_source still renders the check lanes' Setup CLI steps, so
+	// the pin contract applies in that mode too.
 	if err := validateCLISourcePinning(cfg, installMode); err != nil {
 		return nil, err
+	}
+
+	// Checks-only mode (#732): plan exactly the reduced read-only set. The
+	// writer-side options are rejected up front so a caller cannot silently
+	// plan a file the mode will never install.
+	if cfg.ChecksOnly {
+		baseDir := resolveBaseDir(configPath)
+		if err := rejectIncompatibleOptions(rejectedOptions{
+			OwnRepo:       opts.OwnRepo,
+			ActionFolder:  opts.ActionFolder,
+			OutputPath:    opts.OutputPath,
+			PromoteOutput: opts.PromoteOutputPath,
+			BaseDir:       baseDir,
+		}); err != nil {
+			return nil, err
+		}
+		return checksOnlyFiles(cfg, baseDir, installMode)
 	}
 
 	baseDir := resolveBaseDir(configPath)
@@ -318,8 +339,124 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 	sort.Slice(planned, func(i, j int) bool {
 		return planned[i].Path < planned[j].Path
 	})
-
 	return planned, nil
+}
+
+// rejectedOptions collects the generate/plan options that are meaningless or
+// unsafe under checks-only mode (#732). Each one names a writer-side surface
+// the reduced installation does not have, so accepting it would either be
+// silently ignored or imply a writer the mode does not install.
+type rejectedOptions struct {
+	OwnRepo       bool
+	ActionFolder  string
+	OutputPath    string
+	PromoteOutput string
+	// BaseDir is the manifest root the caller resolves paths against. It is
+	// what distinguishes the default output resolved under the manifest root
+	// from a relocated writer path that merely ends in the default file name.
+	BaseDir string
+}
+
+// Default output paths mirror the generate and plan command flag defaults.
+// A checks-only caller must leave these unset or at their defaults; anything
+// else is rejected instead of silently ignored.
+const (
+	defaultOrchestrateOutput = ".github/workflows/orchestrate.yaml"
+	defaultPromoteOutput     = ".github/workflows/promote.yaml"
+	defaultActionFolder      = "manage-release"
+)
+
+// rejectIncompatibleOptions refuses the writer-side options a checks-only
+// plan cannot honor, before any file is rendered or written.
+func rejectIncompatibleOptions(o rejectedOptions) error {
+	if o.OwnRepo {
+		return fmt.Errorf("checks_only cannot be combined with --own-repo: own-repo mode plans the release-plumbing writer variant")
+	}
+	if o.ActionFolder != "" && o.ActionFolder != defaultActionFolder {
+		return fmt.Errorf("checks_only cannot be combined with a custom --action-folder %q: the folder only names the manage-release writer action, which checks-only does not install", o.ActionFolder)
+	}
+	// Output paths are compared structurally: verify and plan may pass the
+	// default path in absolute form (resolved against the manifest root), so the
+	// accepted shapes are the bare default, or the default resolved exactly under
+	// the caller's manifest root. Any other location — including a path that
+	// merely ends in the default file name, such as
+	// other/.github/workflows/orchestrate.yaml — relocates a writer workflow and
+	// is refused.
+	if o.OutputPath != "" && !isDefaultManagedWorkflowPath(o.OutputPath, defaultOrchestrateOutput, o.BaseDir) {
+		return fmt.Errorf("checks_only cannot be combined with --output %q: checks-only does not install an orchestrate workflow", o.OutputPath)
+	}
+	if o.PromoteOutput != "" && !isDefaultManagedWorkflowPath(o.PromoteOutput, defaultPromoteOutput, o.BaseDir) {
+		return fmt.Errorf("checks_only cannot be combined with --promote-output %q: checks-only does not install a promote or release workflow", o.PromoteOutput)
+	}
+	return nil
+}
+
+// isDefaultManagedWorkflowPath reports whether p is the named default output
+// path, either verbatim or resolved exactly under the manifest root. A path
+// that only ends in the default file name under a different directory is a
+// relocation and must be refused.
+func isDefaultManagedWorkflowPath(p, defaultPath, baseDir string) bool {
+	c := filepath.Clean(p)
+	if c == defaultPath {
+		return true
+	}
+	if baseDir == "" {
+		return false
+	}
+	if !filepath.IsAbs(baseDir) {
+		a, err := filepath.Abs(baseDir)
+		if err != nil {
+			return false
+		}
+		baseDir = a
+	}
+	resolved := c
+	if !filepath.IsAbs(resolved) {
+		a, err := filepath.Abs(resolved)
+		if err != nil {
+			return false
+		}
+		resolved = a
+	}
+	want := filepath.Join(baseDir, defaultPath)
+	if resolved == want {
+		return true
+	}
+	// Two spellings of the same directory through a symlink (macOS exposes
+	// temp dirs as /var/... while the working directory resolves to
+	// /private/var/...) must compare equal. The output file may not exist yet
+	// — first generation — so resolve the nearest existing ancestor of each
+	// parent directory and compare those, re-appending the non-existent tail.
+	if filepath.Base(resolved) != filepath.Base(defaultPath) {
+		return false
+	}
+	got, gotOK := evalExistingDir(filepath.Dir(resolved))
+	want, wantOK := evalExistingDir(filepath.Dir(want))
+	return gotOK && wantOK && got == want
+}
+
+// evalExistingDir resolves dir through the filesystem for symlink
+// comparison, tolerating a not-yet-existing tail: the nearest existing
+// ancestor is resolved and the non-existent remainder appended verbatim.
+// A wholly unresolvable path reports false rather than guessing.
+func evalExistingDir(dir string) (string, bool) {
+	tail := ""
+	cur := dir
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", false
+			}
+			return filepath.Join(resolved, tail), true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = filepath.Join(filepath.Base(cur), tail)
+		cur = parent
+	}
 }
 
 // orchestrateTarget pairs a rendered orchestrate workflow's target path with the

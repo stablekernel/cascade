@@ -73,6 +73,18 @@ func Run(opts Options) (bool, error) {
 		return false, fmt.Errorf("parsing manifest: %w", err)
 	}
 
+	// A checks-only manifest installs no writer set, so there is nothing for
+	// the regenerate step to update: adopting a pin here would rewrite the
+	// manifest and then regenerate through the raw write path, bypassing the
+	// checks-only ownership preflight and clobbering a retained callback that
+	// generate-workflow itself refuses to touch. Refuse before the manifest is
+	// mutated; the operator updates action_pins and regenerates manually, or
+	// leaves checks_only. The read-only --check detector is unaffected (it is
+	// handled before Run and writes only its data-only artifact).
+	if cfg.ChecksOnly {
+		return false, fmt.Errorf("reconcile cannot adopt pin changes into a checks_only manifest: the mode installs no writer set to regenerate; update action_pins and run generate-workflow manually, or leave checks_only")
+	}
+
 	changed := false
 	for action, ref := range adopts.Pins {
 		if cfg.ActionPins[action] != ref {

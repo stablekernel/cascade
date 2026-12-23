@@ -104,6 +104,10 @@
           "type": "boolean",
           "description": "Disable the breaking-change promote gate for this repository. Default false keeps the gate enabled, so a feat!: or BREAKING CHANGE: commit blocks the pre-release to release and release to prod crossings. Set true to let those crossings proceed without the per-run override."
         },
+        "checks_only": {
+          "type": "boolean",
+          "description": "Checks-only adoption mode. When true, plan, generate-workflow and verify agree on a reduced read-only file set: the enabled check lanes (validate_check, merge_queue, pr_preview, drift_check) and nothing else. No orchestrate, promote, release, hotfix, rollback, reconcile, state write or manage-release action is installed, so a repo can adopt cascade for review before installing any writer. Requires at least one enabled check lane and rejects write-capable companions (drift_check.comment, pr_preview.comment, reconcile.enabled) and a custom manifest_key. Top-level only: never settable per component. Default false keeps the full generation byte-identical."
+        },
         "release_token": {
           "type": "string",
           "description": "GitHub Actions secret expression for release operations (default: ${{ secrets.GITHUB_TOKEN }})."

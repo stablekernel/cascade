@@ -700,6 +700,75 @@ ci:
 Leave it unset (the default) to keep the gate on. A manifest that omits the field generates
 byte-identical workflows to before.
 
+## checks_only
+
+| Field | Status | Type | Default | Description |
+|-------|--------|------|---------|-------------|
+| `checks_only` | emitted | bool | false | Install only the enabled read-only check lanes; no orchestration, promotion, release management, state persistence, or write-capable companion. |
+
+`checks_only: true` is an adoption mode for repositories that want to review a manifest,
+preview decisions, and detect generated-file drift before installing any release or
+state-writing workflow. `plan`, `generate-workflow`, and `verify` all agree on the same
+reduced file set: only the enabled check lanes
+([`validate_check`](#validate_check), [`merge_queue`](#merge_queue),
+[`pr_preview`](#pr_preview), and [`drift_check`](#drift_check)) plus nothing else. No
+orchestrate, promote/release, external-update, hotfix, rollback, reconcile, state write,
+or `manage-release` action is planned, generated, or required by `verify`. Declared
+`builds` and `deploys` stay in the manifest but are inert: no workflow references them.
+
+```yaml
+ ci:
+   config:
+     trunk_branch: main
+     checks_only: true
+     # Replace with a cascade release you have verified includes checks_only
+     # support; the generated checks fail closed on an incompatible CLI.
+     cli_version: vX.Y.Z
+     drift_check:
+       enabled: true
+```
+
+The mode has its own contract, enforced by validation before anything is written:
+
+- At least one check lane must be enabled. A checks-only manifest with nothing selected
+  would install zero files.
+- An explicit `cli_version` is required: the generated checks run the pinned CLI, and the
+  checks-only install modes postdate the built-in default pin, so leaving `cli_version`
+  unset (or `latest`) resolves to a CLI that predates the mode. This is a conscious-pinning
+  guard, not a compatibility test: no version string proves support, so verify the pinned
+  release actually includes checks-only support. The generated files fail closed on an
+  incompatible CLI either way. Avoid a moving ref such as `beta`: it tracks a branch, not a
+  verified release.
+- The write-capable companions are refused: `drift_check.comment`, `pr_preview.comment`
+  (both hold `pull-requests: write`), and `reconcile.enabled` (a state writer).
+- A custom `manifest_key` is refused: the generated drift check runs `cascade verify`
+  against the default `ci` key, so a custom key would produce a check that reads the wrong
+  config.
+- The writer-side command flags are refused: `--own-repo`, `--commit`, `--push`,
+  `--orchestrate-only`, `--promote-only`, a custom `--action-folder`, and custom
+  `--output`/`--promote-output` paths all name surfaces the mode does not install.
+- `checks_only` is top-level only; setting it under a `components` entry is a configuration
+  error.
+- Generation roots the checks at the manifest root and refuses to overwrite a file that is
+  not cascade's: a destination that is a symlink, or an existing file without the generation
+  marker (a retained callback at a managed path), stops the run with an actionable error
+  even under `--force`. Rename or remove such files by hand.
+- `--validate-only` runs the compatibility checks and exits before rendering; it never
+  writes, with or without `--force`.
+
+`no-env` is a release topology, not checks-only: an empty `environments` list still plans
+the full writer set unless `checks_only: true` is set explicitly.
+
+Transitioning is deliberate in both directions. Entering checks-only strands the writer
+files a full installation left behind; leaving it strands disabled check workflows. In
+both directions `verify` reports every stranded cascade-marked workflow and every
+cascade-marked `.github/actions/*/action.{yaml,yml}` as an orphan, so a transition can
+never pass as falsely clean. Review and remove reported files by hand; cascade never
+deletes. In checks-only mode a hand-written file without the marker is never
+overwritten (`--force` does not bypass that refusal); a normal installation with
+`--force` still replaces files at managed paths, marker or not. Regenerate normally
+after flipping back.
+
 ## Per-environment settings
 
 Per-environment settings live inline on each [`environments`](#top-level-identity) entry in its
@@ -1026,7 +1095,7 @@ because they describe the repository or the single writer of shared state rather
 than one component: `schema_version`, `trunk_branch`, `cli_version`,
 `cli_version_sha`, `state_token`, `state_token_app`, `manifest_file`,
 `manifest_key`, `action_folder`, `git`, `drift_check`, `reconcile`, `pin_mode`,
-`action_pins`, `telemetry`, `merge_queue`, and `shared_paths`. Setting any of them
+`action_pins`, `checks_only`, `telemetry`, `merge_queue`, and `shared_paths`. Setting any of them
 under a component is a parse error, as is any unknown field.
 
 ### Shared paths

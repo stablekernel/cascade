@@ -48,9 +48,10 @@ func (g *MergeQueueGenerator) getCLIRef() string {
 }
 
 // getManifestFilePath returns the repo-relative manifest path for use in the
-// generated workflow, matching the release generator's resolution.
+// generated workflow, matching the release generator's resolution. The
+// checks-only render (#732) re-roots the embedded path at the manifest root.
 func (g *MergeQueueGenerator) getManifestFilePath() string {
-	return relativeManifestPath(g.config, g.baseDir)
+	return g.manifestPathForEmbed(g.config, g.baseDir)
 }
 
 // Generate renders the merge-queue validation-lane workflow.
@@ -117,7 +118,7 @@ func (g *MergeQueueGenerator) writeJob(sb *strings.Builder) {
 	// on the parsed result.
 	sb.WriteString("      - name: Validate Manifest\n")
 	sb.WriteString("        run: |\n")
-	fmt.Fprintf(sb, "          MANIFEST_FILE=\"%s\"\n", g.getManifestFilePath())
+	fmt.Fprintf(sb, "          MANIFEST_FILE=%s\n", g.manifestFileAssignment(g.config, g.baseDir))
 	sb.WriteString("          RESULT=$(cascade lint --json --config \"$MANIFEST_FILE\")\n")
 	sb.WriteString("          echo \"$RESULT\"\n")
 	sb.WriteString("          VALID=$(echo \"$RESULT\" | jq -r '.valid // false')\n")
@@ -142,7 +143,7 @@ func (g *MergeQueueGenerator) writeJob(sb *strings.Builder) {
 	// which environment it reports on.
 	sb.WriteString("      - name: Preview Orchestration (dry-run)\n")
 	sb.WriteString("        run: |\n")
-	fmt.Fprintf(sb, "          MANIFEST_FILE=\"%s\"\n", g.getManifestFilePath())
+	fmt.Fprintf(sb, "          MANIFEST_FILE=%s\n", g.manifestFileAssignment(g.config, g.baseDir))
 	sb.WriteString("          cascade --dry-run orchestrate setup \\\n")
 	if len(g.config.Environments) > 0 {
 		sb.WriteString("            --config \"$MANIFEST_FILE\" \\\n")
