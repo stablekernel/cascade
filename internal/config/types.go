@@ -75,11 +75,12 @@ type EnvStateSnapshot struct {
 
 // BuildState tracks the state of a single build within an environment
 type BuildState struct {
-	SHA        string            `yaml:"sha,omitempty" json:"sha,omitempty"`
-	BuiltAt    string            `yaml:"built_at,omitempty" json:"built_at,omitempty"`
-	BuiltBy    string            `yaml:"built_by,omitempty" json:"built_by,omitempty"`
-	ArtifactID string            `yaml:"artifact_id,omitempty" json:"artifact_id,omitempty"` // Immutable artifact identifier from build output (e.g., Docker image digest)
-	Tags       map[string]string `yaml:"tags,omitempty" json:"tags,omitempty"`               // state_tags values
+	SHA           string            `yaml:"sha,omitempty" json:"sha,omitempty"`
+	SuccessfulSHA string            `yaml:"successful_sha,omitempty" json:"successful_sha,omitempty"` // Trunk revision whose build provably succeeded; empty means success is unproven (legacy or failed record)
+	BuiltAt       string            `yaml:"built_at,omitempty" json:"built_at,omitempty"`
+	BuiltBy       string            `yaml:"built_by,omitempty" json:"built_by,omitempty"`
+	ArtifactID    string            `yaml:"artifact_id,omitempty" json:"artifact_id,omitempty"` // Immutable artifact identifier from build output (e.g., Docker image digest)
+	Tags          map[string]string `yaml:"tags,omitempty" json:"tags,omitempty"`               // state_tags values
 }
 
 // DeployState tracks the state of a single deployable within an environment

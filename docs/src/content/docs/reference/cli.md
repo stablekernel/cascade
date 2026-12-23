@@ -806,7 +806,7 @@ cascade hotfix finalize \
 | `--actor` | string | No | Actor recorded on the state (default `$GITHUB_ACTOR`) |
 | `--dry-run` | bool | No | Validate and compute without writing state, tags, or releases |
 | `--build-result` | string | No | Build result as `name=result` (repeatable) |
-| `--build-artifact` | string | No | Artifact a build produced, as `name=artifact_id` (repeatable). Recorded on `builds.<name>.artifact_id` when that build's result is `success`; an empty `artifact_id` is ignored and the recorded one kept, as orchestrate does |
+| `--build-artifact` | string | No | Artifact a build produced, as `name=artifact_id` (repeatable). Recorded on `builds.<name>.artifact_id` only when that build's result is `success`; a successful build with no artifact recorded clears the previous id, matching orchestrate's state write |
 | `--deploy-result` | string | No | Deploy result as `name=result` (repeatable) |
 | `--component` | string | No | Declared component to scope the hotfix to (default: single-component manifest) |
 
@@ -814,7 +814,8 @@ Only successful build and deploy results update the per-build and per-deploy sub
 generated hotfix workflow passes every build's result, and the `artifact_id` output of each
 build whose callback declares one, so the
 environment's state records the image the hotfix built, which the hotfix rollback lane reads
-as its `image_digest`. For
+as its `image_digest`. A successful build whose callback declares no `artifact_id` output
+clears the previous id rather than leaving the pre-hotfix digest in place. For
 a prerelease-environment target the hotfix release is promoted to a GitHub prerelease,
 superseding that environment's current prerelease object; for other environments it stays a
 draft.

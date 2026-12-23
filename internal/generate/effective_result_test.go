@@ -104,11 +104,11 @@ func TestEffectiveResult_ManifestGate_RecordsSucceedingRetry(t *testing.T) {
 	result, err := NewGenerator(cfg, tmpDir).Generate()
 	require.NoError(t, err)
 
-	assert.NotContains(t, result, "WEB_RESULT: ${{ needs.deploy-web.result }}",
-		"WEB_RESULT must not bind to the immutable base result when retries are declared")
+	assert.NotContains(t, result, "DEPLOY_RESULT_WEB: ${{ needs.deploy-web.result }}",
+		"DEPLOY_RESULT_WEB must not bind to the immutable base result when retries are declared")
 	assert.Contains(t, result,
-		"WEB_RESULT: ${{ (needs.deploy-web.result == 'success' || needs.deploy-web-retry-1.result == 'success' || needs.deploy-web-retry-2.result == 'success') && 'success' || 'failure' }}",
-		"WEB_RESULT must reflect whether any attempt in the ladder succeeded")
+		"DEPLOY_RESULT_WEB: ${{ (needs.deploy-web.result == 'success' || needs.deploy-web-retry-1.result == 'success' || needs.deploy-web-retry-2.result == 'success') && 'success' || 'failure' }}",
+		"DEPLOY_RESULT_WEB must reflect whether any attempt in the ladder succeeded")
 }
 
 // TestEffectiveResult_ZeroRetries_IsUnchanged pins the frozen-schema promise:
@@ -121,7 +121,7 @@ func TestEffectiveResult_ZeroRetries_IsUnchanged(t *testing.T) {
 	result, err := NewGenerator(cfg, tmpDir).Generate()
 	require.NoError(t, err)
 
-	assert.Contains(t, result, "WEB_RESULT: ${{ needs.deploy-web.result }}",
+	assert.Contains(t, result, "DEPLOY_RESULT_WEB: ${{ needs.deploy-web.result }}",
 		"a retry-free deploy must keep the bare base result")
 	assert.Contains(t, result,
 		"contains(fromJSON('[\"failure\", \"cancelled\"]'), needs.deploy-web.result)",
@@ -166,7 +166,7 @@ func TestEffectiveResult_AllAttemptsFail_StillFails(t *testing.T) {
 	assert.Contains(t, result, "- name: Check for Failures")
 	assert.Contains(t, result, "exit 1")
 	// The manifest write is still conditional rather than unconditional.
-	assert.Contains(t, result, `if [[ "$WEB_RESULT" == "success" ]]; then`)
+	assert.Contains(t, result, `if [[ "$DEPLOY_RESULT_WEB" == "success" ]]; then`)
 }
 
 // TestEffectiveResult_Promote_EmitsRetryLadder pins the scope of the promote

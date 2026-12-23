@@ -469,6 +469,18 @@ func buildMismatches(ctx *ExecutionContext, env string, expected map[string]*Bui
 		if want.ArtifactID != "" && got.ArtifactID != want.ArtifactID {
 			out = append(out, fmt.Sprintf("state[%s].builds[%s].artifact_id expected %q, got %q", env, name, want.ArtifactID, got.ArtifactID))
 		}
+		if want.SuccessfulSHA != "" {
+			// Resolve commit aliases exactly like the sha comparison above, so an
+			// expectation written as commit2 matches the persisted hash while a
+			// stale or mismatched marker still fails the comparison.
+			wantSuccessful := ctx.ResolveSHA(want.SuccessfulSHA)
+			if wantSuccessful == "" {
+				wantSuccessful = want.SuccessfulSHA
+			}
+			if got.SuccessfulSHA != wantSuccessful {
+				out = append(out, fmt.Sprintf("state[%s].builds[%s].successful_sha expected %q, got %q", env, name, wantSuccessful, got.SuccessfulSHA))
+			}
+		}
 	}
 	return out
 }

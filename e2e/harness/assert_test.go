@@ -584,7 +584,7 @@ func TestAssertState_UnchangedComparesRecords(t *testing.T) {
 			name: "same records rewritten with equal values",
 			mutate: func(ctx *ExecutionContext) {
 				ctx.RecordDeployState("prod", "app", "abc123")
-				ctx.RecordBuildState("prod", "app", "abc123", "app:v1")
+				ctx.RecordBuildState("prod", "app", "abc123", "abc123", "app:v1")
 			},
 		},
 		{
@@ -604,28 +604,28 @@ func TestAssertState_UnchangedComparesRecords(t *testing.T) {
 		},
 		{
 			name:   "build artifact_id differs",
-			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "app", "abc123", "app:v2") },
-			want:   "state[prod] expected unchanged but builds[app] changed from {SHA:abc123 ArtifactID:app:v1} to {SHA:abc123 ArtifactID:app:v2}",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "app", "abc123", "abc123", "app:v2") },
+			want:   "state[prod] expected unchanged but builds[app] changed from {SHA:abc123 SuccessfulSHA:abc123 ArtifactID:app:v1} to {SHA:abc123 SuccessfulSHA:abc123 ArtifactID:app:v2}",
 		},
 		{
 			name:   "build sha differs",
-			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "app", "def456", "app:v1") },
-			want:   "state[prod] expected unchanged but builds[app] changed from {SHA:abc123 ArtifactID:app:v1} to {SHA:def456 ArtifactID:app:v1}",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "app", "def456", "def456", "app:v1") },
+			want:   "state[prod] expected unchanged but builds[app] changed from {SHA:abc123 SuccessfulSHA:abc123 ArtifactID:app:v1} to {SHA:def456 SuccessfulSHA:def456 ArtifactID:app:v1}",
 		},
 		{
 			name:   "build added",
-			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "web", "def456", "web:v1") },
-			want:   "state[prod] expected unchanged but builds[web] was added as {SHA:def456 ArtifactID:web:v1}",
+			mutate: func(ctx *ExecutionContext) { ctx.RecordBuildState("prod", "web", "def456", "def456", "web:v1") },
+			want:   "state[prod] expected unchanged but builds[web] was added as {SHA:def456 SuccessfulSHA:def456 ArtifactID:web:v1}",
 		},
 		{
 			name:   "build removed",
 			mutate: func(ctx *ExecutionContext) { delete(ctx.GetState("prod").Builds, "app") },
-			want:   "state[prod] expected unchanged but builds[app] was removed, was {SHA:abc123 ArtifactID:app:v1}",
+			want:   "state[prod] expected unchanged but builds[app] was removed, was {SHA:abc123 SuccessfulSHA:abc123 ArtifactID:app:v1}",
 		},
 		{
 			name: "several differ, first deploy by name is reported",
 			mutate: func(ctx *ExecutionContext) {
-				ctx.RecordBuildState("prod", "app", "abc123", "app:v2")
+				ctx.RecordBuildState("prod", "app", "abc123", "abc123", "app:v2")
 				for _, name := range []string{"zeta", "cdk", "beta", "app", "alpha"} {
 					ctx.RecordDeployState("prod", name, "def456")
 				}
@@ -639,7 +639,7 @@ func TestAssertState_UnchangedComparesRecords(t *testing.T) {
 			ctx := NewExecutionContext()
 			ctx.RecordState("prod", "abc123", "v1.0.0")
 			ctx.RecordDeployState("prod", "app", "abc123")
-			ctx.RecordBuildState("prod", "app", "abc123", "app:v1")
+			ctx.RecordBuildState("prod", "app", "abc123", "abc123", "app:v1")
 			preState := ctx.Clone()
 
 			tt.mutate(ctx)

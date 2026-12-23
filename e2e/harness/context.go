@@ -53,10 +53,12 @@ type DeployState struct {
 }
 
 // BuildState tracks per-build state: the commit built and the artifact the
-// build produced (builds.<name>.artifact_id).
+// build produced (builds.<name>.artifact_id), plus the success proof marker
+// (builds.<name>.successful_sha) the #729 rebuild-once policy skips on.
 type BuildState struct {
-	SHA        string
-	ArtifactID string
+	SHA           string
+	SuccessfulSHA string
+	ArtifactID    string
 }
 
 // ReleaseInfo tracks release state
@@ -287,7 +289,7 @@ func (c *ExecutionContext) RecordDeployState(env, deploy, sha string) {
 }
 
 // RecordBuildState records per-build state
-func (c *ExecutionContext) RecordBuildState(env, build, sha, artifactID string) {
+func (c *ExecutionContext) RecordBuildState(env, build, sha, successfulSHA, artifactID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.state[env] == nil {
@@ -296,7 +298,7 @@ func (c *ExecutionContext) RecordBuildState(env, build, sha, artifactID string) 
 	if c.state[env].Builds == nil {
 		c.state[env].Builds = make(map[string]*BuildState)
 	}
-	c.state[env].Builds[build] = &BuildState{SHA: sha, ArtifactID: artifactID}
+	c.state[env].Builds[build] = &BuildState{SHA: sha, SuccessfulSHA: successfulSHA, ArtifactID: artifactID}
 }
 
 // RecordTag records a tag existence
@@ -369,7 +371,7 @@ func (c *ExecutionContext) Clone() *ExecutionContext {
 		if v.Builds != nil {
 			clone.state[k].Builds = make(map[string]*BuildState, len(v.Builds))
 			for bk, bv := range v.Builds {
-				clone.state[k].Builds[bk] = &BuildState{SHA: bv.SHA, ArtifactID: bv.ArtifactID}
+				clone.state[k].Builds[bk] = &BuildState{SHA: bv.SHA, SuccessfulSHA: bv.SuccessfulSHA, ArtifactID: bv.ArtifactID}
 			}
 		}
 	}

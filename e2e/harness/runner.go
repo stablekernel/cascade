@@ -378,7 +378,7 @@ func (r *Runner) executeStep(ctx context.Context, step *Step, config Config) err
 	case "commit":
 		return r.executeCommit(ctx, step.Commit)
 	case "orchestrate":
-		return r.executeOrchestrate(ctx, config, step.ExpectFailure, step.Orchestrate)
+		return r.executeOrchestrate(ctx, config, step.ExpectFailure, step.SyncStateOnFailure, step.Orchestrate)
 	case "promote":
 		return r.executePromote(ctx, step.Promote, config)
 	case "hotfix_plan":
@@ -725,8 +725,9 @@ type componentEnvStateYAML struct {
 		SHA string `yaml:"sha"`
 	} `yaml:"deploys"`
 	Builds map[string]struct {
-		SHA        string `yaml:"sha"`
-		ArtifactID string `yaml:"artifact_id"`
+		SHA           string `yaml:"sha"`
+		SuccessfulSHA string `yaml:"successful_sha"`
+		ArtifactID    string `yaml:"artifact_id"`
 	} `yaml:"builds"`
 	// Divergence fields written by the per-component hotfix and rollback finalize
 	// steps, mirroring the flat parse's ref/base_sha/patches. Component-scoped
@@ -1076,7 +1077,7 @@ func (r *Runner) executeRunWorkflow(ctx context.Context, config Config, expectFa
 // When orch names a component, it runs that component's fanned-out
 // orchestrate-<name>.yaml instead of the repo-wide orchestrate.yaml, so a
 // components: manifest can seed one component's version line independently.
-func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFailure bool, orch *OrchestrateStep) error {
+func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFailure, syncOnFailure bool, orch *OrchestrateStep) error {
 	if r.harness == nil || r.harness.act == nil {
 		r.t.Log("  Would execute orchestrate workflow (no harness)")
 		return nil
@@ -1162,6 +1163,17 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	if expectFailure {
 		if result.Conclusion == "failure" {
 			r.t.Log("  Orchestrate: workflow failed as expected")
+			// The Update Manifest step runs unconditionally on a failed run (the
+			// aggregate state is an attempt record by design, #729), so the state
+			// commit lands even here. Opt-in re-sync lets the step assert what
+			// finalize actually wrote; without it the step would assert the
+			// previous step's stale state. Non-fatal, mirroring the success-path
+			// sync below.
+			if syncOnFailure {
+				if err := r.syncStateFromGitea(ctx, config); err != nil {
+					r.t.Logf("  Warning: failed to sync state from Gitea after expected failure: %v", err)
+				}
+			}
 			return nil
 		}
 		return fmt.Errorf("expected orchestrate to fail but it succeeded")
@@ -1431,8 +1443,9 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 				SHA string `yaml:"sha"`
 			} `yaml:"deploys"`
 			Builds map[string]struct {
-				SHA        string `yaml:"sha"`
-				ArtifactID string `yaml:"artifact_id"`
+				SHA           string `yaml:"sha"`
+				SuccessfulSHA string `yaml:"successful_sha"`
+				ArtifactID    string `yaml:"artifact_id"`
 			} `yaml:"builds"`
 			// Divergence fields written by the real hotfix finalize step. Tags
 			// match the product's config.EnvState (ref/base_sha/patches). The
@@ -1512,7 +1525,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 		// And per-build state, so builds assertions can see the artifact a
 		// build recorded.
 		for buildName, buildState := range state.Builds {
-			r.ctx.RecordBuildState(env, buildName, buildState.SHA, buildState.ArtifactID)
+			r.ctx.RecordBuildState(env, buildName, buildState.SHA, buildState.SuccessfulSHA, buildState.ArtifactID)
 			r.t.Logf("  Synced state[%s].builds[%s] = %s artifact_id=%q", env, buildName, truncateSHA(buildState.SHA), buildState.ArtifactID)
 		}
 	}
@@ -1571,7 +1584,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 					comp, env, deployName, truncateSHA(deployState.SHA))
 			}
 			for buildName, buildState := range st.Builds {
-				r.ctx.RecordBuildState(key, buildName, buildState.SHA, buildState.ArtifactID)
+				r.ctx.RecordBuildState(key, buildName, buildState.SHA, buildState.SuccessfulSHA, buildState.ArtifactID)
 				r.t.Logf("  Synced state.components[%s][%s].builds[%s] = %s artifact_id=%q",
 					comp, env, buildName, truncateSHA(buildState.SHA), buildState.ArtifactID)
 			}

@@ -138,6 +138,18 @@ type Step struct {
 	// the error. Mirrors PromoteStep.ExpectFailure so orchestrate and promote
 	// share one operator-facing knob.
 	ExpectFailure bool `yaml:"expect_failure,omitempty"`
+	// SyncStateOnFailure re-reads state from Gitea after an ExpectFailure
+	// ORCHESTRATE step, so the step's expect.state assertions describe what the
+	// Update Manifest step actually wrote on the failed run. The orchestrate
+	// finalize step runs unconditionally — the no-environment aggregate is an
+	// attempt record by design (#729) — so the state commit lands even when a
+	// build failed; without this the expected-failure path returns before the
+	// success-path sync and the assertions would read the previous step's
+	// stale context. Opt-in and only consulted alongside ExpectFailure, so
+	// every existing expect_failure scenario parses and runs unchanged. The
+	// promote action's equivalent lives on PromoteStep (its own
+	// sync_state_on_failure), mirroring that knob's semantics.
+	SyncStateOnFailure bool `yaml:"sync_state_on_failure,omitempty"`
 }
 
 // HotfixPlanStep defines a hotfix_plan action: a workflow_dispatch of the hotfix
@@ -551,10 +563,13 @@ type DeployExpect struct {
 }
 
 // BuildExpect defines expected per-build state. SHA resolves commit
-// references the way DeployExpect's does; ArtifactID is matched exactly.
+// references the way DeployExpect's does; SuccessfulSHA resolves the same
+// way (so a scenario can write the alias — commit2 — for the marker), and
+// ArtifactID is matched exactly (the id is data, never a reference).
 type BuildExpect struct {
-	SHA        string `yaml:"sha,omitempty"`
-	ArtifactID string `yaml:"artifact_id,omitempty"`
+	SHA           string `yaml:"sha,omitempty"`
+	SuccessfulSHA string `yaml:"successful_sha,omitempty"`
+	ArtifactID    string `yaml:"artifact_id,omitempty"`
 }
 
 // ReleaseExpectStep defines expected release state
