@@ -574,3 +574,144 @@ func TestPreflightCommand_NoPromotionNeeded(t *testing.T) {
 	require.Error(t, err, "preflight should fail when all environments are up to date")
 	require.Contains(t, err.Error(), "up to date")
 }
+
+// disabledHandshakeManifest writes a manifest whose release management is
+// disabled (release_build.disabled: true) with a populated three-env ladder,
+// so a default-mode preflight has a real plan once the handshake is
+// acknowledged.
+func disabledHandshakeManifest(t *testing.T) string {
+	t.Helper()
+	configPath := filepath.Join(t.TempDir(), "manifest.yaml")
+	manifestContent := `ci:
+  config:
+    trunk_branch: main
+    environments:
+      - dev
+      - test
+      - prod
+    cli_version: v1.2.3
+    release_build:
+      disabled: true
+    builds:
+      - name: app
+        workflow: .github/workflows/build-app.yaml
+        triggers:
+          - src/**
+    deploys:
+      - name: app
+        workflow: .github/workflows/deploy-app.yaml
+        triggers:
+          - src/**
+  state:
+    dev:
+      sha: 1010
+      version: v1.0.0-rc.2
+    test:
+      sha: 1111
+      version: v1.0.0-rc.1
+    prod:
+      sha: 1212
+      version: v1.0.0-rc.0
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(manifestContent), 0644))
+	return configPath
+}
+
+// TestPreflightCommand_DisabledManifestRequiresDeployOnlyHandshake proves the
+// upgrade-matrix contract for release_build.disabled manifests: a preflight
+// that does not acknowledge --require-deploy-only-v1 is refused before any
+// planning, so an old generated workflow (which never passes the flag) running
+// a new binary fails at the preflight step, before any deploy callback runs.
+// The acknowledged invocation plans normally.
+func TestPreflightCommand_DisabledManifestRequiresDeployOnlyHandshake(t *testing.T) {
+	run := func(extra ...string) error {
+		configPath := disabledHandshakeManifest(t)
+		cmd := NewCommand()
+		args := append([]string{"preflight", "--mode", "default", "--config", configPath}, extra...)
+		cmd.SetArgs(args)
+		return cmd.Execute()
+	}
+
+	err := run()
+	require.Error(t, err, "a disabled manifest must not plan a promotion without the handshake")
+	require.Contains(t, err.Error(), "--require-deploy-only-v1")
+	require.Contains(t, err.Error(), "release_build.disabled")
+
+	// The acknowledged invocation gets past the gate and plans the real
+	// neighbors: the deploy-only handshake succeeds on a populated ladder.
+	require.NoError(t, run("--require-deploy-only-v1"))
+}
+
+// TestPreflightCommand_ComponentDisabledRequiresHandshake proves the refusal
+// follows the component's resolved release_build, not the root block: a
+// component with release_build.disabled: true needs the handshake even when
+// the root leaves release management enabled, and a component on an
+// otherwise-enabled root keeps the plain path.
+func TestPreflightCommand_ComponentDisabledRequiresHandshake(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "manifest.yaml")
+	manifestContent := `ci:
+  config:
+    trunk_branch: main
+    environments:
+      - dev
+      - test
+      - prod
+    cli_version: v1.2.3
+    builds:
+      - name: app
+        workflow: .github/workflows/build-app.yaml
+        triggers:
+          - services/**
+    deploys:
+      - name: app
+        workflow: .github/workflows/deploy-app.yaml
+        triggers:
+          - services/**
+    components:
+      app:
+        path: services/app
+        tag_grammar:
+          prefix: app-
+      chart:
+        path: services/chart
+        tag_grammar:
+          prefix: chart-
+        release_build:
+          disabled: true
+  state:
+    components:
+      app:
+        dev:
+          sha: "3010"
+          version: app-v1.0.0-rc.2
+        test: {}
+        prod: {}
+      chart:
+        dev:
+          sha: "1010"
+          version: chart-v1.0.0-rc.2
+        test:
+          sha: "1111"
+          version: chart-v1.0.0-rc.1
+        prod:
+          sha: "1212"
+          version: chart-v1.0.0-rc.0
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(manifestContent), 0644))
+
+	run := func(component string, extra ...string) error {
+		cmd := NewCommand()
+		args := append([]string{"preflight", "--mode", "default", "--config", configPath, "--component", component}, extra...)
+		cmd.SetArgs(args)
+		return cmd.Execute()
+	}
+
+	// The chart component disables release management: the handshake is
+	// required even though the root block does not disable it.
+	err := run("chart")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--require-deploy-only-v1")
+
+	// The app component keeps release management: no handshake is required.
+	require.NoError(t, run("app"))
+}

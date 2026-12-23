@@ -1278,11 +1278,18 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 			// it bypasses the no-op promotion guard.
 			inputs["force"] = "true"
 		}
-		if promote.RollbackOnFailure {
+		if promote.RollbackOnFailure != nil {
 			// Workflow input is named "rollback_on_failure"; preflight surfaces it
 			// to the rollback-<name> jobs, which re-deploy each successful deploy at
-			// the target env's previously deployed SHA when any deploy fails.
-			inputs["rollback_on_failure"] = "true"
+			// the target env's previously deployed SHA when any deploy fails. An
+			// explicit false is sent verbatim: a promotion over virgin destinations
+			// must ask for rollback-off (there is no pre-operation revision to
+			// restore) instead of tripping preflight's rollback-required refusal.
+			if *promote.RollbackOnFailure {
+				inputs["rollback_on_failure"] = "true"
+			} else {
+				inputs["rollback_on_failure"] = "false"
+			}
 		}
 		if promote.AllowBreaking {
 			// Workflow input is named allow_breaking_changes (see internal/generate

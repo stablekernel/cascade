@@ -1,9 +1,13 @@
 package promote
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/stablekernel/cascade/internal/changelog"
@@ -69,22 +73,37 @@ type PreflightResult struct {
 	// example a forced override of the diverged-env patch-containment guard.
 	Warnings []string `json:"warnings,omitempty"`
 
+	// Deploy-only handshake (release_build.disabled preflights that accepted
+	// --require-deploy-only-v1 only). DeployOnlyV1 reports the handshake
+	// completed; PlanDigest binds the finalize to this exact plan; CLIsha256
+	// identifies the cascade binary that computed it, so a finalize that
+	// reinstalled a different artifact refuses before any state write.
+	// PairRollbackSHAs maps deploy name → environment → the pre-promotion SHA
+	// a rollback of that (deploy, env) pair must restore, preferring the
+	// deploy's own recorded state over the env-level pointer.
+	DeployOnlyV1     bool                         `json:"deploy_only_v1,omitempty"`
+	PlanDigest       string                       `json:"plan_digest,omitempty"`
+	CLIsha256        string                       `json:"cli_sha256,omitempty"`
+	PairRollbackSHAs map[string]map[string]string `json:"pair_rollback_shas,omitempty"`
+
 	// Full promotion result for downstream use
 	PromotionResult *PromotionResult `json:"promotion_result"`
 }
 
 // Preflighter handles preflight validation and planning
 type Preflighter struct {
-	cicdFile          *config.CICDFile
-	mode              PromotionMode
-	target            string // For cascade mode (e.g., "dev-to-prod")
-	force             bool   // For default mode
-	baseDir           string
-	deployChecks      map[string]bool // deploy name -> include in run
-	deploysFilter     []string        // Specific deploys to include (empty = all)
-	rollbackOnFailure bool            // Revert successful deploys if any fails
-	allowDowngrade    bool            // Permit promoting an older version onto an env
-	ancestor          AncestorFunc    // git-ancestry checker for divergence guards
+	cicdFile            *config.CICDFile
+	mode                PromotionMode
+	target              string // For cascade mode (e.g., "dev-to-prod")
+	force               bool   // For default mode
+	baseDir             string
+	deployChecks        map[string]bool        // deploy name -> include in run
+	deploysFilter       []string               // Specific deploys to include (empty = all)
+	rollbackOnFailure   bool                   // Revert successful deploys if any fails
+	allowDowngrade      bool                   // Permit promoting an older version onto an env
+	ancestor            AncestorFunc           // git-ancestry checker for divergence guards
+	executableHash      func() (string, error) // deploy-only handshake binary identity
+	requireDeployOnlyV1 bool                   // opt-in deploy-only handshake
 }
 
 // PreflighterOptions configures the Preflighter
@@ -97,6 +116,13 @@ type PreflighterOptions struct {
 	DeploysFilter     []string // Specific deploys to include (empty = all)
 	RollbackOnFailure bool     // Revert successful deploys if any fails
 	AllowDowngrade    bool     // Permit promoting an older version onto an env
+	// RequireDeployOnlyV1 opts into the deploy-only handshake: the preflight
+	// verifies release management is disabled for the resolved config, tags
+	// the plan with a digest and its own binary identity, and annotates every
+	// promotion with its per-hop expected deploys and rollback revision. The
+	// generated disabled-mode preflight always passes it; an enabled config
+	// refuses the flag.
+	RequireDeployOnlyV1 bool
 }
 
 // NewPreflighter creates a new Preflighter instance. Optional behavior (such as
@@ -109,16 +135,18 @@ func NewPreflighter(opts PreflighterOptions, options ...Option) *Preflighter {
 	}
 	gc := newGuardConfig(options...)
 	return &Preflighter{
-		cicdFile:          opts.Config,
-		mode:              opts.Mode,
-		target:            opts.Target,
-		force:             opts.Force,
-		baseDir:           baseDir,
-		deployChecks:      make(map[string]bool),
-		deploysFilter:     opts.DeploysFilter,
-		rollbackOnFailure: opts.RollbackOnFailure,
-		allowDowngrade:    opts.AllowDowngrade,
-		ancestor:          gc.ancestor,
+		cicdFile:            opts.Config,
+		mode:                opts.Mode,
+		target:              opts.Target,
+		force:               opts.Force,
+		baseDir:             baseDir,
+		deployChecks:        make(map[string]bool),
+		deploysFilter:       opts.DeploysFilter,
+		rollbackOnFailure:   opts.RollbackOnFailure,
+		allowDowngrade:      opts.AllowDowngrade,
+		ancestor:            gc.ancestor,
+		executableHash:      gc.executableHash,
+		requireDeployOnlyV1: opts.RequireDeployOnlyV1,
 	}
 }
 
@@ -156,6 +184,25 @@ func (p *Preflighter) Run() (*PreflightResult, error) {
 		PromotionResult:   promoResult,
 		IsCascade:         promoResult.IsCascade,
 		ReleaseAction:     promoResult.ReleaseAction,
+	}
+
+	// Deploy-only handshake (release_build.disabled preflights that accepted
+	// --require-deploy-only-v1). Three jobs:
+	//
+	//  1. Prove the resolved config really disables release management and
+	//     that the computed plan carries no release bookkeeping, so the flag
+	//     can never be used to bless an enabled promotion.
+	//  2. Bind the plan: every promotion is annotated with the deploys
+	//     preflight planned for that hop and the pre-promotion revision a
+	//     rollback of the hop must restore, and the whole plan gets a digest
+	//     the finalize is required to match.
+	//  3. Identify the binary: the running cascade's sha256, so a finalize
+	//     that reinstalled a different artifact refuses before any state
+	//     write.
+	if p.requireDeployOnlyV1 {
+		if err := p.applyDeployOnlyHandshake(promoResult, result); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. Extract source/target from promotion result
@@ -233,8 +280,21 @@ func (p *Preflighter) Run() (*PreflightResult, error) {
 	//   - target_env == "release" (default-mode advance to publish marker), or
 	//   - target_env == prodEnv with ReleaseAction == "publish" (cascade
 	//     atomically through the publish boundary into prod).
-	result.IsFinalEnv = result.TargetEnv == "release" ||
-		(result.TargetEnv == prodEnv && result.ReleaseAction == "publish")
+	// With release management disabled there is no publish action, so the
+	// final-env flag decouples from the release action and reads as the
+	// role-aware release environment (config.ReleaseEnvironment: a declared
+	// role: release entry wins, else the positional last). Roles move that
+	// marker, so a disabled manifest with roles is NOT purely positional —
+	// the flag still reads the role-aware environment; what disappears is
+	// only the publish action it used to gate. The generated workflow emits
+	// no release steps in that mode, so the flag has no release-management
+	// consumer there.
+	if releaseManagementEnabled(p.cicdFile) {
+		result.IsFinalEnv = result.TargetEnv == "release" ||
+			(result.TargetEnv == prodEnv && result.ReleaseAction == "publish")
+	} else {
+		result.IsFinalEnv = result.TargetEnv == prodEnv
+	}
 
 	// 5. Detect which deploys need to run. The release marker advance is a
 	// metadata step (no deploy jobs), so emit no deploys when target is "release".
@@ -651,6 +711,192 @@ func containsBreakingCommit(commits []git.Commit) bool {
 // stringSliceContains checks if a string is in a slice
 func stringSliceContains(slice []string, item string) bool {
 	return slices.Contains(slice, item)
+}
+
+// applyDeployOnlyHandshake validates and annotates a promotion plan for the
+// deploy-only handshake (release_build.disabled preflights that accepted
+// --require-deploy-only-v1). It fails the preflight when the resolved config
+// still enables release management, when the plan carries any release
+// bookkeeping, or when the binary identity cannot be resolved, and on success
+// annotates every promotion with its per-hop expected deploys and rollback
+// revision, sets the plan digest, and records the running binary's sha256.
+func (p *Preflighter) applyDeployOnlyHandshake(promoResult *PromotionResult, result *PreflightResult) error {
+	if err := validateDeployOnlyRuntimeShape(p.cicdFile.Config, promoResult); err != nil {
+		return err
+	}
+	if releaseManagementEnabled(p.cicdFile) {
+		return fmt.Errorf("--require-deploy-only-v1 requires release_build.disabled: true on the resolved config; this manifest still enables release management")
+	}
+	if promoResult.ReleaseAction != "" || promoResult.ReleaseData != nil {
+		return fmt.Errorf("--require-deploy-only-v1: computed plan carries release_action %q; release management must be disabled for the deploy-only handshake", promoResult.ReleaseAction)
+	}
+	for _, promo := range promoResult.Promotions {
+		if promo.Environment == "release" || promo.SourceEnv == "release" || promo.Environment == "prerelease" || promo.SourceEnv == "prerelease" {
+			return fmt.Errorf("--require-deploy-only-v1: computed plan touches the %q release marker; release management must be disabled for the deploy-only handshake", promo.Environment)
+		}
+	}
+
+	// Annotate each hop from the pre-operation snapshot. Promote ran dry-run,
+	// so p.cicdFile.State still holds the pre-promotion state: detect per hop
+	// with the hop's own source SHA and target env (the same trigger sets and
+	// filters the plan-wide detection applies), and resolve the rollback
+	// revision per (deploy, env) preferring the deploy's own recorded state.
+	// Every planned pair is snapshotted into the result's explicit Pairs
+	// envelope before any mutation: an entirely filtered plan carries a
+	// pointer to an empty slice, never a null or absent field, so the
+	// finalize can tell "planned nothing" from "plan not computed" without
+	// inferring protocol membership from list presence.
+	result.PairRollbackSHAs = make(map[string]map[string]string)
+	pairs := make([]DeployPairPlan, 0)
+	for i := range promoResult.Promotions {
+		promo := &promoResult.Promotions[i]
+		local, external := p.detectDeployChanges(promo.SHA, promo.Environment)
+		promo.ExpectedDeploys = append(append([]string{}, local...), external...)
+		sort.Strings(promo.ExpectedDeploys)
+		prior := p.priorRevision(promo.Environment)
+		promo.RollbackSHA = prior.envSHA
+		promo.RollbackVersion = prior.envVersion
+		for _, name := range promo.ExpectedDeploys {
+			if result.PairRollbackSHAs[name] == nil {
+				result.PairRollbackSHAs[name] = make(map[string]string)
+			}
+			result.PairRollbackSHAs[name][promo.Environment] = prior.deploySHAs[name]
+			priorVersion := ""
+			if row := p.cicdFile.State[promo.Environment].Deploys[name]; row != nil {
+				priorVersion = row.Version
+			}
+			pairs = append(pairs, DeployPairPlan{
+				Environment:  promo.Environment,
+				Deploy:       name,
+				SHA:          promo.SHA,
+				Version:      promo.Version,
+				RollbackSHA:  prior.deploySHAs[name],
+				PriorVersion: priorVersion,
+			})
+		}
+	}
+	// Rollback-required selections without proven prior revisions: a planned
+	// pair with no pre-operation revision cannot be compensated, so a
+	// rollback-on-failure request over a virgin target is refused with the
+	// explicit opt-out instead of silently skipping that rollback.
+	if err := refuseRollbackRequiredVirginPair(pairs, p.rollbackOnFailure); err != nil {
+		return err
+	}
+	promoResult.Protocol = DeployOnlyProtocolV1
+	promoResult.Pairs = &pairs
+	digest, err := planDigest(promoResult, p.cicdFile.Config)
+	if err != nil {
+		return err
+	}
+	promoResult.PlanDigest = digest
+	result.DeployOnlyV1 = true
+	result.PlanDigest = digest
+	sha, err := p.executableHash()
+	if err != nil {
+		return fmt.Errorf("--require-deploy-only-v1: %w", err)
+	}
+	if sha == "" {
+		return fmt.Errorf("--require-deploy-only-v1: the running binary's sha256 resolved to an empty value; the handshake requires a nonempty executable identity")
+	}
+	result.CLIsha256 = sha
+	return nil
+}
+
+// priorRevision resolves the pre-promotion revisions of one environment from
+// the pre-operation state: the env-level pointer and, per deploy, the deploy's
+// own recorded SHA falling back to the env pointer (the same precedence
+// detectDeployChanges uses as its comparison base, so the rollback target and
+// the trigger comparison agree).
+type priorRevisions struct {
+	envSHA     string
+	envVersion string
+	deploySHAs map[string]string
+}
+
+func (p *Preflighter) priorRevision(env string) priorRevisions {
+	prior := priorRevisions{deploySHAs: make(map[string]string)}
+	state := p.cicdFile.State[env]
+	if state == nil {
+		return prior
+	}
+	prior.envSHA = state.SHA
+	prior.envVersion = state.Version
+	for _, ext := range p.cicdFile.Config.External {
+		for _, d := range ext.Deploys {
+			if es := state.External[d.Name]; es != nil {
+				prior.deploySHAs[d.Name] = es.SHA
+			}
+		}
+	}
+	for _, d := range p.cicdFile.Config.Deploys {
+		if ds := state.Deploys[d.Name]; ds != nil && ds.SHA != "" {
+			prior.deploySHAs[d.Name] = ds.SHA
+			continue
+		}
+		if prior.deploySHAs[d.Name] == "" {
+			prior.deploySHAs[d.Name] = state.SHA
+		}
+	}
+	return prior
+}
+
+// planDigest hashes the canonical JSON of a promotion plan. It is the
+// deploy-only handshake's binding between the preflight that computed a plan
+// and the finalize that applies it.
+// deployOnlyPlanBinding is the canonical data the deploy-only handshake's
+// digest binds: the protocol version, the manifest scope, the promotion mode
+// and target, the resolved environment ladder, the ordered per-hop plan with
+// its annotations, and the explicit pair envelope. The preflight computes it
+// from the plan it just built; the finalize reconstructs the same struct from
+// the promotion result it received and its own resolved config, so the digest
+// matches only when both sides saw the same plan AND the same resolved ladder
+// and scope — a manifest that changed between the two steps fails the digest
+// before any state write. The digest binds data, not authorship; snapshot
+// freshness is checked separately against the live manifest.
+type deployOnlyPlanBinding struct {
+	Protocol string            `json:"protocol"`
+	Scope    string            `json:"scope"`
+	Mode     PromotionMode     `json:"mode"`
+	Target   string            `json:"target,omitempty"`
+	Ladder   []string          `json:"ladder"`
+	Plan     []EnvPromotion    `json:"plan"`
+	Pairs    *[]DeployPairPlan `json:"pairs"`
+}
+
+// deployOnlyScope identifies the manifest scope the plan was computed for:
+// the manifest key the state write targets. Both the preflight and the
+// finalize resolve it from the same manifest file, so a finalize pointed at a
+// different manifest key refuses the plan.
+func deployOnlyScope(cfg *config.TrunkConfig) string {
+	if cfg != nil && cfg.ManifestKey != "" {
+		return cfg.ManifestKey
+	}
+	return config.DefaultManifestKey
+}
+
+// planDigest hashes the canonical JSON of the deploy-only plan binding. It is
+// the deploy-only handshake's binding between the preflight that computed a
+// plan and the finalize that applies it: both sides marshal the same struct
+// (protocol, scope, mode, target, resolved ladder, ordered plan, explicit
+// pair envelope) so the digests agree only when every bound value agrees.
+func planDigest(result *PromotionResult, cfg *config.TrunkConfig) (string, error) {
+	binding := deployOnlyPlanBinding{
+		Protocol: result.Protocol,
+		Scope:    deployOnlyScope(cfg),
+		Mode:     result.Mode,
+		Target:   result.Target,
+		Plan:     result.Promotions,
+		Pairs:    result.Pairs,
+	}
+	if cfg != nil {
+		binding.Ladder = cfg.PromotionLadderNames()
+	}
+	data, err := json.Marshal(binding)
+	if err != nil {
+		return "", fmt.Errorf("failed to serialize the promotion plan for its digest: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // firstNonEmptyArtifactID picks a single deterministic artifact identifier from

@@ -17,6 +17,38 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **promote:** `release_build.disabled: true` now actually turns off release
+  management during promotion. The generated promote workflow for a disabled
+  component emitted the full release flow — changelog, release object
+  create/update/prerelease/publish, release-build dispatch, publish callback —
+  byte-identical to an enabled one, and the promotion runtime planned a virtual
+  publish at the prerelease-to-prod boundary, stripped the RC suffix, and could
+  deploy a stale release marker to prod. A disabled component now promotes over
+  its real environment ladder: every version carries through unchanged, no
+  release step is generated, no release record is written, and a promotion
+  result still carrying release bookkeeping is refused before any state
+  mutation. Deploys, state recording, rollback and every non-release surface
+  are unaffected; enabled (default) output is byte-identical.
+- **promote:** A `release_build.disabled` component's promotion now plans and
+  executes every hop of a multi-environment promotion at its own revision:
+  each hop's deploy receives that hop's source revision, each hop's rollback
+  restores that hop's pre-promotion revision, and recorded state reflects
+  what each environment actually runs instead of broadcasting one hop's
+  success across the plan. Disabled preflight and finalize calls carry a
+  `--require-deploy-only-v1` handshake — the preflight proves the config
+  disables release management and binds the plan with a digest and binary
+  identity the finalize re-verifies before any state write — and both
+  commands refuse a disabled manifest that does not acknowledge it. The
+  mixed-version matrix: an old workflow plus old binary is unmodified and
+  can still publish release records for a disabled component, so upgrade
+  promptly; a regenerated workflow plus an old binary fails the preflight
+  step on the unknown flag, before any deploy; an old workflow plus a new
+  binary is refused at the promote commands, before any deploy or state
+  write. Upgrade the `cli_version` pin and regenerate the workflows as one
+  unit; do not run a mixed set against a disabled component.
+
 ### Added
 
 - **lint:** `cascade lint --check-callees` fetches every cross-repo callback

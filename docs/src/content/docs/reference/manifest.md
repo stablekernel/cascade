@@ -635,7 +635,7 @@ ci:
 
 | Field | Status | Type | Default | Description |
 |-------|--------|------|---------|-------------|
-| `disabled` | emitted | bool | false | Disable cascade release management. |
+| `disabled` | emitted | bool | false | Disable cascade release management for this component: the generated promote workflow emits no release step (changelog, release objects, RC-tag stripping, release-build dispatch, publish callback), promotion advances the real environment ladder with the source version carried through unchanged, and no release record is written. Deploys, state, rollback and every non-release surface are unaffected. The disabled promotion runs under the deploy-only handshake: the generated preflight and finalize pass `--require-deploy-only-v1`, and both commands refuse a disabled manifest that omits it — so an old generated workflow running a new binary is refused before any deploy or state write, and a regenerated workflow plus an old binary fails the preflight step on the unknown flag. Upgrade the `cli_version` pin and regenerate the workflows as one unit. |
 | `tag` | emitted | string | - | `callback.output` reference for an external release tool. |
 | `workflow` | emitted | string | - | Release workflow dispatched against a release tag to build and attach binaries. |
 | `version_overrides` | reserved | object | - | Reserved pointer (`dir:`) to maintainer-committed version-intent override files. See [Versioning](/cascade/reference/versioning/). |

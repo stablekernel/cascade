@@ -16,6 +16,15 @@ var (
 	repo                string
 	runID               string
 	commitPush          bool
+	// finalizeRequireDeployOnlyV1 and friends bind the deploy-only handshake
+	// flags on the finalize command. Distinct names from the preflight
+	// command's bindings: both commands live in this package, and each flag
+	// is defined on its own cobra command, so a shared variable would couple
+	// two flag parsers that never run in the same process but do share the
+	// package.
+	finalizeRequireDeployOnlyV1 bool
+	finalizePlanDigest          string
+	finalizeExpectedCLIsha      string
 )
 
 // newFinalizeCommand creates the 'promote finalize' subcommand.
@@ -41,6 +50,9 @@ With --gha-output, can write additional outputs to $GITHUB_OUTPUT.`,
 	cmd.Flags().StringVar(&repo, "repo", "", "GitHub repository (owner/name) for job query")
 	cmd.Flags().StringVar(&runID, "run-id", "", "GitHub Actions run ID for job query")
 	cmd.Flags().BoolVar(&commitPush, "commit-push", false, "Commit and push state changes")
+	cmd.Flags().BoolVar(&finalizeRequireDeployOnlyV1, "require-deploy-only-v1", false, "Require the deploy-only handshake (release_build.disabled manifests): verifies the finalize is bound to the preflight's exact plan and binary before any state write")
+	cmd.Flags().StringVar(&finalizePlanDigest, "plan-digest", "", "The preflight step's plan_digest output (required with --require-deploy-only-v1)")
+	cmd.Flags().StringVar(&finalizeExpectedCLIsha, "expected-cli-sha256", "", "The preflight step's cli_sha256 output; the finalize refuses a binary identity mismatch before any state write")
 
 	// Mark required flag (error is handled by cobra during Execute())
 	_ = cmd.MarkFlagRequired("promotion-result")
@@ -81,6 +93,23 @@ func runFinalize() error {
 	if err != nil {
 		return err
 	}
+	if err := fin.requireDeployOnlyHandshake(finalizeRequireDeployOnlyV1); err != nil {
+		return err
+	}
+
+	// Wire the deploy-only handshake when the caller acknowledged it. The
+	// verification itself runs inside Finalizer.Run, before any mutation —
+	// and also before the dry-run early return below, so a dry run validates
+	// the plan it previews rather than bypassing the handshake.
+	if finalizeRequireDeployOnlyV1 {
+		if finalizePlanDigest == "" {
+			return fmt.Errorf("--require-deploy-only-v1 requires --plan-digest (the preflight step's plan_digest output)")
+		}
+		if finalizeExpectedCLIsha == "" {
+			return fmt.Errorf("--require-deploy-only-v1 requires --expected-cli-sha256 (the preflight step's cli_sha256 output); an acknowledged finalization must name the verified binary it runs")
+		}
+		fin.EnableDeployOnlyV1(finalizePlanDigest, finalizeExpectedCLIsha)
+	}
 
 	// Set actor if provided
 	if actor != "" {
@@ -98,15 +127,52 @@ func runFinalize() error {
 	// Fallback path: shell out to `gh api repos/.../actions/runs/.../jobs`
 	// when env vars aren't provided and a repo+runID pair is. Preserves
 	// behavior on workflows generated before the env-var path existed.
+	//
+	// Deploy-only plans (release_build.disabled multi-hop promotions) take the
+	// per-pair path instead: one DEPLOY_RESULT_<DEPLOY>__<ENV> variable per
+	// planned hop, read and validated against the plan inside the finalizer.
+	deployOnly := promotionResultIsDeployOnly(&promotionResult)
 	var deployNames []string
-	if fin.cicdFile.Config != nil {
+	if !deployOnly && fin.cicdFile.Config != nil {
 		for _, deploy := range fin.cicdFile.Config.Deploys {
 			deployNames = append(deployNames, deploy.Name)
 		}
 	}
 
 	deployResults := make(map[string]string)
-	if len(deployNames) > 0 {
+	if deployOnly {
+		// Read the per-pair conclusions the generated disabled finalize sets:
+		// one DEPLOY_RESULT_<DEPLOY>__<ENV> per planned hop, plus the
+		// compensation outcome ROLLBACK_RESULT_<DEPLOY>__<ENV> where a
+		// rollback job ran. Exact-match validation against the plan happens
+		// inside Finalizer.Run before any state write. The canonical pair
+		// envelope is the source of truth; the per-hop expected-deploy lists
+		// are the same pairs in list form, iterated for older callers.
+		if promotionResult.Pairs != nil {
+			for _, pair := range *promotionResult.Pairs {
+				if v := os.Getenv(pairResultEnv("DEPLOY_RESULT_", pair.Deploy, pair.Environment)); v != "" {
+					fin.SetPairResult(pair.Environment, pair.Deploy, v)
+				}
+				if v := os.Getenv(pairResultEnv("ROLLBACK_RESULT_", pair.Deploy, pair.Environment)); v != "" {
+					fin.SetRollbackResult(pair.Environment, pair.Deploy, v)
+				}
+			}
+		} else {
+			for _, promo := range promotionResult.Promotions {
+				for _, deploy := range promo.ExpectedDeploys {
+					if v := os.Getenv(pairResultEnv("DEPLOY_RESULT_", deploy, promo.Environment)); v != "" {
+						fin.SetPairResult(promo.Environment, deploy, v)
+					}
+					if v := os.Getenv(pairResultEnv("ROLLBACK_RESULT_", deploy, promo.Environment)); v != "" {
+						fin.SetRollbackResult(promo.Environment, deploy, v)
+					}
+				}
+			}
+		}
+		if !dryRun && jsonOutput {
+			fmt.Println("Deploy-only plan: reading per-pair results from the environment")
+		}
+	} else if len(deployNames) > 0 {
 		envResults := readDeployResultsFromEnv(deployNames)
 		switch {
 		case len(envResults) > 0:
@@ -149,6 +215,17 @@ func runFinalize() error {
 	// rather than the triggering SHA.
 	if autoSHA := os.Getenv("AUTO_COMMITS_HEAD_SHA"); autoSHA != "" {
 		fin.SetHeadSHA(autoSHA)
+	}
+
+	// A deploy-only plan is validated even on a dry run: the handshake, pair
+	// parity and snapshot freshness checks run before this early return, so a
+	// dry run previews the plan it actually received and refuses a stale,
+	// forged or mismatched one instead of waving it through. Enabled legacy
+	// plans keep their historical dry-run behavior.
+	if deployOnly || finalizeRequireDeployOnlyV1 {
+		if err := fin.ValidateDeployOnly(); err != nil {
+			return err
+		}
 	}
 
 	// Run finalization. The mutation gate reads globals.DryRun(), the canonical
@@ -271,4 +348,24 @@ func readDeployResultsFromEnv(deployNames []string) map[string]string {
 		}
 	}
 	return results
+}
+
+// promotionResultIsDeployOnly reports whether a parsed promotion result
+// carries the explicit deploy-only wire protocol. Protocol membership is
+// never inferred from whether per-hop deploy lists happen to be present: a
+// legacy scalar plan (old preflight, hand-built result) is not a deploy-only
+// plan and takes the legacy single-target path, where the finalizer's
+// protocol validation refuses it when the handshake was acknowledged.
+func promotionResultIsDeployOnly(result *PromotionResult) bool {
+	return result != nil && result.Protocol == DeployOnlyProtocolV1
+}
+
+// pairResultEnv builds the per-pair result environment variable name:
+// <prefix><DEPLOY>__<ENV>, hyphens folded to underscores. The double
+// underscore separates the deploy and environment segments, which are both
+// operator-named and would otherwise be ambiguous under a single separator.
+func pairResultEnv(prefix, deploy, env string) string {
+	key := strings.ToUpper(strings.ReplaceAll(deploy, "-", "_")) + "__" +
+		strings.ToUpper(strings.ReplaceAll(env, "-", "_"))
+	return prefix + key
 }

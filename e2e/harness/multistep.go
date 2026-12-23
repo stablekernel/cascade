@@ -297,11 +297,15 @@ type PromoteStep struct {
 	// bypassing the no-op promotion guard. Only meaningful for multi-env
 	// (default mode) promotions; single-env Release promotions ignore it.
 	Force bool `yaml:"force,omitempty"`
-	// RollbackOnFailure sets the promote workflow's "rollback_on_failure"
-	// dispatch input to "true", enabling the atomic rollback path: when a deploy
-	// fails, every deploy that already succeeded is rolled back to the SHA
-	// previously deployed in the target env (preflight's rollback_sha).
-	RollbackOnFailure bool `yaml:"rollback_on_failure,omitempty"`
+	// RollbackOnFailure explicitly sets the promote workflow's
+	// "rollback_on_failure" dispatch input. Nil sends nothing, so the
+	// workflow input's own default (true) applies — every scenario written
+	// before explicit false was needed keeps its exact behavior. An explicit
+	// false opts a promotion over virgin destinations out of the
+	// rollback-required refusal: a first deployment has no recorded
+	// pre-operation revision to restore, so the scenario must ask for
+	// rollback-off rather than have preflight refuse it.
+	RollbackOnFailure *bool `yaml:"rollback_on_failure,omitempty"`
 	// SyncStateOnFailure re-reads state from Gitea after an ExpectFailure promote
 	// so a step can assert what finalize actually wrote on a failed run. The
 	// finalize job runs under always(), so it commits state even when a deploy

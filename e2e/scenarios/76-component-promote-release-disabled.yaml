@@ -1,0 +1,285 @@
+name: "Per-Component Release-Management Suppression"
+description: |
+  Proves release_build.disabled: true turns off release MANAGEMENT for that
+  component while promotion keeps working over the real environment ladder
+  (guides/adopt.md: "disable and keep goreleaser standalone").
+
+  The manifest declares two components sharing one dev-to-prod ladder: app at
+  the default (release management enabled) and chart with release_build
+  overridden to disabled. Generation fans the promote lane out to one
+  promote-<name>.yaml per component, so the emitted text is assertable
+  per component: chart's promote workflow carries no release step (no
+  changelog, no release object create/update/prerelease/publish, no publish
+  callback), while app's carries the full release flow.
+
+  At runtime, chart's promotion must advance chart's real prod state (its RC
+  version carries through unchanged — stripping an RC suffix is itself a
+  release-management action) without creating any release record:
+  ci.latest_release stays absent after chart's cycle and chart's prod leaf
+  lands on its own chart-0.1.0-rc.0 line. app's cycle then publishes normally
+  (app-0.1.0 on the release record) and chart's prod leaf survives untouched.
+
+  The deploy receipt is the per-hop runtime proof: chart's deploy callback
+  probes the promoted revision's chart values over the per-scenario gitea
+  alias and logs the replicas value it actually received, so each hop's
+  assertion pins the revision that hop really deployed. The prod hop's line
+  (replicas=1 = test's prior revision, never dev's new one) is the crosswire
+  discriminator: a graph that pointed prod's deploy at another hop's plan
+  output would log replicas=2 while the recorded state could still look
+  per-hop. State assertions alone cannot catch that; the receipt can.
+
+  Compensation is NOT asserted at runtime here: under act v0.2.99 a failed
+  reusable-workflow job skips every later stage of the plan, so a rollback
+  job after a failed deploy never runs in this harness (the same limitation
+  promote-rollback-runtime.yaml documents). The promotion promotions here
+  dispatch with rollback_on_failure explicitly false — every destination is
+  a first deployment with no recorded pre-operation revision — and the
+  rollback/compensation decision classes are proven locally against the
+  emitted barrier reducer and rollback gating in
+  internal/generate/promote_deploy_only_graph_test.go and the live fleet.
+
+config:
+  trunk_branch: main
+  environments: [dev, test, prod]
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["services/**"]
+    - name: assets
+      workflow: build-assets.yaml
+      triggers: ["assets/**"]
+  deploys:
+    - name: app
+      workflow: deploy.yaml
+      triggers: ["services/**"]
+    - name: assets
+      workflow: deploy-assets.yaml
+      triggers: ["assets/**"]
+  components:
+    app:
+      path: services/app
+      tag_grammar:
+        prefix: app-
+    chart:
+      path: services/chart
+      tag_grammar:
+        prefix: chart-
+      release_build:
+        disabled: true
+      deploys:
+        - name: chart
+          workflow: .github/workflows/deploy-chart.yaml
+          triggers: ["services/chart/**"]
+
+steps:
+  - name: "Seed both component sources and the receipt callback"
+    action: commit
+    commit:
+      message: "feat: seed component sources"
+      files:
+        services/app/main.go: |
+          package main
+
+          func main() {}
+        services/chart/values.yaml: |
+          replicas: 1
+        assets/data.txt: |
+          seed
+        .github/workflows/deploy-chart.yaml: |
+          name: Deploy Chart
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                image_tag:
+                  required: false
+                  type: string
+                image_digest:
+                  required: false
+                  type: string
+                dry_run:
+                  required: false
+                  type: boolean
+          jobs:
+            chartdeploy:
+              runs-on: ubuntu-latest
+              steps:
+                - name: Log the deploy receipt
+                  env:
+                    DEPLOY_ENV: ${{ inputs.environment }}
+                    DEPLOY_SHA: ${{ inputs.sha }}
+                  run: |
+                    set -eu
+                    # No actions/checkout in a reusable callback: act resolves
+                    # a callback's actions/checkout by cloning it from the
+                    # per-scenario gitea, which rejects the unauthenticated
+                    # clone. Probe the promoted revision's chart values straight
+                    # from the per-scenario gitea alias instead, which needs no
+                    # auth, and log the receipt the assertions check: the
+                    # replicas value at the exact SHA this deploy received
+                    # proves each hop ran its own revision, not a neighbor's.
+                    git clone --quiet --no-checkout "http://gitea:3000/${GITHUB_REPOSITORY}.git" /tmp/receipt
+                    git -C /tmp/receipt fetch --quiet origin "$DEPLOY_SHA"
+                    replicas=$(git -C /tmp/receipt show "$DEPLOY_SHA:services/chart/values.yaml" | grep -E '^replicas:' | awk '{print $2}')
+                    echo "chart-deploy-receipt environment=$DEPLOY_ENV replicas=$replicas"
+
+  # Confirm the multi-component generate then verify roundtrip is drift-free, so
+  # the per-component workflows executed below are the pristine generated output.
+  - name: "Regenerate the per-component set and confirm no drift"
+    action: verify
+    verify:
+      regenerate: true
+      expect_exit: 0
+
+  - name: "Generated shape: chart promotes without release management, app keeps it"
+    action: commit
+    commit:
+      message: "chore: trigger generation assertions"
+      files:
+        services/chart/values.yaml: |
+          replicas: 1
+    expect:
+      workflow_files:
+        - path: ".github/workflows/promote-chart.yaml"
+          not_contains:
+            - "- name: Publish Release"
+            - "- name: Generate Changelog"
+            - "- name: Ensure Release Exists"
+            - "- name: Create Prerelease"
+            - "- name: Update Release"
+            - "- name: Publish Artifacts"
+            - "action: publish"
+          contains:
+            - "- name: Finalize Promotion"
+            - "cascade promote finalize"
+        - path: ".github/workflows/promote-app.yaml"
+          contains:
+            - "- name: Publish Release"
+            - "- name: Generate Changelog"
+
+  # Cut both components' dev prereleases on their own version lines.
+  - name: "Orchestrate app to cut its dev prerelease"
+    action: orchestrate
+    orchestrate:
+      component: app
+
+  - name: "Orchestrate chart to cut its dev prerelease"
+    action: orchestrate
+    orchestrate:
+      component: chart
+
+  # Promote chart one default step: dev → test. With release management
+  # disabled there is no publish boundary: the version carries through with
+  # its RC suffix and no release record is written anywhere in the manifest.
+  # rollback_on_failure is explicitly false: test has no recorded pre-operation
+  # revision to restore, so the rollback-on default would trip preflight's
+  # rollback-required refusal instead of promoting.
+  - name: "Promote chart dev to test without release management"
+    action: promote
+    promote:
+      mode: default
+      component: chart
+      rollback_on_failure: false
+    expect:
+      state:
+        chart-test:
+          component: chart
+          env: test
+          version: "chart-0.1.0-rc.0"
+        release:
+          wiped: true
+      manifest:
+        not_contains:
+          - "latest_release"
+      # The deploy receipt proves the callback received test's own hop
+      # revision (the seeded values.yaml), not a broadcast or aggregate
+      # revision. A graph that crosswired the hop's sha binding would log a
+      # different replicas value here while the recorded state above could
+      # still look right.
+      expect_log: "chart-deploy-receipt environment=test replicas=1"
+
+  # Advance chart's dev revision, then promote again: the second default
+  # promotion must bind each hop to its own revision — test receives the NEW
+  # dev revision while prod receives test's PRIOR one. A plan that broadcast
+  # dev's revision to every hop would land chart-0.1.1-rc.0 on prod; the
+  # per-hop contract lands chart-0.1.0-rc.0 there. The prod hop's receipt is
+  # the runtime crosswire discriminator: a graph that pointed prod's deploy at
+  # dev's or test's plan output would log replicas=2 here — while the recorded
+  # state below could still look per-hop. Both receipt lines (test replicas=2
+  # and prod replicas=1) land in this one run's logs; the prod line is the one
+  # a crosswired binding gets wrong.
+  - name: "Advance chart on trunk"
+    action: commit
+    commit:
+      message: "feat(chart): second revision"
+      files:
+        services/chart/values.yaml: |
+          replicas: 2
+
+  - name: "Orchestrate chart to cut its next dev prerelease"
+    action: orchestrate
+    orchestrate:
+      component: chart
+
+  - name: "Promote chart again: each hop deploys its own revision"
+    action: promote
+    promote:
+      mode: default
+      component: chart
+      rollback_on_failure: false
+    expect:
+      state:
+        chart-test:
+          component: chart
+          env: test
+          version: "chart-0.1.1-rc.0"
+        chart-prod:
+          component: chart
+          env: prod
+          version: "chart-0.1.0-rc.0"
+      expect_log: "chart-deploy-receipt environment=prod replicas=1"
+
+  # Promote app from dev to prod with release management enabled: the publish
+  # boundary fires, the RC suffix is stripped for the release, and the release
+  # record lands under app's own component subtree. rollback_on_failure is
+  # explicitly false: app's test and prod destinations have no recorded
+  # pre-operation revision on this first promotion.
+  - name: "Promote app from dev to prod with release management"
+    action: promote
+    promote:
+      mode: cascade
+      target: prod
+      component: app
+      rollback_on_failure: false
+    expect:
+      state:
+        app-prod:
+          component: app
+          env: prod
+          version: "app-0.1.0"
+      manifest:
+        contains:
+          - "latest_release"
+
+  # Chart's recorded prod state must survive app's promotion untouched.
+  - name: "Assert chart's prod leaf survived app's publish cycle"
+    action: commit
+    commit:
+      message: "chore: assert sibling isolation"
+      files:
+        services/app/feature.go: |
+          package main
+
+          func feature() {}
+    expect:
+      state:
+        chart-prod:
+          component: chart
+          env: prod
+          version: "chart-0.1.0-rc.0"
+          unchanged: true

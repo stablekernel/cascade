@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,6 +36,21 @@ type Finalizer struct {
 	promotionResult *PromotionResult
 	actor           string
 	overrideSHA     string // non-empty when an auto-committing callback advanced HEAD
+
+	// Deploy-only handshake (release_build.disabled finalizations).
+	// pairResults and rollbackResults record per-(environment, deploy)
+	// conclusions: the disabled generated finalize passes one pair of env
+	// vars per planned hop instead of the single DEPLOY_RESULT_<NAME>
+	// aggregate, whose success the multi-hop plan cannot honestly broadcast
+	// to every row. requireDeployOnlyV1 acknowledges the handshake (the
+	// generated disabled finalize always sets it); expectedPlanDigest and
+	// expectedCLIsha carry the preflight step's plan digest and binary
+	// identity, both re-verified here before any mutation.
+	pairResults         map[string]map[string]string // env -> deploy -> conclusion
+	rollbackResults     map[string]map[string]string // env -> deploy -> conclusion
+	requireDeployOnlyV1 bool
+	expectedPlanDigest  string
+	expectedCLIsha      string
 
 	// component, when non-empty, names the declared component this finalization is
 	// scoped to. It is set only via WithComponent by a per-component generated
@@ -126,6 +142,71 @@ func (f *Finalizer) SetDeployResult(name, result string) {
 	f.deployResults[name] = result
 }
 
+// EnableDeployOnlyV1 acknowledges the deploy-only handshake on a finalization
+// whose promotion plan was annotated by a disabled-mode preflight that
+// accepted --require-deploy-only-v1. planDigest is the preflight step's
+// plan_digest output; cliSHA is its cli_sha256 output. Both are re-verified
+// against the promotion result and the running binary before any mutation.
+// A finalization whose plan carries per-hop annotations but no acknowledgment
+// refuses, so a legacy finalize can never half-apply a v1 plan.
+func (f *Finalizer) EnableDeployOnlyV1(planDigest, cliSHA string) {
+	f.requireDeployOnlyV1 = true
+	f.expectedPlanDigest = planDigest
+	f.expectedCLIsha = cliSHA
+}
+
+// requireDeployOnlyHandshake is the upgrade-matrix gate for a disabled
+// manifest: a finalization whose RESOLVED config disables release management
+// must acknowledge the deploy-only handshake. An unacknowledged caller is an
+// old generated workflow (or a manual dispatch that skipped the flag); the
+// refusal lands before any state work, so an unbound legacy plan can never
+// record state the per-hop graph never carried. Generated workflows always
+// acknowledge; a manual finalize on a disabled manifest passes the flag too.
+// Enabled configs are unaffected and never refuse here.
+func (f *Finalizer) requireDeployOnlyHandshake(acknowledged bool) error {
+	if acknowledged || releaseManagementEnabled(f.cicdFile) {
+		return nil
+	}
+	return fmt.Errorf("release_build.disabled finalization requires --require-deploy-only-v1: the handshake binds the finalize to the preflight's exact plan and verified binary before any state write; re-run from a regenerated workflow set, or acknowledge the handshake explicitly on a manual dispatch")
+}
+
+// SetPairResult records one (environment, deploy) pair's conclusion for a
+// deploy-only finalization: "success", "failure", "skipped" or "cancelled".
+// The disabled generated finalize passes one pair per planned hop.
+func (f *Finalizer) SetPairResult(env, deploy, result string) {
+	if f.pairResults == nil {
+		f.pairResults = make(map[string]map[string]string)
+	}
+	if f.pairResults[env] == nil {
+		f.pairResults[env] = make(map[string]string)
+	}
+	f.pairResults[env][deploy] = result
+}
+
+// SetRollbackResult records one (environment, deploy) pair's compensation
+// conclusion: whether the rollback callback for this pair ran and what it
+// concluded. "skipped" means the rollback job did not fire (the pair did not
+// succeed, or rollback_on_failure is off).
+func (f *Finalizer) SetRollbackResult(env, deploy, result string) {
+	if f.rollbackResults == nil {
+		f.rollbackResults = make(map[string]map[string]string)
+	}
+	if f.rollbackResults[env] == nil {
+		f.rollbackResults[env] = make(map[string]string)
+	}
+	f.rollbackResults[env][deploy] = result
+}
+
+// isDeployOnlyPlan reports whether the promotion result carries the explicit
+// deploy-only wire protocol. Protocol membership is never inferred from
+// whether per-hop deploy lists happen to be present: an annotated result
+// without the protocol marker is a legacy scalar plan, and a protocol result
+// without the annotation envelope is malformed. It is the switch between the
+// legacy single-target state model and the per-(env, deploy) parity model.
+func (f *Finalizer) isDeployOnlyPlan() bool {
+	return f.promotionResult != nil && f.promotionResult.Protocol == DeployOnlyProtocolV1
+}
+
 // inScopeDeployFailed reports whether any deploy this finalize is responsible
 // for terminally failed or was cancelled, returning the first such deploy's name
 // (sorted for a deterministic message) and true. The env-pointer advance is
@@ -190,8 +271,356 @@ func (f *Finalizer) SetHeadSHA(sha string) {
 // caller commits state back to trunk that durable write happens after Run.
 // Callers invoke runLifecycleCleanup once the state is durably recorded.
 func (f *Finalizer) Run() error {
-	f.updateState()
-	return f.WriteConfig()
+	// Protocol direction check first: an acknowledged finalization refuses a
+	// legacy scalar plan and an enabled/disabled disagreement outright, and
+	// an unacknowledged finalization refuses a protocol-carrying one. This
+	// runs even when the plan carries no pairs, so an empty plan is validated
+	// data rather than a missing annotation, and a legacy caller is rejected
+	// before any state work regardless of list shape.
+	if err := f.validateDeployOnlyProtocol(); err != nil {
+		return err
+	}
+	// Deploy-only handshake verification. A plan annotated by a disabled-mode
+	// preflight (--require-deploy-only-v1) must arrive with the matching
+	// acknowledgment: the plan digest and binary identity are re-checked
+	// against the promotion result and the running executable BEFORE any
+	// state mutation, so a finalize bound to a different plan or a different
+	// installed artifact refuses outright.
+	if f.isDeployOnlyPlan() {
+		if err := f.verifyDeployOnlyV1(); err != nil {
+			return err
+		}
+		// Pair parity: every planned (env, deploy) pair must report exactly
+		// one recognized conclusion before anything is recorded.
+		if err := f.validateDeployOnlyPairs(); err != nil {
+			return err
+		}
+		// Snapshot freshness: the live manifest must still match the plan's
+		// pre-operation snapshots before anything is recorded, so a stale plan
+		// cannot overwrite revisions the environments moved to after planning.
+		if err := f.verifyDeployOnlySnapshots(); err != nil {
+			return err
+		}
+	}
+	// Reject a stale release payload before any mutation: a promotion result
+	// carrying release bookkeeping (a release action, release data, or a
+	// release/prerelease marker promotion) must never be applied by a finalizer
+	// whose resolved config has release management disabled. The payload is
+	// either from an enabled-era run or a forged/crossed wire, and applying it
+	// would write release records the disabled config no longer maintains.
+	// Living in Run (not the CLI command) keeps non-command callers — tests,
+	// simulate, future callers of SetPromotionResult + Run — equally covered.
+	if err := f.validatePromotionResult(); err != nil {
+		return err
+	}
+	if err := f.updateState(); err != nil {
+		return err
+	}
+	if err := f.WriteConfig(); err != nil {
+		return err
+	}
+	// A failed compensation is explicit: the state write above recorded every
+	// proven success, and the failed compensation leaves that env's pointer
+	// held, but the run must fail loudly so the operator knows the environment
+	// is not on the planned revision and a rollback callback needs attention.
+	// A deploy-only plan whose deploy callbacks terminally failed is a failed
+	// promotion even though the proven successes above were durably recorded:
+	// the caller must see a nonzero outcome, never a success summary over a
+	// partial or held state. Failed compensations surface after it, so a
+	// broken rollback callback is still explicit.
+	if f.isDeployOnlyPlan() {
+		if err := f.firstFailedPair(); err != nil {
+			return err
+		}
+	}
+	return f.firstFailedCompensation()
+}
+
+// validatePromotionResult refuses a promotion result whose release payload
+// cannot be honored under this finalizer's resolved config.
+func (f *Finalizer) validatePromotionResult() error {
+	if f.promotionResult == nil || releaseManagementEnabled(f.cicdFile) {
+		return nil
+	}
+	if f.promotionResult.ReleaseAction != "" || f.promotionResult.ReleaseData != nil {
+		return fmt.Errorf("stale release payload: promotion result carries release_action %q but release management is disabled (release_build.disabled: true); re-run preflight to produce a current promotion result", f.promotionResult.ReleaseAction)
+	}
+	for _, promo := range f.promotionResult.Promotions {
+		// Both endpoints are refused: a promotion INTO the marker writes
+		// release bookkeeping, and a promotion FROM the marker deploys stale
+		// publish state the disabled manifest never maintains.
+		if promo.Environment == "release" || promo.Environment == "prerelease" {
+			return fmt.Errorf("stale release payload: promotion targets the %q release marker but release management is disabled (release_build.disabled: true)", promo.Environment)
+		}
+		if promo.SourceEnv == "release" || promo.SourceEnv == "prerelease" {
+			return fmt.Errorf("stale release payload: promotion sources the %q release marker but release management is disabled (release_build.disabled: true); its state is publish bookkeeping, not a deployable version", promo.SourceEnv)
+		}
+	}
+	return nil
+}
+
+// validateDeployOnlyProtocol checks the promotion result's wire protocol
+// against this finalization BEFORE any mutation, in both directions:
+//
+//   - An acknowledged finalization (the generated disabled finalize) requires
+//     the deploy-only protocol. A legacy scalar result — an old preflight, a
+//     forged payload, or a hand-built single-target plan — carries no
+//     protocol, cannot prove its per-hop plan, and is refused outright
+//     instead of half-applied. Enabled legacy JSON is retained untouched.
+//   - A protocol-carrying result is refused when the resolved config still
+//     enables release management, and when it names an unknown protocol.
+//   - An auto-committing callback's HEAD override is refused for deploy-only
+//     plans: the plan's per-hop revisions are bound by digest, and silently
+//     substituting a different HEAD would record state the plan never
+//     carried.
+func (f *Finalizer) validateDeployOnlyProtocol() error {
+	if f.promotionResult == nil {
+		return nil
+	}
+	switch f.promotionResult.Protocol {
+	case "":
+		if f.requireDeployOnlyV1 {
+			return fmt.Errorf("stale plan: this finalization acknowledged --require-deploy-only-v1 but the promotion result carries no deploy-only protocol; it is a legacy single-target plan (old preflight or hand-built) and cannot be applied as a per-hop deploy plan; re-run preflight from a regenerated workflow set")
+		}
+		return nil
+	case DeployOnlyProtocolV1:
+		if releaseManagementEnabled(f.cicdFile) {
+			return fmt.Errorf("protocol mismatch: the promotion result carries the %s protocol but this manifest enables release management; re-run preflight from the same manifest the finalize reads", DeployOnlyProtocolV1)
+		}
+		if f.promotionResult.Pairs == nil {
+			return fmt.Errorf("malformed plan: the promotion result carries the %s protocol without the explicit pair envelope; a filtered plan carries an empty array, never an absent one", DeployOnlyProtocolV1)
+		}
+		if f.overrideSHA != "" {
+			return fmt.Errorf("unsupported override: a deploy-only plan binds every hop's revision by digest; AUTO_COMMITS_HEAD_SHA cannot substitute a different HEAD")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown deploy protocol %q; this finalization supports %s", f.promotionResult.Protocol, DeployOnlyProtocolV1)
+	}
+}
+
+// ValidateDeployOnly runs every deploy-only validation without mutating
+// anything: the protocol direction check, the handshake bindings, pair parity
+// and snapshot freshness. The finalize command calls it on a dry run so a
+// dry run validates the plan it previews instead of bypassing the handshake;
+// Run performs the same checks before its own mutations.
+func (f *Finalizer) ValidateDeployOnly() error {
+	if err := f.validateDeployOnlyProtocol(); err != nil {
+		return err
+	}
+	if !f.isDeployOnlyPlan() {
+		return nil
+	}
+	if err := f.verifyDeployOnlyV1(); err != nil {
+		return err
+	}
+	if err := f.validateDeployOnlyPairs(); err != nil {
+		return err
+	}
+	return f.verifyDeployOnlySnapshots()
+}
+
+// verifyDeployOnlyV1 re-checks the deploy-only handshake bindings before any
+// mutation: the finalizer must have been acknowledged (EnableDeployOnlyV1)
+// with a nonempty binary identity, the promotion result's plan digest must
+// match a digest reconstructed from the result AND this finalizer's own
+// resolved config (so a manifest that changed between preflight and finalize
+// fails before any state write), the running binary must match the
+// acknowledged binary identity, and the config must still disable release
+// management.
+func (f *Finalizer) verifyDeployOnlyV1() error {
+	if !f.requireDeployOnlyV1 {
+		return fmt.Errorf("stale plan: the promotion result carries deploy-only per-hop annotations but this finalization was not acknowledged with --require-deploy-only-v1; re-run preflight and finalize from generated workflows generated together")
+	}
+	if releaseManagementEnabled(f.cicdFile) {
+		return fmt.Errorf("--require-deploy-only-v1 requires release_build.disabled: true on the resolved config; this manifest still enables release management")
+	}
+	if f.expectedPlanDigest == "" {
+		return fmt.Errorf("--require-deploy-only-v1 requires --plan-digest (the preflight step's plan_digest output); an acknowledged finalization has no digest to bind it to the plan")
+	}
+	if f.expectedCLIsha == "" {
+		return fmt.Errorf("--require-deploy-only-v1 requires --expected-cli-sha256 (the preflight step's cli_sha256 output); an acknowledged finalization must name the verified binary it runs")
+	}
+	computed, err := planDigest(f.promotionResult, f.cicdFile.Config)
+	if err != nil {
+		return err
+	}
+	if computed != f.expectedPlanDigest {
+		return fmt.Errorf("plan digest mismatch: the finalize was acknowledged with plan digest %s but the promotion result it received hashes to %s; the finalize is not bound to the preflight that planned this promotion", f.expectedPlanDigest, computed)
+	}
+	sum, hashErr := executableSHA256()
+	if hashErr != nil {
+		return fmt.Errorf("--require-deploy-only-v1: %w", hashErr)
+	}
+	if sum != f.expectedCLIsha {
+		return fmt.Errorf("binary identity mismatch: the finalize was acknowledged with cli_sha256 %s but the running cascade binary hashes to %s; re-run with the preflight-verified artifact", f.expectedCLIsha, sum)
+	}
+	return nil
+}
+
+// firstFailedCompensation reports the first (environment, deploy) pair whose
+// compensation callback ran and failed, so a failed rollback is explicit
+// rather than silently recorded as a successful promotion. The state write
+// has already happened by the time this runs: proven successes are durable,
+// and every compensated or failed pointer was held.
+func (f *Finalizer) firstFailedCompensation() error {
+	for _, env := range sortedPairEnvs(f.rollbackResults) {
+		for _, deploy := range sortedPairDeploys(f.rollbackResults[env]) {
+			if f.rollbackResults[env][deploy] == "failure" || f.rollbackResults[env][deploy] == "cancelled" {
+				return fmt.Errorf("rollback of %s in %q reported %s; the environment was NOT restored to its prior revision and the promotion did not fully succeed", deploy, env, f.rollbackResults[env][deploy])
+			}
+		}
+	}
+	return nil
+}
+
+// verifyHopDestinationSnapshot checks one hop's destination environment
+// against the plan's pre-operation snapshot: the env pointer and version
+// label, plus each planned pair's deploy row. Used mid-run, hop by hop, so a
+// plan whose hops crosswire destinations fails before writing; the pristine
+// full-plan check in Run covers the state as the finalize read it.
+func (f *Finalizer) verifyHopDestinationSnapshot(promo *EnvPromotion) error {
+	env := promo.Environment
+	state := f.cicdFile.State[env]
+	switch {
+	case state == nil:
+		if promo.RollbackSHA != "" {
+			return fmt.Errorf("stale plan: %q had no recorded state when the plan was computed but now records %s; re-run preflight so the plan cannot overwrite a revision the environment moved to", env, promo.RollbackSHA)
+		}
+	case state.SHA != promo.RollbackSHA:
+		return fmt.Errorf("stale plan: %q was at %s when the plan was computed but now records %s; re-run preflight so the plan cannot overwrite a revision the environment moved to", env, promo.RollbackSHA, state.SHA)
+	case promo.RollbackVersion != "" && state.Version != promo.RollbackVersion:
+		return fmt.Errorf("stale plan: %q's version was %q when the plan was computed but now records %q at the same SHA; re-run preflight", env, promo.RollbackVersion, state.Version)
+	}
+	for _, pair := range f.pairsForEnv(env) {
+		var row *config.DeployState
+		if state != nil {
+			row = state.Deploys[pair.Deploy]
+		}
+		switch {
+		case row == nil:
+			// The plan fell back to the env pointer for an unrecorded
+			// deploy; that fallback must still hold.
+			if pair.RollbackSHA != promo.RollbackSHA {
+				return fmt.Errorf("stale plan: deploy %s in %q was unrecorded when the plan was computed but its bound rollback revision %s no longer matches the environment pointer; re-run preflight", pair.Deploy, env, pair.RollbackSHA)
+			}
+		case row.SHA != pair.RollbackSHA:
+			return fmt.Errorf("stale plan: deploy %s in %q was at %s when the plan was computed but now records %s; re-run preflight", pair.Deploy, env, pair.RollbackSHA, row.SHA)
+		case pair.PriorVersion != "" && row.Version != pair.PriorVersion:
+			return fmt.Errorf("stale plan: deploy %s in %q's version was %q when the plan was computed but now records %q at the same SHA; re-run preflight", pair.Deploy, env, pair.PriorVersion, row.Version)
+		}
+	}
+	return nil
+}
+
+// verifyDeployOnlySnapshots checks the live manifest against the plan's
+// pre-operation snapshots before any mutation: every hop's destination
+// environment must still sit at the revision the plan snapshotted (env
+// pointer, version label and each planned pair's deploy row), and the first
+// hop's source must still hold the revision the plan deploys from. A manifest
+// that moved between preflight and finalize — a concurrent promotion, a
+// rollback, a manual write — makes this plan stale, and applying it would
+// overwrite revisions the environments moved to. Absence is checked in both
+// directions: a destination the plan recorded as stateless must still be
+// stateless, and a deploy row the plan recorded must still hold its bound
+// SHA and version (a leaf edited in place at the same SHA is caught by the
+// version binding).
+func (f *Finalizer) verifyDeployOnlySnapshots() error {
+	for _, promo := range f.promotionResult.Promotions {
+		env := promo.Environment
+		if env == "" || env == "release" || env == "prerelease" {
+			continue
+		}
+		state := f.cicdFile.State[env]
+		switch {
+		case state == nil:
+			if promo.RollbackSHA != "" {
+				return fmt.Errorf("stale plan: %q had no recorded state when the plan was computed but the manifest now records %s; re-run preflight so the plan cannot overwrite a revision the environment moved to", env, promo.RollbackSHA)
+			}
+		case state.SHA != promo.RollbackSHA:
+			return fmt.Errorf("stale plan: %q was at %s when the plan was computed but the manifest now records %s; re-run preflight so the plan cannot overwrite a revision the environment moved to", env, promo.RollbackSHA, state.SHA)
+		case state.Version != promo.RollbackVersion:
+			return fmt.Errorf("stale plan: %q's version was %q when the plan was computed but the manifest now records %q at the same SHA; re-run preflight", env, promo.RollbackVersion, state.Version)
+		}
+		for _, pair := range f.pairsForEnv(env) {
+			var row *config.DeployState
+			if state != nil {
+				row = state.Deploys[pair.Deploy]
+			}
+			switch {
+			case row == nil:
+				// The plan fell back to the env pointer for an unrecorded
+				// deploy; that fallback must still hold.
+				if pair.RollbackSHA != promo.RollbackSHA {
+					return fmt.Errorf("stale plan: deploy %s in %q was unrecorded when the plan was computed but its bound rollback revision %s no longer matches the environment pointer; re-run preflight", pair.Deploy, env, pair.RollbackSHA)
+				}
+			case row.SHA != pair.RollbackSHA:
+				return fmt.Errorf("stale plan: deploy %s in %q was at %s when the plan was computed but the manifest now records %s; re-run preflight", pair.Deploy, env, pair.RollbackSHA, row.SHA)
+			case row.Version != pair.PriorVersion:
+				return fmt.Errorf("stale plan: deploy %s in %q's version was %q when the plan was computed but the manifest now records %q at the same SHA; re-run preflight", pair.Deploy, env, pair.PriorVersion, row.Version)
+			}
+		}
+	}
+	if len(f.promotionResult.Promotions) > 0 {
+		first := f.promotionResult.Promotions[0]
+		if src := f.cicdFile.State[first.SourceEnv]; src != nil && src.SHA != first.SHA {
+			return fmt.Errorf("stale plan: the plan deploys from %s in %q but the manifest now records %s; re-run preflight", first.SHA, first.SourceEnv, src.SHA)
+		}
+	}
+	return nil
+}
+
+// pairsForEnv returns the plan's canonical pairs for one environment.
+func (f *Finalizer) pairsForEnv(env string) []DeployPairPlan {
+	if f.promotionResult.Pairs == nil {
+		return nil
+	}
+	var out []DeployPairPlan
+	for _, pair := range *f.promotionResult.Pairs {
+		if pair.Environment == env {
+			out = append(out, pair)
+		}
+	}
+	return out
+}
+
+// firstFailedPair reports the first (environment, deploy) pair whose deploy
+// callback terminally failed, was cancelled, or was blocked by an earlier
+// hop's barrier, so a deploy-only promotion that did not reach its planned
+// revision reports failure even though the proven successes were durably
+// recorded: a truthful partial state write is still a failed promotion, and
+// no summary may present it as success. A blocked pair is included so a
+// blocked-only result map (defensively; a well-formed graph always carries
+// the earlier hop's own failure alongside it) can never read as success.
+func (f *Finalizer) firstFailedPair() error {
+	for _, env := range sortedPairEnvs(f.pairResults) {
+		for _, deploy := range sortedPairDeploys(f.pairResults[env]) {
+			if result := f.pairResults[env][deploy]; result == "failure" || result == "cancelled" || result == "blocked" {
+				return fmt.Errorf("deploy of %s in %q reported %s; the proven successful pairs were recorded and the affected environment pointers were held, but the promotion did not fully succeed", deploy, env, result)
+			}
+		}
+	}
+	return nil
+}
+
+// sortedPairEnvs / sortedPairDeploys give deterministic iteration over the
+// per-pair result maps for error messages and state updates.
+func sortedPairEnvs(pairs map[string]map[string]string) []string {
+	envs := make([]string, 0, len(pairs))
+	for env := range pairs {
+		envs = append(envs, env)
+	}
+	sort.Strings(envs)
+	return envs
+}
+
+func sortedPairDeploys(pairs map[string]string) []string {
+	deploys := make([]string, 0, len(pairs))
+	for deploy := range pairs {
+		deploys = append(deploys, deploy)
+	}
+	sort.Strings(deploys)
+	return deploys
 }
 
 // runLifecycleCleanup performs the divergence-end side effects for every env
@@ -229,6 +658,16 @@ func (f *Finalizer) runLifecycleCleanup() error {
 			fmt.Printf("Warning: rejoin cleanup for %s: resolving component tag grammar: %v\n", ev.env, err)
 			continue
 		}
+		// Hotfix release/tag cleanup is release management: it deletes release
+		// objects and version tags. With release management disabled those
+		// objects are not ours to remove, so the rejoin deletes only the
+		// integration branch and leaves every tag and release object alone.
+		// Normal deployment-state behavior (the rejoin itself, the branch
+		// delete) is unchanged.
+		if !releaseManagementEnabled(f.cicdFile) {
+			fmt.Printf("Release management is disabled; skipping hotfix release/tag cleanup for %s rejoin\n", ev.env)
+			continue
+		}
 		if err := f.cleaner.CleanHotfixReleases(CleanReleasesRequest{
 			Environment: ev.env,
 			BaseVersion: ev.baseVersion,
@@ -259,12 +698,23 @@ func (f *Finalizer) rejoinCleanupSpec(component string) (taggrammar.Spec, error)
 
 // updateState performs the in-memory state updates.
 // This is separated from Run() to allow dry-run mode.
-func (f *Finalizer) updateState() {
+func (f *Finalizer) updateState() error {
 	timestamp := f.now().UTC().Format(time.RFC3339)
 
 	// Ensure state maps exist
 	if f.cicdFile.State == nil {
 		f.cicdFile.State = make(map[string]*config.EnvState)
+	}
+
+	// Deploy-only plans (release_build.disabled multi-hop promotions) record
+	// per-(environment, deploy) parity: each hop's pointer advances only when
+	// that hop's own deploys succeeded and were not compensated, and each
+	// pair's success is a fact about that hop, not the whole plan.
+	if f.isDeployOnlyPlan() {
+		if err := f.updateStateDeployOnly(timestamp); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	// Gate the environment-pointer advance on in-scope deploy success. When a
@@ -444,6 +894,231 @@ func (f *Finalizer) updateState() {
 		// This prevents stale RC state from persisting in the manifest
 		delete(f.cicdFile.State, "prerelease")
 	}
+	return nil
+}
+
+// updateStateDeployOnly records per-(environment, deploy) parity for a
+// deploy-only plan (release_build.disabled multi-hop promotion). Each hop is
+// a fact about that hop:
+//
+//   - A pair (env, deploy) whose callback reported success and was not
+//     compensated records its per-deploy row at the hop's SHA/version.
+//   - A pair that was compensated (its rollback ran and succeeded) records
+//     nothing: the environment was restored to its prior revision, so the
+//     hop's success is no longer live.
+//   - A failed or cancelled pair contributes nothing and holds that env's
+//     pointer; a pair whose callback result is missing or skipped must have
+//     been refused by validateDeployOnlyPairs before any mutation.
+//
+// A hop with no planned pairs records nothing and advances nothing: a
+// metadata-only advance would point the environment at a revision nothing
+// deployed, and presenting a filtered plan as wholly promoted is exactly the
+// false success this model refuses. The hop passes through as unchanged
+// instead; its absence of deployment is data, not success.
+func (f *Finalizer) updateStateDeployOnly(timestamp string) error {
+	for _, promo := range f.promotionResult.Promotions {
+		env := promo.Environment
+		if env == "" || env == "release" || env == "prerelease" {
+			// The release marker tracks publish state, not deploys; a
+			// deploy-only plan never contains one (validatePromotionResult
+			// refused it), so this is belt-and-brakes.
+			continue
+		}
+		// Per-hop snapshot re-check on the current in-memory state before this
+		// hop's mutation: this hop's destination must still record the plan's
+		// pre-operation revision, so a plan whose hops crosswire destinations
+		// (or whose earlier hop wrote a revision that contradicts this hop's
+		// bound snapshot) fails before writing rather than recording a state
+		// the plan never carried. Only this hop's destination is checked —
+		// earlier hops legitimately advanced their own destinations — and the
+		// full pristine-state check ran in Run before any mutation.
+		// WriteConfig's transport-level conflict retry is the second half of
+		// this protection.
+		if err := f.verifyHopDestinationSnapshot(&promo); err != nil {
+			return fmt.Errorf("deploy-only plan snapshot drifted mid-run: %w", err)
+		}
+		if f.cicdFile.State[env] == nil {
+			f.cicdFile.State[env] = &config.EnvState{}
+		}
+		state := f.cicdFile.State[env]
+		if state.Deploys == nil {
+			state.Deploys = make(map[string]*config.DeployState)
+		}
+
+		// A hop with no planned pairs records nothing and advances nothing:
+		// pointing the environment at a revision nothing deployed, or
+		// presenting a filtered plan as wholly promoted, is the false success
+		// this model refuses. The hop passes through as unchanged data.
+		if len(promo.ExpectedDeploys) == 0 {
+			fmt.Printf("Deploy plan for %q planned no deploys; environment %q state left unchanged (unchanged is not success)\n", env, env)
+			continue
+		}
+		envAdvances := true
+		for _, deploy := range promo.ExpectedDeploys {
+			result := f.pairResults[env][deploy]
+			rollback := f.rollbackResults[env][deploy]
+			switch {
+			case result != "success":
+				// Failure, cancellation, or a skipped planned pair holds this
+				// env's pointer; nothing is recorded for the failed pair.
+				envAdvances = false
+				continue
+			case rollback != "" && rollback != "skipped":
+				// The pair was compensated — successfully (restored to prior)
+				// or with a failed rollback callback. Either way the hop's
+				// revision is not what the environment runs now (restored, or
+				// in an explicitly reported broken state), so neither the env
+				// pointer nor the per-deploy row may claim it. A failed
+				// rollback surfaces separately via firstFailedCompensation.
+				envAdvances = false
+				continue
+			}
+
+			// Proven success, uncompensated: record the per-deploy row.
+			if state.Deploys[deploy] == nil {
+				state.Deploys[deploy] = &config.DeployState{}
+			}
+			ds := state.Deploys[deploy]
+			if f.overrideSHA != "" {
+				ds.SHA = f.overrideSHA
+			} else {
+				ds.SHA = promo.SHA
+			}
+			if promo.Version != "" {
+				ds.Version = promo.Version
+			}
+			ds.DeployedAt = timestamp
+			ds.DeployedBy = f.actor
+		}
+		if !envAdvances {
+			fmt.Printf("Deploy plan for %q did not fully succeed (or was compensated); environment %q state pointer left unchanged\n", env, env)
+			continue
+		}
+
+		// Every planned pair for this hop succeeded uncompensated: advance
+		// the env pointer, preserving the rejoin lifecycle for a diverged env.
+		wasDiverged := state.IsDiverged()
+		priorVersion := state.Version
+		priorSHA := state.SHA
+		newSHA := promo.SHA
+		if f.overrideSHA != "" {
+			newSHA = f.overrideSHA
+		}
+		state.PushPreviousSnapshot(newSHA)
+		state.SHA = newSHA
+		state.Version = promo.Version
+		state.CommittedAt = timestamp
+		state.CommittedBy = f.actor
+		if wasDiverged {
+			rollbackOrigin := IsRollbackRef(state.Ref)
+			component, _, _ := hotfix.ParseEnvBranch(state.Ref)
+			state.Ref = ""
+			state.BaseSHA = ""
+			state.Patches = nil
+			f.pendingRejoins = append(f.pendingRejoins, rejoinEvent{
+				env:            env,
+				component:      component,
+				baseVersion:    priorVersion,
+				sha:            priorSHA,
+				rollbackOrigin: rollbackOrigin,
+			})
+		}
+	}
+	return nil
+}
+
+// validateDeployOnlyPairs refuses a deploy-only plan whose reported pair
+// results do not exactly match the plan: every planned (env, deploy) pair
+// must report success, failure, cancelled or blocked — a planned pair that
+// reports skipped means the generated job gates and the runtime plan
+// disagree, which is the silent-no-op failure class the promote finalize
+// refuses — and no unplanned pair may report a result. A blocked pair is one
+// the static graph selected but never ran because an earlier hop's barrier
+// withheld continue: it holds the pointer and records nothing, and the
+// earlier hop's failure is the one the run reports. Called before any
+// mutation.
+func (f *Finalizer) validateDeployOnlyPairs() error {
+	expected := make(map[string]map[string]bool)
+	for _, promo := range f.promotionResult.Promotions {
+		env := promo.Environment
+		if env == "" || env == "release" || env == "prerelease" {
+			continue
+		}
+		expected[env] = make(map[string]bool)
+		for _, deploy := range promo.ExpectedDeploys {
+			expected[env][deploy] = true
+		}
+	}
+	// The canonical pair envelope is the plan's source of truth; it was
+	// checked non-nil by validateDeployOnlyProtocol. A pair the plan bound
+	// that the per-hop lists omit (or vice versa) is a malformed plan.
+	if f.promotionResult.Pairs != nil {
+		for _, pair := range *f.promotionResult.Pairs {
+			if !expected[pair.Environment][pair.Deploy] {
+				return fmt.Errorf("malformed plan: the pair envelope names %s in %q but the hop's expected deploys do not include it", pair.Deploy, pair.Environment)
+			}
+		}
+	}
+	// Missing: a planned pair with no reported result, or one reporting a
+	// value that is not a deploy conclusion at all.
+	for _, env := range sortedPairEnvs(expectedEnvs(expected)) {
+		for _, deploy := range sortedPairDeploys(expectedKeys(expected[env])) {
+			result, ok := f.pairResults[env][deploy]
+			if !ok {
+				return fmt.Errorf("deploy result missing: the plan expects %s in %q but no DEPLOY_RESULT was reported for the pair; the finalize is not bound to a complete plan execution", deploy, env)
+			}
+			switch result {
+			case "success", "failure", "cancelled", "blocked":
+			case "skipped":
+				return fmt.Errorf("deploy %s in %q reported skipped but the plan expected it to run; the generated job gates and the runtime plan disagree", deploy, env)
+			default:
+				return fmt.Errorf("deploy %s in %q reported %q; expected success, failure or cancelled", deploy, env, result)
+			}
+		}
+	}
+	// Unexpected: a reported pair the plan did not plan.
+	for _, env := range sortedPairEnvs(f.pairResults) {
+		for _, deploy := range sortedPairDeploys(f.pairResults[env]) {
+			if !expected[env][deploy] {
+				return fmt.Errorf("unexpected deploy result: %s in %q reported a result but the plan does not include that pair", deploy, env)
+			}
+		}
+	}
+	// Rollback results: only pairs that exist in the plan may report one.
+	for _, env := range sortedPairEnvs(f.rollbackResults) {
+		for _, deploy := range sortedPairDeploys(f.rollbackResults[env]) {
+			if !expected[env][deploy] {
+				return fmt.Errorf("unexpected rollback result: %s in %q reported a result but the plan does not include that pair", deploy, env)
+			}
+			switch f.rollbackResults[env][deploy] {
+			case "success", "failure", "cancelled", "skipped":
+			default:
+				return fmt.Errorf("rollback %s in %q reported %q; expected success, failure, cancelled or skipped", deploy, env, f.rollbackResults[env][deploy])
+			}
+		}
+	}
+	return nil
+}
+
+// expectedEnvs converts the plan's two-level boolean pair set into the
+// string-map form sortedPairEnvs consumes, so planned environments iterate
+// deterministically.
+func expectedEnvs(m map[string]map[string]bool) map[string]map[string]string {
+	envs := make(map[string]map[string]string, len(m))
+	for env, deploys := range m {
+		envs[env] = expectedKeys(deploys)
+	}
+	return envs
+}
+
+// expectedKeys converts the plan's boolean pair set into the string-map form
+// the sorted helpers consume, so planned pairs iterate deterministically.
+func expectedKeys(m map[string]bool) map[string]string {
+	keys := make(map[string]string, len(m))
+	for k := range m {
+		keys[k] = ""
+	}
+	return keys
 }
 
 // WriteConfig writes the updated manifest back to disk. It rewrites only the
