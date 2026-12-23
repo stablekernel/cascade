@@ -301,8 +301,17 @@ runs:
   steps:
     - name: Mock release management
       shell: bash
+      env:
+        # The resolved environment input is routed through an env var, not
+        # substituted into the script text, so the log marker is a runtime
+        # observation of what the caller actually passed (draft-status.yaml
+        # asserts it with expect_log) rather than a literal baked in at
+        # generation time, which would stay green even if the caller stopped
+        # sending the field.
+        MOCK_RELEASE_ENVIRONMENT: ${{ inputs.environment }}
       run: |
         echo "Mock manage-release: ${{ inputs.action }} tag ${{ inputs.tag }}"
+        echo "mock-manage-release environment=$MOCK_RELEASE_ENVIRONMENT"
         echo "  Environment: ${{ inputs.environment }}"
         echo "  SHA: ${{ inputs.sha }}"
         echo "  Create tag: ${{ inputs.create_tag }}"

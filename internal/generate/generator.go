@@ -2572,6 +2572,58 @@ func effectiveResultExpr(jobName string, retries int) string {
 	return fmt.Sprintf("${{ (%s) && 'success' || 'failure' }}", effectiveSuccessCond(jobName, retries))
 }
 
+// deployEvidenceCond renders the positive-evidence condition guarding the
+// Manage Release environment input, or "" when the manifest configures no
+// deploy callbacks.
+//
+// #730: the generated finalize job runs with always()-style needs after
+// successful setup, so a failed required build skips its deploy and the run
+// still reaches Manage Release. The draft status line ("## Status: Deployed to
+// <env>") is derived from the environment input, so handing it the dispatch
+// environment unconditionally drafted "Deployed to Dev" for a candidate whose
+// only deployment never ran. The environment is claimed only on positive
+// evidence: at least one deploy ladder effectively succeeded (base attempt or
+// a retry shim — effectiveSuccessCond) and no deploy genuinely failed or was
+// cancelled (effectiveFailureOrCancelledCond). A plain skip is neither: an
+// unrelated deploy whose triggers did not match does not veto a sibling's
+// success. A run with zero deploy callbacks has no evidence at all, so it —
+// like any unproven run — falls through to the prerelease placeholder, which
+// the manage-release status formatter renders as no status line.
+func (g *Generator) deployEvidenceCond() string {
+	if len(g.config.Deploys) == 0 {
+		return ""
+	}
+	successes := make([]string, 0, len(g.config.Deploys))
+	failures := make([]string, 0, len(g.config.Deploys))
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
+		jobID := config.JobID(config.CallbackTypeDeploy, d.Name)
+		successes = append(successes, effectiveDepSuccessGate(jobID, d.Retries))
+		failures = append(failures, effectiveFailureOrCancelledCond(jobID, d.Retries))
+	}
+	// Single-clause groups stay bare (byte-identical with the no-retry shape);
+	// multi-clause groups are parenthesized so the && over the groups cannot
+	// bind inside a || the caller did not ask for. Each failure clause is
+	// already one parenthesized unit or a bare contains() with no ||, so the
+	// negation applies to the whole group either way.
+	group := func(conds []string) string {
+		if len(conds) == 1 {
+			return conds[0]
+		}
+		return "(" + strings.Join(conds, " || ") + ")"
+	}
+	// The whole conjunction is one parenthesized unit: each success clause is
+	// a grouped disjunction whenever its retry ladder makes it one
+	// (effectiveDepSuccessGate), so a base attempt succeeding cannot
+	// short-circuit the chain the way a bare "a || b && c" would — && binds
+	// tighter than ||, and an ungrouped ladder let "base succeeded" collapse
+	// the environment selection to literal true ("Deployed to True"). The
+	// outer pair likewise keeps the caller's
+	// "evidence && (env input || first) || 'prerelease'" ternary from binding
+	// inside a disjunction the evidence did not ask for.
+	return "(" + group(successes) + " && !" + group(failures) + ")"
+}
+
 // effectiveFailureOrCancelledCond builds a condition that matches when a
 // callback's ladder genuinely failed: the base job failed or was cancelled AND
 // no retry shim rescued it.
@@ -2752,9 +2804,19 @@ func (g *Generator) writeReleaseStep(sb *strings.Builder) {
 		}
 	}
 
-	// Only include environment if there are environments configured
+	// Only include environment if there are environments configured. The draft
+	// status line ("## Status: Deployed to <env>") is derived from this input,
+	// so it is claimed only on positive deploy evidence (deployEvidenceCond):
+	// a skipped deploy — for example its required build failed — is not a
+	// success and falls through to the prerelease placeholder, which the
+	// manage-release status formatter renders as no status line at all.
 	if len(g.config.Environments) > 0 {
-		fmt.Fprintf(sb, "          environment: ${{ github.event.inputs.environment || '%s' }}\n", g.config.Environments[0].Name)
+		if evidence := g.deployEvidenceCond(); evidence != "" {
+			fmt.Fprintf(sb, "          environment: ${{ %s && (github.event.inputs.environment || '%s') || 'prerelease' }}\n", evidence, g.config.Environments[0].Name)
+		} else {
+			// No deploy callbacks: nothing in this run can prove a deployment.
+			sb.WriteString("          environment: prerelease\n")
+		}
 	} else {
 		// For no-environment repos, use a placeholder for release tracking
 		sb.WriteString("          environment: prerelease\n")

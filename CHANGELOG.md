@@ -59,6 +59,19 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **release:** a draft no longer claims "Deployed to <env>" when nothing
+  deployed. The generated finalize job runs after successful setup even when
+  a required build failed, so its Manage Release step always executed and the
+  environment input named the dispatch environment unconditionally — drafting
+  "## Status: Deployed to Dev" for a candidate whose only deployment was
+  skipped. The environment input is now claimed only on positive deploy
+  evidence: at least one deploy ladder effectively succeeded (a rescued retry
+  counts) and no deploy failed or was cancelled. A skipped deploy is neither
+  evidence nor a veto, so an unrelated deploy whose triggers did not match
+  does not block a sibling's claim. Manifests with no deploy callbacks, no
+  environments, or no proven deployment keep the `prerelease` placeholder,
+  which renders no status line. Retaining the draft and reporting the failure
+  are unchanged. (#730)
 - **fleet:** A selective `fleet-e2e` run now reconciles the requested
   repositories with the suites that actually ran. The `repos` selector is
   validated against the fleet roster before the repin job runs: unknown short
