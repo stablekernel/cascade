@@ -55,6 +55,11 @@ type ReconcileGenerator struct {
 	config  *config.TrunkConfig
 	baseDir string
 	ownRepo bool
+	// ownRepoPairing renders the downstream companion INERT: the generating
+	// repo is cascade's own (--own-repo), where pin adoption belongs exclusively
+	// to the dedicated pin-reconcile.yaml companion. Mutually exclusive with
+	// ownRepo (which renders the own companion itself).
+	ownRepoPairing bool
 }
 
 // ReconcileOption customizes a ReconcileGenerator. Options are the additive,
@@ -70,6 +75,20 @@ type ReconcileOption func(*ReconcileGenerator)
 // updated pin manifest back onto the triggering branch.
 func WithOwnRepo() ReconcileOption {
 	return func(g *ReconcileGenerator) { g.ownRepo = true }
+}
+
+// WithOwnRepoPairing marks the downstream companion as generated for cascade's
+// own repository (--own-repo) while leaving the file itself downstream: the
+// companion keeps its name and its workflow_run listener on the generated
+// "Cascade Reconcile Check" detector, but its write side is inert. On an
+// own-repo tree the plain companion's regenerate would run WITHOUT the
+// own-repo contract and silently rewrite cascade's self-hosted release
+// plumbing and managed pin manifest, so pin adoption is left exclusively to
+// the dedicated own companion (pin-reconcile.yaml). Regenerating without
+// --own-repo while that companion is still present is refused (#749); the
+// reverse switch requires retiring it explicitly first.
+func WithOwnRepoPairing() ReconcileOption {
+	return func(g *ReconcileGenerator) { g.ownRepoPairing = true }
 }
 
 // NewReconcileGenerator creates a new reconcile companion workflow generator.
@@ -262,6 +281,11 @@ func (g *ReconcileGenerator) getStateTokenRef() string {
 // release binary, runs the real (idempotent) `cascade reconcile` command, and
 // pushes the adoption commit with the trigger-capable state token, guarded
 // against a stale or superseded PR head.
+//
+// With WithOwnRepoPairing, the same file is emitted INERT instead: identical
+// name and detector listener, read-only no-op write side. See
+// WithOwnRepoPairing for why an own-repo tree must never carry an active
+// downstream writer.
 func (g *ReconcileGenerator) GenerateCompanion() (string, error) {
 	if !g.Enabled() {
 		return "", fmt.Errorf("cannot generate reconcile companion workflow: reconcile is not enabled")
@@ -269,6 +293,9 @@ func (g *ReconcileGenerator) GenerateCompanion() (string, error) {
 
 	if g.ownRepo {
 		return g.generateOwnRepoCompanion(), nil
+	}
+	if g.ownRepoPairing {
+		return g.generateInertDownstreamCompanion(), nil
 	}
 
 	var sb strings.Builder

@@ -135,10 +135,13 @@ func TestRunOwnRepo_ConvergedTreeIsNoOp(t *testing.T) {
 // TestRunOwnRepo_RegenerateRetainsModeAndOwnRepo proves the regenerate inside
 // RunOwnRepo cannot flip either surface that makes cascade's own tree its own:
 //
-//   - OwnRepo: the reconcile companion must stay the self-hosted variant
-//     (self-install from the configured distribution). A mode-less Plan would
-//     emit the downstream third-party companion, silently re-addressing
-//     cascade's own self-install to another distribution.
+//   - OwnRepo pairing: the reconcile lane emits THREE distinct writers — the
+//     downstream detector and its workflow_run companion (workflow_run on the
+//     generated "Cascade Reconcile Check" detector, never the self-hosted
+//     variant) plus the dedicated own companion pin-reconcile.yaml, the only
+//     self-hosted writer. A regenerate that rendered the self-hosted bytes
+//     into cascade-reconcile-companion.yaml would create two writers both
+//     listening to "PR Validation" and both able to push.
 //   - Install mode: --cli-install is a generator flag, not a manifest key, so
 //     the mode reaches the regenerate explicitly via OwnRepoOptions.CLIInstall
 //     (exactly what the generated own-repo companion passes through
@@ -181,10 +184,22 @@ func TestRunOwnRepo_RegenerateRetainsModeAndOwnRepo(t *testing.T) {
 
 		companion, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "cascade-reconcile-companion.yaml"))
 		require.NoError(t, err)
-		require.Contains(t, string(companion), generate.OwnRepoGeneratedFileMarker,
+		require.NotContains(t, string(companion), generate.OwnRepoGeneratedFileMarker,
+			"the downstream companion must stay downstream, never the self-hosted variant")
+		require.Contains(t, string(companion), "workflows: [\"Cascade Reconcile Check\"]\n",
+			"the downstream companion must stay a workflow_run listener on the generated detector")
+
+		// The self-hosted variant lives only in the dedicated own companion: a
+		// custom distribution re-addresses ITS self-install, and the explicit
+		// binary mode must survive the regenerate there too.
+		own, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "pin-reconcile.yaml"))
+		require.NoError(t, err)
+		require.Contains(t, string(own), generate.OwnRepoGeneratedFileMarker,
 			"cascade's own reconcile companion must stay the self-hosted variant")
-		require.Contains(t, string(companion), "CASCADE_CLI_SOURCE: acme/cascade",
+		require.Contains(t, string(own), "CASCADE_CLI_SOURCE: acme/cascade",
 			"the self-hosted companion must install from the configured distribution")
+		require.Contains(t, string(own), "--cli-install=binary",
+			"a binary-mode regenerate must keep the own companion's reconcile in binary mode")
 	})
 
 	t.Run("action-mode tree stays action-mode", func(t *testing.T) {

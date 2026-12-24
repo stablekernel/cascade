@@ -110,7 +110,60 @@ A `Migration` section is added to any release that bumps `schema_version`.
   orchestrate-only: promote has no dependency skips to bind `run_policy` to,
   and the `force` dispatch input is promote's continue-past-failure control.
 
+### Changed
+
+- **branch-protection:** BREAKING. `cascade branch-protection` no longer
+  recommends, requires, clears or applies branch-protection rules: which
+  checks block a merge is the repository owner's decision, made and enforced
+  in GitHub. The command now emits an advisory report only — `protection` is
+  always `null` and the companion guidance under `operator_todo` is not part
+  of any API body — and existing protection rules are never touched.
+  `--apply` was removed and exits with an error before any output, file
+  write, token lookup or network call; `--token`, `--repo` and `--api-url`
+  are accepted but ignored so scripts passing them get the clear refusal
+  instead of an unknown-flag error, and no credential is read.
+
+  Migrating from the previous behavior:
+
+  - **Piped the report into a protection PUT**
+    (`cascade branch-protection | jq .protection | gh api -X PUT …`): stop.
+    The report no longer carries a protection body, so nothing it emits is an
+    API body: do not pipe it into a protection PUT. Keep a copy of the
+    current rule set before changing anything in GitHub's settings or API,
+    and read the result back after.
+  - **Used `--apply`** (directly or in a pipeline): remove the flag and the
+    `--token`/`--repo`/`--api-url` inputs, review the emitted report, and
+    apply the protection policy you choose yourself. cascade performs no
+    writes, so no admin token is needed. A run that exits nonzero made no
+    request and wrote no file.
+  - **Relied on the recommended `Setup`/`Finalize` contexts**: those were
+    orchestration jobs, not checks every pull request receives. Which checks
+    block a merge is the repository owner's decision.
+
+  Never pipe this command's output into a protection PUT; the report no
+  longer carries a protection body.
+
 ### Fixed
+
+- **generate:** with `--own-repo`, a manifest that also enables `reconcile`
+  no longer emits an active downstream adopter. The downstream companion
+  (`cascade-reconcile-companion.yaml`) kept its name and its listener on the
+  generated detector, but its regenerate runs without the own-repo contract,
+  so on cascade's own tree it dropped the self-hosted release plumbing
+  (source-build install, tag-only mode) and left the managed
+  `pin-reconcile.yaml` on stale pins — two writers for one pin bump. In that
+  combination the companion is now emitted inert: a read-only no-op with a
+  note pointing pin adoption at the dedicated `pin-reconcile.yaml`, the only
+  writer. The detector is unchanged and stays fully active. The reverse
+  switch back is fail-closed: while the managed `pin-reconcile.yaml` is still
+  present, plain `generate-workflow`, `plan`, `verify` and `reconcile` refuse
+  with the retirement step named (delete the companion and commit the
+  removal) instead of silently restoring the active adopting companion
+  beside it — `--force` and `--allow-orphans` do not waive the refusal.
+  `cascade verify --own-repo` reports a stale active companion as drift until
+  the inert bytes land. Output for every other manifest — including a plain
+  downstream tree with `reconcile.enabled` — is byte-identical to the
+  previous release. (#749)
 
 - **fleet:** A selective `fleet-e2e` run now reconciles the requested
   repositories with the suites that actually ran. The `repos` selector is

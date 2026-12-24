@@ -22,6 +22,54 @@ const ownRepoSourceWorkflowName = "PR Validation"
 // the own-repo companion pushes back onto the triggering branch.
 const ownRepoReconcileCommitSubject = "ci: reconcile governed action pins"
 
+// generateInertDownstreamCompanion renders the downstream companion's own-repo
+// pairing variant (WithOwnRepoPairing): the file keeps its name, its
+// workflow_run listener on the generated "Cascade Reconcile Check" detector,
+// and its concurrency group, but the write side is a read-only no-op. On an
+// own-repo tree the plain companion's regenerate runs WITHOUT the own-repo
+// contract — it would drop the self-hosted source-build install, tag-only
+// mode, and the managed pin manifest from cascade's own workflows — so pin
+// adoption belongs exclusively to the dedicated own companion below. The
+// detector stays fully active and read-only; regenerating without --own-repo
+// is refused while this file is still present (#749), so the reverse switch
+// requires retiring this companion explicitly first. The write side carries no checkout,
+// no artifact, no token, and no cascade invocation, and the top-level
+// permissions stay empty, so the listener cannot write even if a future edit
+// re-adds steps below the note.
+func (g *ReconcileGenerator) generateInertDownstreamCompanion() string {
+	var sb strings.Builder
+
+	g.writeHeader(&sb)
+	sb.WriteString("# INERT ON CASCADE'S OWN REPOSITORY. With --own-repo, pin adoption on this\n")
+	sb.WriteString("# tree belongs exclusively to the dedicated companion pin-reconcile.yaml, the\n")
+	sb.WriteString("# workflow_run listener on cascade's own self-heal source workflow that runs\n")
+	sb.WriteString("# `cascade reconcile --own-repo`. This downstream listener's regenerate\n")
+	sb.WriteString("# would run without the own-repo contract and rewrite cascade's self-hosted\n")
+	sb.WriteString("# release plumbing and managed pin manifest, so it is intentionally reduced\n")
+	sb.WriteString("# to a read-only no-op. The detector (cascade-reconcile-check.yaml) stays\n")
+	sb.WriteString("# fully active and read-only. Regenerating without --own-repo is refused while\n")
+	sb.WriteString("# this file is present; retire pin-reconcile.yaml explicitly (delete and\n")
+	sb.WriteString("# commit the removal) before switching this tree back to plain generation.\n")
+	g.writeCompanionTrigger(&sb)
+
+	sb.WriteString("\njobs:\n")
+	sb.WriteString("  reconcile:\n")
+	sb.WriteString("    name: Inert (own-repo adoption is owned by pin-reconcile.yaml)\n")
+	sb.WriteString("    runs-on: ubuntu-latest\n")
+	sb.WriteString("    # Mirror the plain companion's PR-only guard so the listener's firing\n")
+	sb.WriteString("    # surface stays identical; the job below only reports the pairing.\n")
+	sb.WriteString("    if: github.event.workflow_run.event == 'pull_request'\n")
+	sb.WriteString("    permissions:\n")
+	sb.WriteString("      contents: read\n")
+	sb.WriteString("    steps:\n")
+	sb.WriteString("      - name: Report the inert own-repo pairing\n")
+	sb.WriteString("        run: |\n")
+	sb.WriteString("          echo \"This downstream companion is intentionally inert on cascade's own repository: pin adoption is owned by pin-reconcile.yaml.\"\n")
+	sb.WriteString("          echo \"Regenerating without --own-repo is refused while pin-reconcile.yaml is present; retire it explicitly first.\"\n")
+
+	return sb.String()
+}
+
 // generateOwnRepoCompanion emits cascade's own self-heal companion. It differs
 // from the downstream user companion in three ways and is otherwise the same
 // workflow_run, trusted-metadata, same-repo-only design:

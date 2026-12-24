@@ -53,9 +53,10 @@ type PlanOptions struct {
 // Plan resolves the manifest and returns the complete set of files the generate
 // command would write for it, each paired with its rendered content. The result
 // is sorted by Path and is deterministic across calls. Plan never touches the
-// filesystem beyond reading the manifest and the reusable-workflow stubs the
-// generators inspect; it performs no writes, no directory creation, and no git
-// invocation.
+// filesystem beyond reading the manifest, the reusable-workflow stubs the
+// generators inspect, and (on a plain plan over an own-repo tree) the managed
+// own companion's provenance marker for the reverse-transition guard; it
+// performs no writes, no directory creation, and no git invocation.
 //
 // A parse failure, a missing manifest, or a config validation failure returns a
 // non-nil error. These are operational failures distinct from any drift a caller
@@ -286,14 +287,26 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 
 	// 10. reconcile -> cascade-reconcile-check.yaml plus its workflow_run
 	//     cascade-reconcile-companion.yaml when reconcile.enabled. This mirrors the
-	//     generate command's default reconcile path (no own-repo gating), so verify
-	//     sees the same two files generate writes and reports no drift on a clean
-	//     tree. Own-repo mode threads WithOwnRepo for the same reason the generate
-	//     command does: cascade's own reconciliation must emit the self-hosted
-	//     companion, never the downstream third-party variant.
-	reconcileOpts := []ReconcileOption{}
+	//     generate command's reconcile path (command.go), including the own-repo
+	//     pairing: with OwnRepo the downstream companion is emitted INERT — same
+	//     name and detector listener, read-only no-op write side — because the
+	//     plain companion's regenerate would run WITHOUT the own-repo contract
+	//     and silently rewrite cascade's self-hosted release plumbing and
+	//     managed pin manifest. The dedicated own companion below stays the only
+	//     adopter (one writer per event); threading WithOwnRepo instead would
+	//     render the self-hosted bytes into both files: two writers both
+	//     listening to "PR Validation" and both able to push, and nothing
+	//     listening to the detector. The inert bytes replace whatever the path
+	//     carried (a plain-mode adopting companion cannot linger active: the
+	//     next own-repo regen overwrites it and verify reports it as drift
+	//     until then). A plain plan on a tree that still carries the managed own
+	//     companion is refused (#749): planning it would advertise the active
+	//     adopting companion beside the still-active own writer, so the reverse
+	//     transition fails closed with the retirement step named — plan, generate
+	//     and verify refuse the same state, and --allow-orphans cannot waive it.
+	var reconcileOpts []ReconcileOption
 	if opts.OwnRepo {
-		reconcileOpts = append(reconcileOpts, WithOwnRepo())
+		reconcileOpts = append(reconcileOpts, WithOwnRepoPairing())
 	}
 	if gen := NewReconcileGenerator(cfg, baseDir, reconcileOpts...); gen.Enabled() {
 		gen.setInstallMode(installMode)
@@ -308,6 +321,15 @@ func Plan(opts PlanOptions) ([]PlannedFile, error) {
 			return nil, fmt.Errorf("generating reconcile-companion workflow: %w", cerr)
 		}
 		planned = append(planned, PlannedFile{Path: ".github/workflows/cascade-reconcile-companion.yaml", Content: companionContent})
+
+		// Plain mode plus a lingering managed own companion is the reverse
+		// transition's double-writer state: refuse before any caller renders
+		// or writes, and before verify can pass the tree as clean (#749).
+		if !opts.OwnRepo {
+			if err := RefuseLingeringOwnRepoCompanion(baseDir); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Own-repo mode plans cascade's own self-heal companion alongside the

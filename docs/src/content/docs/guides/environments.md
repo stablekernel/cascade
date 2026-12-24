@@ -103,22 +103,17 @@ Flags: `-c/--config` (auto-detects `.github/manifest.yaml`), `--manifest-key`, `
 
 ## Branch protection
 
-`cascade branch-protection` emits the JSON body for GitHub's branch-protection API, built from the required Setup and Finalize jobs that run on every pipeline run:
+`cascade branch-protection` prints a static branch-protection ownership note for the trunk. It never recommends, requires, clears or applies branch-protection rules and does not report which checks the generated workflows run: which checks block a merge is the repository owner's decision, made and enforced in GitHub:
 
 ```bash
 cascade branch-protection --branch main
 ```
 
-The output has two keys: `protection` (the exact PUT body) and `operator_todo`. Apply it the same way:
+The output has two keys: `protection` (always `null` — no protection body is emitted) and `operator_todo` (companion guidance that is not part of any API body). Apply nothing; cascade leaves existing rules untouched.
 
-```bash
-cascade branch-protection | jq .protection | \
-  gh api -X PUT repos/OWNER/REPO/branches/main/protection --input -
-```
+The earlier behaviors that emitted a protection body and offered `--apply` were removed because deciding protection policy is not cascade's job. In particular, never pipe this command's output through `jq .protection` into a protection PUT: the report no longer carries a protection body. If a pipeline still does this, retire it before upgrading.
 
-The required-status-checks list only ever contains the cascade-controlled Setup and Finalize jobs, since those are the only contexts cascade knows the exact name of; applying `.protection` as-is never blocks a pull request. Your validate, build, and deploy callback jobs are not required automatically, because cascade knows their display-name prefix but not the inner job name GitHub appends to form the real check-run context. Complete those from `operator_todo.complete_these_contexts`, which lists `"<DisplayName> / <inner-job>"` placeholders for you to fill in.
-
-Pass `--apply` to PUT the body directly instead of emitting JSON; it requires a scoped, repo-admin token via `--token` (or `GITHUB_TOKEN`), plus `--repo` (default `GITHUB_REPOSITORY`) and `--api-url` (default `GITHUB_API_URL`, then `https://api.github.com`).
+Decide per repository which checks should block a merge and apply the protection policy you choose yourself in GitHub's settings or API. Keep a copy of the current rule set before changing anything, and read the result back after.
 
 ## The runner-override caveat
 

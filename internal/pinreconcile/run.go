@@ -44,7 +44,41 @@ func Run(opts Options) (bool, error) {
 	if err := validateCLIInstallMode(opts.CLIInstall); err != nil {
 		return false, err
 	}
+
+	// Reverse-transition guard (#749): a plain reconcile in a tree that still
+	// carries the managed own companion (pin-reconcile.yaml from a previous
+	// --own-repo generation) would adopt pins and then regenerate every
+	// workflow WITHOUT the own-repo contract — restoring the active adopting
+	// downstream companion beside the still-active own writer and rewriting
+	// cascade's self-hosted release plumbing. Refuse before anything is read
+	// for adoption or written, with the explicit retirement step named. The
+	// read-only --check mode never reaches Run, and --own-repo resolves to
+	// RunOwnRepo, so both stay unaffected.
+	root := opts.Root
+	if root == "" {
+		root = "."
+	}
+	if err := generate.RefuseLingeringOwnRepoCompanion(root); err != nil {
+		return false, err
+	}
+
+	// The regenerate resolves every planned file against the manifest's own
+	// base directory (generate.ResolveBaseDir), not the scan root. When the
+	// manifest sits outside the scan root — reconcile run from inside .github
+	// with -c manifest.yaml, or --config service/.github/manifest.yaml from
+	// the parent — the two diverge, and a root-only guard adopted the pins and
+	// only then refused at the regenerate: the manifest left mutated, and a
+	// post-retirement retry saw converged pins and exited 0 without
+	// regenerating the stale workflows. Resolve the manifest first and guard
+	// its effective destination too, so the refusal lands before any write in
+	// both divergent layouts.
 	manifestPath := resolveManifestPath(opts.Root, opts.ManifestPath)
+	manifestBase := generate.ResolveBaseDir(manifestPath)
+	if !sameDirectory(root, manifestBase) {
+		if err := generate.RefuseLingeringOwnRepoCompanion(manifestBase); err != nil {
+			return false, fmt.Errorf("the manifest destination %s also carries the managed own companion: %w", manifestBase, err)
+		}
+	}
 	manifestKey := opts.ManifestKey
 	if manifestKey == "" {
 		manifestKey = config.DefaultManifestKey
@@ -186,10 +220,12 @@ func governedActions() (map[string]bool, error) {
 // a stale compiled-in binary would otherwise miss.
 //
 // ownRepo threads generate.Plan's own-repo variant: RunOwnRepo regenerates
-// cascade's own tree, whose reconcile companion must stay the self-hosted
-// variant (WithOwnRepo), never the downstream third-party one a mode-less Plan
-// would emit — a mode flip here would silently re-address cascade's own
-// self-install to the upstream distribution.
+// cascade's own tree, whose reconcile lane emits the downstream detector and
+// its downstream companion (the companion stays a workflow_run listener on
+// the generated "Cascade Reconcile Check" detector) alongside the dedicated
+// self-hosted own companion pin-reconcile.yaml — the only writer carrying the
+// self-hosted self-install, which a mode-less or wrong-pairing render would
+// silently re-address to the upstream distribution.
 //
 // cliInstall is the explicit CLI install mode threaded from the caller (the
 // generated companion's --cli-install flag; see Options.CLIInstall). It is
@@ -225,6 +261,25 @@ func regenerate(manifestPath, manifestKey, pinOverridesPath string, ownRepo bool
 		}
 	}
 	return nil
+}
+
+// sameDirectory reports whether two directory spellings resolve to the same
+// cleaned absolute path. The comparison is textual (no symlink resolution):
+// the guard reads the companion file under either spelling, so a layout a
+// textual comparison misses only costs one redundant read, never a skipped
+// check.
+func sameDirectory(a, b string) bool {
+	if !filepath.IsAbs(a) {
+		if abs, err := filepath.Abs(a); err == nil {
+			a = abs
+		}
+	}
+	if !filepath.IsAbs(b) {
+		if abs, err := filepath.Abs(b); err == nil {
+			b = abs
+		}
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 // validateCLIInstallMode rejects an unrecognized CLI install mode before any
