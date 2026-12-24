@@ -172,8 +172,9 @@ A `Migration` section is added to any release that bumps `schema_version`.
   recorded a build leaf's sha without a marker — only when that build
   captured an id — and the legacy no-environment writer recorded only the
   aggregate; a build that never succeeded has no leaf at all) means
-  "baseline unknown": the build is reselected once under the rebuild-once
-  policy and a log line says so. The marker attests that the revision built;
+  "baseline unknown": the build re-runs on every dispatch until it provably
+  succeeds — even if its trigger paths did not change — and a log line says
+  so. The marker attests that the revision built;
   it is not proof of where `artifact_id` came from, so quiesce pre-upgrade
   writers before trusting ids. The generated
   Update Manifest step and orchestrate setup ship together: the writer now
@@ -187,9 +188,9 @@ A `Migration` section is added to any release that bumps `schema_version`.
   finalize step are disjoint (`DEPLOY_RESULT_`, `BUILD_RESULT_`,
   `BUILD_ARTIFACT_`), so a deploy named like a build can no longer emit a
   duplicate key actionlint rejects. The #351 no-change skip survives,
-  anchored on the proven leaf; aggregate-only legacy rows rebuild once per
-  unproven build and then re-anchor, so the setup CLI and generated workflows
-  must be upgraded together, and an old writer kept running against a new
+  anchored on the proven leaf; aggregate-only legacy rows re-run per
+  unproven build until one succeeds and then re-anchor, so the setup CLI and
+  generated workflows must be upgraded together, and an old writer kept running against a new
   manifest keeps re-running its unproven builds until quiesced. (#729)
 - **promote:** `release_build.disabled: true` now actually turns off release
   management during promotion. The generated promote workflow for a disabled
