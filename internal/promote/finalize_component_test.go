@@ -143,7 +143,7 @@ func TestFinalizer_WriteConfig_SingleComponent_ByteIdentical(t *testing.T) {
 	require.NoError(t, err)
 	finB.SetActor("promoter")
 	finB.SetPromotionResult(promotionForComponent("prod", "prodsha", "v1.0.0"))
-	finB.updateState()
+	require.NoError(t, finB.updateState())
 	ref, err := config.WriteManifestState([]byte(flat), config.DefaultManifestKey, finB.cicdFile.State, finB.cicdFile.LatestRelease)
 	require.NoError(t, err)
 
@@ -238,7 +238,7 @@ func TestFinalizer_ConcurrentFinalize_SiblingSurvivesThrough409Reapply(t *testin
 	require.NoError(t, err)
 	fin.SetActor("checkout-bot")
 	fin.SetPromotionResult(promotionForComponent("prod", "checkoutprodsha", "v1.4.0"))
-	fin.updateState()
+	require.NoError(t, fin.updateState())
 
 	require.NoError(t, fin.writeStateViaAPI("chore: update state"))
 	require.Equal(t, 2, client.puts, "expected exactly one 409 retry")
@@ -275,7 +275,7 @@ func TestFinalizer_ComponentReapply_Idempotent(t *testing.T) {
 	require.NoError(t, err)
 	fin.SetActor("promoter")
 	fin.SetPromotionResult(promotionForComponent("prod", "checkoutsha", "v1.4.0"))
-	fin.updateState()
+	require.NoError(t, fin.updateState())
 
 	mutate := fin.stateMutation(config.DefaultManifestKey)
 	first, err := mutate([]byte(componentManifest))

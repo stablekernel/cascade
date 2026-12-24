@@ -29,6 +29,36 @@ const (
 	ModeCascade PromotionMode = "cascade"
 )
 
+// DeployOnlyProtocolV1 names the deploy-only handshake's wire protocol. A
+// promotion result carries it (and the matching Pairs envelope) only when the
+// preflight ran the deploy-only handshake — release_build.disabled preflights
+// that accepted --require-deploy-only-v1. Protocol membership is explicit, so
+// neither the preflight nor the finalize infers it from whether the result
+// happens to carry per-hop deploy lists.
+const DeployOnlyProtocolV1 = "deploy-only-v1"
+
+// DeployPairPlan is one planned (environment, deploy) pair of a deploy-only
+// promotion: the pair identity, the revision the hop deploys, the version
+// label it carries, and the pre-operation revision a rollback of the pair
+// must restore. The preflight handshake snapshots every planned pair before
+// any mutation, and the finalize re-checks the live manifest against these
+// snapshots before recording state, so a stale plan cannot overwrite a
+// revision the environment moved to after planning.
+type DeployPairPlan struct {
+	Environment string `json:"env"`
+	Deploy      string `json:"deploy"`
+	// SHA is the revision this pair's deploy callback receives for the hop.
+	SHA string `json:"sha"`
+	// Version is the version label the hop records alongside SHA.
+	Version string `json:"version,omitempty"`
+	// RollbackSHA is the pair's pre-operation revision: the deploy's own
+	// recorded SHA when it had one, the environment pointer otherwise.
+	RollbackSHA string `json:"rollback_sha"`
+	// PriorVersion is the deploy row's pre-operation version label, bound so
+	// the finalize can detect a leaf edited in place at the same SHA.
+	PriorVersion string `json:"prior_version,omitempty"`
+}
+
 // EnvPromotion describes what should happen for a single environment
 type EnvPromotion struct {
 	Environment string `json:"environment"`
@@ -36,6 +66,23 @@ type EnvPromotion struct {
 	SHA         string `json:"sha"`
 	Version     string `json:"version"`
 	NeedsDeploy bool   `json:"needs_deploy"`
+
+	// Deploy-only handshake (release_build.disabled preflights only). Both
+	// fields are empty on every enabled-mode promotion and on every marker
+	// promotion, so the enabled and single-hop callers see byte-identical
+	// JSON. ExpectedDeploys names the deploys preflight planned for THIS
+	// hop (source→environment), computed from the pre-operation snapshot;
+	// RollbackSHA is the environment's pre-promotion SHA, the revision a
+	// rollback of this hop must restore. A hop with no planned deploys
+	// carries an empty (but non-nil, in the handshake receipt below)
+	// ExpectedDeploys so finalize can distinguish "planned nothing" from
+	// "plan not computed".
+	ExpectedDeploys []string `json:"expected_deploys,omitempty"`
+	RollbackSHA     string   `json:"rollback_sha,omitempty"`
+	// RollbackVersion is the environment pointer's pre-operation version
+	// label, bound alongside RollbackSHA so the finalize can detect a leaf
+	// edited in place at the same SHA.
+	RollbackVersion string `json:"rollback_version,omitempty"`
 }
 
 // PromotionResult is the output of a promotion operation
@@ -53,6 +100,27 @@ type PromotionResult struct {
 	ReleaseData    *ReleaseData   `json:"release_data,omitempty"`
 	ProdDeployment *EnvPromotion  `json:"prod_deployment,omitempty"`
 	Error          string         `json:"error,omitempty"`
+
+	// Deploy-only wire protocol (release_build.disabled preflights that ran
+	// the handshake only). Empty on every enabled-mode result: the envelope is
+	// omitted unless the handshake ran, and protocol membership is never
+	// inferred from whether per-hop deploy lists happen to be present.
+	Protocol string `json:"protocol,omitempty"`
+	// Pairs is the explicit envelope of every planned (environment, deploy)
+	// pair with its pre-operation rollback revision. Non-nil whenever the
+	// handshake ran — an entirely filtered plan carries a pointer to an empty
+	// slice, never a null or absent field, so an empty plan is data rather
+	// than an missing annotation. Nil on enabled-mode results.
+	Pairs *[]DeployPairPlan `json:"pairs,omitempty"`
+
+	// PlanDigest binds a preflight's promotion plan to the finalize that
+	// applies it (deploy-only handshake, release_build.disabled preflights
+	// only): the sha256 of the canonical promotions JSON. The generated
+	// finalize forwards the preflight step's plan_digest output and the
+	// finalizer recomputes the digest from the promotion result it received,
+	// refusing a mismatch so a finalize can never apply a plan other than
+	// the one the preflight step that produced its other outputs computed.
+	PlanDigest string `json:"plan_digest,omitempty"`
 }
 
 // ReleaseData contains info for release management
@@ -143,16 +211,27 @@ func NewPromoter(opts PromoterOptions, options ...Option) (*Promoter, error) {
 // so an overlaid row is never round-tripped back to the manifest as a flat
 // state.<env> node. An empty manifestKey resolves to config.DefaultManifestKey.
 func overlayComponentState(cicdFile *config.CICDFile, configPath, manifestKey, component string) error {
+	_, err := overlayComponentStateLoaded(cicdFile, configPath, manifestKey, component)
+	return err
+}
+
+// overlayComponentStateLoaded is overlayComponentState for the finalizer
+// constructor: it returns exactly the rows the overlay loaded, from the same
+// single disk read, so the validated component baseline is captured from the
+// load itself instead of being inferred from another read. The returned rows
+// are the live pointers installed into the state map; a snapshot caller must
+// serialize them (marshalEnvStateYAML) at capture time.
+func overlayComponentStateLoaded(cicdFile *config.CICDFile, configPath, manifestKey, component string) (map[string]*config.EnvState, error) {
 	if component == "" {
-		return nil
+		return nil, nil
 	}
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
-		return fmt.Errorf("failed to read config for component state: %w", err)
+		return nil, fmt.Errorf("failed to read config for component state: %w", err)
 	}
 	compState, err := config.ReadComponentState(raw, manifestKey, component)
 	if err != nil {
-		return fmt.Errorf("failed to read component state: %w", err)
+		return nil, fmt.Errorf("failed to read component state: %w", err)
 	}
 	if cicdFile.State == nil {
 		cicdFile.State = make(map[string]*config.EnvState)
@@ -160,7 +239,7 @@ func overlayComponentState(cicdFile *config.CICDFile, configPath, manifestKey, c
 	for env, st := range compState {
 		cicdFile.State[env] = st
 	}
-	return nil
+	return compState, nil
 }
 
 // applyResolvedComponentConfig swaps the working config for the named
@@ -237,24 +316,51 @@ func (p *Promoter) Promote(mode PromotionMode, target string) (*PromotionResult,
 // If force=true, continues to next env even if current step fails.
 // State is committed for successful steps (partial commit on force+failure).
 func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
-	envs := p.cicdFile.Config.EnvironmentNames()
+	// Release management gate: release_build.disabled turns off every
+	// release-management side effect (release objects, RC-tag stripping, the
+	// virtual publish boundary). Promotion itself keeps working over the real
+	// environment ladder.
+	releaseEnabled := releaseManagementEnabled(p.cicdFile)
 
 	// Handle no-environment mode (library/CLI projects)
 	// Use implicit environments: prerelease → release
-	if len(envs) == 0 {
+	if len(p.cicdFile.Config.EnvironmentNames()) == 0 {
 		return p.noEnvironmentPromotion()
+	}
+
+	// The promotion ladder. With release management disabled the literal
+	// "release" marker is excluded (config.PromotionLadderNames): the walk
+	// then plans every real hop, including the pair the marker used to
+	// interrupt, instead of reporting deployments up to date across it.
+	envs := p.cicdFile.Config.EnvironmentNames()
+	if !releaseEnabled {
+		envs = p.cicdFile.Config.PromotionLadderNames()
+		// A disabled manifest whose only declared environment is the literal
+		// "release" marker filters to an empty ladder: a disabled manifest
+		// never maintains the marker, so there is no environment to promote
+		// into. Refuse before the prod-position lookup below indexes the empty
+		// slice (an enabled manifest with the same shape takes its normal path
+		// — the marker is a live virtual env there, and the up-to-date check
+		// below reports it as such).
+		if len(envs) == 0 {
+			return &PromotionResult{
+				Success: false,
+				Mode:    ModeDefault,
+				Error:   "release management is disabled (release_build.disabled: true) and the manifest declares no promotable environments (only the \"release\" marker, which a disabled manifest never maintains); nothing to promote",
+			}, nil
+		}
 	}
 
 	// Snapshot current state; include "release" since it's a virtual env
 	// in the chain but isn't necessarily in the env list.
 	preState := make(map[string]*config.EnvState)
 	for _, env := range envs {
-		if state, ok := p.cicdFile.State[env]; ok {
+		if state, ok := p.cicdFile.State[env]; ok && state != nil {
 			stateCopy := *state
 			preState[env] = &stateCopy
 		}
 	}
-	if state, ok := p.cicdFile.State["release"]; ok {
+	if state, ok := p.cicdFile.State["release"]; ok && state != nil {
 		stateCopy := *state
 		preState["release"] = &stateCopy
 	}
@@ -271,7 +377,13 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 	// Role-aware, positional by default: role: on an environments entry moves the
 	// release/prerelease markers; unset roles keep the last/second-from-last
 	// positional defaults, so a manifest without roles behaves exactly as before.
+	// With release management disabled the final deployment environment is the
+	// filtered ladder's last entry: a literal "release" entry is the marker, not
+	// a deployment target, so the last real environment is the walk's end.
 	prodEnv := p.cicdFile.Config.ReleaseEnvironment()
+	if !releaseEnabled {
+		prodEnv = envs[len(envs)-1]
+	}
 	releaseIdx := indexOf(envs, "release")
 	var prereleaseEnv string
 	if releaseIdx > 0 {
@@ -297,7 +409,10 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 
 		// Skip "release" as a target if it's literally in the env list. The
 		// release marker is advanced via the publish path, not as a normal env.
-		if targetEnv == "release" {
+		// With release management disabled the marker is never maintained, so a
+		// marker row is also skipped as a SOURCE: its recorded state is stale
+		// publish bookkeeping, not a deployable version.
+		if targetEnv == "release" || (!releaseEnabled && sourceEnv == "release") {
 			continue
 		}
 
@@ -330,7 +445,11 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 		// advancing state[prodEnv] here, advance the virtual "release" env
 		// (state marker + publish action). State[prodEnv] is left untouched;
 		// a subsequent default-mode invocation handles release→prod.
-		if sourceEnv == prereleaseEnv && targetEnv == prodEnv {
+		//
+		// With release management disabled there is no publish boundary: the
+		// prerelease→prod crossing is a plain env-pair advance (the fall-through
+		// below), carrying the source version — RC suffix included — unchanged.
+		if releaseEnabled && sourceEnv == prereleaseEnv && targetEnv == prodEnv {
 			// Skip if state[release] is already at sourceState.SHA. The
 			// publish was completed by a prior invocation. Without this, a
 			// repeat default-mode call would re-emit a no-op publish promo
@@ -393,7 +512,7 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 			p.cicdFile.State[targetEnv].CommittedBy = p.actor
 		}
 
-		if targetEnv == prereleaseEnv {
+		if releaseEnabled && targetEnv == prereleaseEnv {
 			result.ReleaseAction = "prerelease"
 			result.ReleaseData = &ReleaseData{
 				SHA:        sourceState.SHA,
@@ -405,8 +524,9 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 
 	// Handle "release" state marker when "release" is literally in the env list.
 	// This path matches the implicit-chain semantics for env lists that
-	// explicitly include the marker.
-	if releaseIdx > 0 && prereleaseEnv != "" {
+	// explicitly include the marker. Gated on release management: a disabled
+	// manifest never maintains the marker.
+	if releaseEnabled && releaseIdx > 0 && prereleaseEnv != "" {
 		sourceState := preState[prereleaseEnv]
 		if sourceState != nil && sourceState.SHA != "" {
 			// Publish-path assertion: the SHA reaching the release marker (and
@@ -451,7 +571,9 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 	// publish first; if release is ahead of prod and there's no upstream
 	// work, we deploy. (When "release" is in the env list literally, the
 	// env walk handles release→prod naturally so this fallback is skipped.)
-	if len(promotions) == 0 && releaseIdx == -1 {
+	// Gated on release management: a disabled manifest never deploys from the
+	// release marker, whose state is stale publish bookkeeping.
+	if len(promotions) == 0 && releaseIdx == -1 && releaseEnabled {
 		releaseState := preState["release"]
 		prodState := preState[prodEnv]
 		if releaseState != nil && releaseState.SHA != "" {
@@ -505,10 +627,151 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 	return result, nil
 }
 
+// releaseManagementEnabled reports whether the working config still drives
+// GitHub release management (release objects, RC-tag stripping, the virtual
+// publish boundary). A nil manifest or nil config defaults to enabled, matching
+// config.TrunkConfig.ReleaseEnabled's documented default. Both the promotion
+// runtime and the finalizer share this gate so a component with
+// release_build.disabled: true promotes over its real environment ladder
+// without producing any release-management side effect.
+func releaseManagementEnabled(cicdFile *config.CICDFile) bool {
+	return cicdFile == nil || cicdFile.Config == nil || cicdFile.Config.ReleaseEnabled()
+}
+
+// validateDeployOnlyRuntimeShape refuses the manifest and request shapes the
+// deploy-only promotion cannot represent, before any callback is dispatched
+// or any state recorded. It is the runtime half of the generation-time
+// refusals (validateDeployOnlyConfig): an old generated workflow running a
+// new CLI fails here, before any deploy, instead of planning a hop the
+// graph cannot execute soundly.
+//
+// Refused, with the operator decision each needs:
+//   - external deploy lanes: the deploy-only graph binds every hop to a
+//     local (deploy, environment) pair with its own pre-operation revision,
+//     rollback identity and recorded state; the external config carries
+//     none of that. External build callbacks are unaffected.
+//   - force: a deploy-only plan sequences its hops behind explicit
+//     barriers; force's continue-past-failure has no sound per-hop
+//     representation, so the request is refused instead of skipping a
+//     failed hop's barrier.
+//   - rollout strategy on a deploy: fail-fast/max-parallel are matrix
+//     semantics the static per-destination graph does not emit.
+//   - ambiguous identifier mappings: two deploys or two environments that
+//     fold to the same env var key would share result variables.
+//   - operator-wired environment/sha inputs: they would override the per-hop
+//     identity the graph binds.
+//   - rollback-on-failure with no proven prior revision: a planned pair
+//     with no pre-operation revision cannot be compensated; the operator
+//     must explicitly dispatch with rollback_on_failure=false for a virgin
+//     target rather than the graph silently skipping the rollback.
+func validateDeployOnlyRuntimeShape(cfg *config.TrunkConfig, promoResult *PromotionResult) error {
+	if cfg == nil {
+		return fmt.Errorf("--require-deploy-only-v1 requires a resolved manifest config")
+	}
+	var errs []string
+	external := 0
+	for _, ext := range cfg.External {
+		external += len(ext.Deploys)
+	}
+	if external > 0 {
+		errs = append(errs, fmt.Sprintf("release_build.disabled promotion cannot represent external deploy lanes (a per-hop revision, rollback identity and recorded state do not exist for them); remove the external deploys block or re-enable release management (%d external deploy(s) configured)", external))
+	}
+	if promoResult != nil && promoResult.Force {
+		errs = append(errs, "--force has no sound per-hop representation in a release_build.disabled promotion (the plan sequences its hops behind barriers that a failure blocks); re-dispatch without force")
+	}
+	deployKeys := make(map[string]string)
+	for i := range cfg.Deploys {
+		d := &cfg.Deploys[i]
+		key := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+		if prev, ok := deployKeys[key]; ok {
+			errs = append(errs, fmt.Sprintf("deploy identifier %q is ambiguous: %q and %q fold to the same env var key; rename one", key, prev, d.Name))
+		}
+		deployKeys[key] = d.Name
+		if r := d.Rollout; r != nil && (r.MaxParallel > 0 || (r.FailFast != nil && *r.FailFast)) {
+			errs = append(errs, fmt.Sprintf("deploy-%s sets a rollout strategy (fail-fast/max-parallel) that the release_build.disabled graph cannot represent; remove the rollout block or re-enable release management", d.Name))
+		}
+		for _, reserved := range []string{"environment", "sha"} {
+			if _, ok := d.Inputs[reserved]; ok {
+				errs = append(errs, fmt.Sprintf("deploy-%s wires %q under inputs:, which would override the per-hop %s the release_build.disabled graph binds; remove the input or re-enable release management", d.Name, reserved, reserved))
+			}
+		}
+	}
+	envKeys := make(map[string]string)
+	for _, name := range cfg.PromotionLadderNames() {
+		key := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+		if prev, ok := envKeys[key]; ok {
+			errs = append(errs, fmt.Sprintf("environment identifier %q is ambiguous: %q and %q fold to the same env var key; rename one", key, prev, name))
+		}
+		envKeys[key] = name
+	}
+	// Full composed pair keys: the graph reads one
+	// DEPLOY_RESULT_<DEPLOY>__<ENV> variable per (deploy, destination) pair,
+	// and two pairs whose distinct halves join identically — deploy "api" in
+	// "b--c" and deploy "api--b" in "c" — compose the same variable, so the
+	// finalize could not tell their results apart. Refused before any
+	// callback is dispatched or state recorded, mirroring the generation-time
+	// catalogue check over the same destination set (the ladder after its
+	// first entry).
+	pairKeys := make(map[string]string)
+	dests := cfg.PromotionLadderNames()
+	if len(dests) > 1 {
+		dests = dests[1:]
+	} else {
+		dests = nil
+	}
+	for i := range cfg.Deploys {
+		d := &cfg.Deploys[i]
+		deployKey := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+		for _, env := range dests {
+			envKey := strings.ToUpper(strings.ReplaceAll(env, "-", "_"))
+			composed := deployKey + "__" + envKey
+			owner := d.Name + " in " + env
+			if prev, ok := pairKeys[composed]; ok {
+				errs = append(errs, fmt.Sprintf("pair identifier %q is ambiguous: %q and %q compose the same result key; rename one so every (deploy, environment) pair has a distinct composed key", composed, prev, owner))
+			}
+			pairKeys[composed] = owner
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("release_build.disabled promotion refusers:\n  - %s", strings.Join(errs, "\n  - "))
+	}
+	return nil
+}
+
+// refuseRollbackRequiredVirginPair rejects a rollback-on-failure request over
+// a planned pair whose pre-operation revision is unknown: the pair cannot be
+// compensated, so the operator must explicitly dispatch with
+// rollback_on_failure=false for a virgin target instead of the graph
+// silently skipping the rollback. Called after the handshake has snapshotted
+// the planned pairs.
+func refuseRollbackRequiredVirginPair(pairs []DeployPairPlan, rollbackOnFailure bool) error {
+	if !rollbackOnFailure {
+		return nil
+	}
+	for _, pair := range pairs {
+		if pair.RollbackSHA == "" {
+			return fmt.Errorf("rollback-on-failure is requested but the planned pair %s in %q has no recorded pre-operation revision to restore; for a first deployment re-dispatch with rollback_on_failure=false, or seed the environment's state with its current revision", pair.Deploy, pair.Environment)
+		}
+	}
+	return nil
+}
+
 // noEnvironmentPromotion handles promotion for library/CLI projects with no environments.
 // Uses implicit environments: prerelease → release
 // This publishes a draft prerelease as a final release.
 func (p *Promoter) noEnvironmentPromotion() (*PromotionResult, error) {
+	// Refuse before any mutation: the no-environment mode exists to publish a
+	// final release (prerelease → release). With release management disabled
+	// there is nothing this mode can do, so an explicit request must fail loudly
+	// rather than mutate state.
+	if !releaseManagementEnabled(p.cicdFile) {
+		return &PromotionResult{
+			Success: false,
+			Mode:    ModeDefault,
+			Error:   "release management is disabled (release_build.disabled: true); no-environment promotion only publishes releases",
+		}, nil
+	}
+
 	timestamp := time.Now().UTC().Format(time.RFC3339)
 
 	// Get prerelease state
@@ -633,8 +896,30 @@ func (p *Promoter) cascadePromotion(target string) (*PromotionResult, error) {
 	}
 
 	envs := p.cicdFile.Config.EnvironmentNames()
+	if !releaseManagementEnabled(p.cicdFile) {
+		envs = p.cicdFile.Config.PromotionLadderNames()
+	}
 	sourceIdx := indexOf(envs, sourceEnv)
 	targetIdx := indexOf(envs, targetEnv)
+
+	// Refuse release-marker endpoints before any mutation: with release
+	// management disabled the "release" marker is never maintained, so an
+	// explicit request to promote from or to it has no honest meaning. The
+	// default mode ignores the marker as a deployment instead; an explicit
+	// endpoint request is a direct ask, so it is refused loudly.
+	if !releaseManagementEnabled(p.cicdFile) && (sourceEnv == "release" || targetEnv == "release") {
+		endpoint := sourceEnv
+		if targetEnv == "release" {
+			endpoint = targetEnv
+		}
+		return &PromotionResult{
+			Success:   false,
+			Mode:      ModeCascade,
+			Target:    target,
+			IsCascade: true,
+			Error:     fmt.Sprintf("release management is disabled (release_build.disabled: true); %q is the release-management marker and cannot be a promotion endpoint", endpoint),
+		}, nil
+	}
 
 	// Validate path
 	if sourceIdx == -1 {
@@ -685,6 +970,9 @@ func (p *Promoter) cascadePromotion(target string) (*PromotionResult, error) {
 	}
 	prodEnv := p.cicdFile.Config.ReleaseEnvironment()
 	semVersion := p.stripPreRelease(sourceState.Version)
+	// Release-management gate for the walk below: a disabled manifest has no
+	// publish boundary, no release-marker promotion, and no RC-suffix strip.
+	releaseEnabled := releaseManagementEnabled(p.cicdFile)
 
 	// Build promotions for envs[sourceIdx+1..targetIdx]. Materialize "release"
 	// as its own promotion either when it's in the env list or when crossing
@@ -695,19 +983,26 @@ func (p *Promoter) cascadePromotion(target string) (*PromotionResult, error) {
 		env := envs[i]
 
 		if env == "release" {
-			promotions = append(promotions, EnvPromotion{
-				Environment: "release",
-				SourceEnv:   sourceEnv,
-				SHA:         sourceState.SHA,
-				Version:     semVersion,
-				NeedsDeploy: false,
-			})
+			// The release marker is release-management bookkeeping. Under
+			// disabled release management it is never maintained and never
+			// deployed into, so the walk skips it and promotes across it
+			// (dev → prod over [dev, release, prod] is one atomic hop).
+			if releaseEnabled {
+				promotions = append(promotions, EnvPromotion{
+					Environment: "release",
+					SourceEnv:   sourceEnv,
+					SHA:         sourceState.SHA,
+					Version:     semVersion,
+					NeedsDeploy: false,
+				})
+			}
 			continue
 		}
 
 		// Crossing into prodEnv when "release" isn't already in the env list:
-		// insert the publish step (release marker) before prod.
-		if env == prodEnv && releaseIdx == -1 && envs[i-1] == prereleaseEnv {
+		// insert the publish step (release marker) before prod. Gated on
+		// release management: without it the publish boundary does not exist.
+		if releaseEnabled && env == prodEnv && releaseIdx == -1 && envs[i-1] == prereleaseEnv {
 			promotions = append(promotions, EnvPromotion{
 				Environment: "release",
 				SourceEnv:   sourceEnv,
@@ -718,9 +1013,11 @@ func (p *Promoter) cascadePromotion(target string) (*PromotionResult, error) {
 		}
 
 		// Version: stripped on the publish env (where the final semver lands),
-		// otherwise the source's RC version is carried forward.
+		// otherwise the source's RC version is carried forward. With release
+		// management disabled there is no publish env, so the source version —
+		// RC suffix included — carries through every hop unchanged.
 		v := sourceState.Version
-		if env == publishEnv || env == prodEnv {
+		if releaseEnabled && (env == publishEnv || env == prodEnv) {
 			v = semVersion
 		}
 		promotions = append(promotions, EnvPromotion{
@@ -752,21 +1049,25 @@ func (p *Promoter) cascadePromotion(target string) (*PromotionResult, error) {
 		FinalEnv:   promotions[len(promotions)-1].Environment,
 	}
 
-	// Set release action based on what environments are being promoted
+	// Set release action based on what environments are being promoted.
+	// Gated on release management: a disabled promotion produces no release
+	// action or release data at all.
 	finalEnv := promotions[len(promotions)-1].Environment
-	if finalEnv == publishEnv || finalEnv == prodEnv || (parts[1] == "release" && releaseIdx > 0) {
-		result.ReleaseAction = "publish"
-		result.ReleaseData = &ReleaseData{
-			SHA:        sourceState.SHA,
-			RCVersion:  sourceState.Version,
-			SemVersion: semVersion,
-		}
-	} else if finalEnv == prereleaseEnv {
-		result.ReleaseAction = "prerelease"
-		result.ReleaseData = &ReleaseData{
-			SHA:        sourceState.SHA,
-			RCVersion:  sourceState.Version,
-			SemVersion: semVersion,
+	if releaseEnabled {
+		if finalEnv == publishEnv || finalEnv == prodEnv || (parts[1] == "release" && releaseIdx > 0) {
+			result.ReleaseAction = "publish"
+			result.ReleaseData = &ReleaseData{
+				SHA:        sourceState.SHA,
+				RCVersion:  sourceState.Version,
+				SemVersion: semVersion,
+			}
+		} else if finalEnv == prereleaseEnv {
+			result.ReleaseAction = "prerelease"
+			result.ReleaseData = &ReleaseData{
+				SHA:        sourceState.SHA,
+				RCVersion:  sourceState.Version,
+				SemVersion: semVersion,
+			}
 		}
 	}
 

@@ -621,6 +621,7 @@ cascade promote preflight \
 | `--deploys` | string | `all` | Deploys to promote (comma-separated names or `all`) |
 | `--rollback-on-failure` | bool | true | Revert successful deploys if any fails |
 | `--allow-downgrade` | bool | false | Permit promoting an older version onto an env (a downgrade). Blocked by default; prod always requires this flag |
+| `--require-deploy-only-v1` | bool | false | Run the deploy-only handshake (`release_build.disabled` manifests): proves release management is disabled, plans every hop at its own revision, and binds the plan with a digest and the running binary's sha256. A disabled generated workflow always passes it; manual dispatches may pass it explicitly |
 
 A promotion that would place a strictly older semver version onto an env than the version
 it currently holds is a downgrade. Preflight blocks it by default, naming both versions and
@@ -666,6 +667,9 @@ cascade promote finalize \
 | `--repo` | string | No | Repository (`owner/name`) for job query |
 | `--run-id` | string | No | Workflow run id for job query |
 | `--commit-push` | bool | No | Commit and push state changes |
+| `--require-deploy-only-v1` | bool | No | Require the deploy-only handshake (`release_build.disabled` manifests): binds the finalize to the preflight's exact plan and binary before any state write |
+| `--plan-digest` | string | No | The preflight step's `plan_digest` output (required with `--require-deploy-only-v1`) |
+| `--expected-cli-sha256` | string | No | The preflight step's `cli_sha256` output; the finalize refuses a binary identity mismatch before any state write |
 
 Deploy outcomes are read from the `DEPLOY_RESULT_<NAME>` environment variables the
 generated finalize step sets from each deploy job's conclusion (falling back to a

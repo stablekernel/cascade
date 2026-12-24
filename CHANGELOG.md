@@ -17,6 +17,58 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **promote:** `release_build.disabled: true` now actually turns off release
+  management during promotion. The generated promote workflow for a disabled
+  component emitted the full release flow — changelog, release object
+  create/update/prerelease/publish, release-build dispatch, publish callback —
+  byte-identical to an enabled one, and the promotion runtime planned a virtual
+  publish at the prerelease-to-prod boundary, stripped the RC suffix, and could
+  deploy a stale release marker to prod. A disabled component now promotes over
+  its real environment ladder: every version carries through unchanged, no
+  release step is generated, no release record is written, and a promotion
+  result still carrying release bookkeeping is refused before any state
+  mutation. Deploys, state recording and rollback still run, but the disabled
+  promotion now refuses the shapes its per-hop graph cannot represent:
+  external deploy lanes, a deploy `rollout` strategy (`fail_fast`/
+  `max_parallel`), an operator-wired `environment` or `sha` deploy input,
+  `--force`, and a first promotion into an environment with no recorded
+  revision while rollback-on-failure is requested (dispatch with
+  `rollback_on_failure: false`, or seed the environment's state). Each
+  refusal names the fix. Enabled (default) output is byte-identical.
+- **promote:** A `release_build.disabled` component's promotion now plans and
+  executes every hop of a multi-environment promotion at its own revision:
+  each hop's deploy receives that hop's source revision, each hop's rollback
+  restores that hop's pre-promotion revision, and recorded state reflects
+  what each environment actually runs instead of broadcasting one hop's
+  success across the plan. Disabled preflight and finalize calls carry a
+  `--require-deploy-only-v1` handshake — the preflight proves the config
+  disables release management and binds the plan with a digest and binary
+  identity the finalize re-verifies before any state write — and both
+  commands refuse a disabled manifest that does not acknowledge it. The
+  mixed-version matrix: an old workflow plus old binary is unmodified and
+  can still publish release records for a disabled component, so upgrade
+  promptly; a regenerated workflow plus an old binary fails the preflight
+  step on the unknown flag, before any deploy; an old workflow plus a new
+  binary is refused at the promote commands, before any deploy or state
+  write. Upgrade the `cli_version` pin and regenerate the workflows as one
+  unit; do not run a mixed set against a disabled component. Note that an
+  unset or `latest` `cli_version` always lands in the old-CLI side of that
+  matrix: it resolves to the built-in default pin, which predates the
+  handshake flag.
+- **config:** generating or validating a multi-environment manifest with a
+  `release_build.disabled` component and no explicit `cli_version` is now
+  refused, before any file is written. The disabled promote workflow's
+  preflight passes `--require-deploy-only-v1`, and the built-in default pin
+  that an unset or `latest` value resolves to predates that flag — every
+  promotion of the regenerated workflow would fail preflight before any
+  deploy. Pin an explicit `cli_version` (a conscious operator choice: the
+  validation does not compare against the built-in default, so an explicit
+  older version stays accepted and an incompatible one fails closed at
+  preflight) or re-enable release management. `checks_only` already required
+  the same explicit pin.
+
 ### Added
 
 - **generate:** a `cli_source` manifest field (#679) names the `owner/repo`

@@ -19,6 +19,14 @@ type Runner struct {
 	ctx                *ExecutionContext
 	harness            *Harness // The existing harness for infra
 	lastWorkflowResult *ExtendedWorkflowResult
+	// workflowRunSeq counts every workflow run recorded, and
+	// stepWorkflowRunSeq snapshots the count before each step executes. A
+	// require_logs assertion is only satisfied by a run produced by the SAME
+	// step that asserts it: a non-workflow step (commit, verify, plan, ...) runs
+	// nothing, so letting it read the previous step's receipts would make a
+	// stale receipt list silently green.
+	workflowRunSeq     uint64
+	stepWorkflowRunSeq uint64
 	// Hotfix apply bookkeeping, carried across steps so merge_pr,
 	// resolve_conflict, and hotfix_merged can act on the most recent apply.
 	lastPRIndex         int64            // PR index opened by the most recent hotfix_apply
@@ -45,6 +53,16 @@ func NewRunner(t *testing.T, h *Harness) *Runner {
 		harness:            h,
 		verifyFixtureFiles: make(map[string]bool),
 	}
+}
+
+// recordWorkflowResult stores a freshly produced workflow run for step
+// assertions and stamps it as the runner's newest run. Every workflow-running
+// step action funnels through here so a require_logs assertion can tell a run
+// produced by the asserting step from a stale result a non-workflow step left
+// behind.
+func (r *Runner) recordWorkflowResult(result *ExtendedWorkflowResult) {
+	r.workflowRunSeq++
+	r.lastWorkflowResult = result
 }
 
 // ValidateScenario validates a scenario before execution
@@ -199,6 +217,9 @@ func (r *Runner) Run(ctx context.Context, scenario *MultiStepScenario) error {
 
 		// Snapshot state before step for "unchanged" assertions
 		preState := r.ctx.Clone()
+		// Snapshot the workflow-run count so require_logs can tell this step's
+		// receipts from a previous step's stale result.
+		r.stepWorkflowRunSeq = r.workflowRunSeq
 
 		if err := r.executeStep(ctx, &step, scenario.Config); err != nil {
 			return fmt.Errorf("step %d (%s) failed: %w", i+1, step.Name, err)
@@ -774,6 +795,38 @@ func componentStateKey(component, env string) string {
 	return "components/" + component + "/" + env
 }
 
+// latestReleaseEnvKey is the env key a component's latest_release pointer is
+// recorded under in the composite addressing (components/<name>/latest_release),
+// mirroring the manifest's latest_release.components.<name> row.
+const latestReleaseEnvKey = "latest_release"
+
+// componentLatestYAML is the subset of a component's latest_release pointer the
+// harness reads back from latest_release.components.<name>.
+type componentLatestYAML struct {
+	SHA     string `yaml:"sha"`
+	Version string `yaml:"version"`
+}
+
+// parseComponentLatestReleases parses latest_release.components.<name> from a
+// manifest in the same fresh reload the component state parse uses. It returns
+// one pointer row per component that has one; a component with no row is simply
+// absent, so a wiped assertion observes the absence.
+func parseComponentLatestReleases(manifestContent, manifestKey string) (map[string]componentLatestYAML, error) {
+	var doc map[string]struct {
+		LatestRelease struct {
+			Components map[string]componentLatestYAML `yaml:"components"`
+		} `yaml:"latest_release"`
+	}
+	if err := yaml.Unmarshal([]byte(manifestContent), &doc); err != nil {
+		return nil, err
+	}
+	section, ok := doc[manifestKey]
+	if !ok {
+		return nil, nil
+	}
+	return section.LatestRelease.Components, nil
+}
+
 // componentEnvStateYAML is the subset of a component's per-env manifest row the
 // harness reads back. It mirrors the flat env row parsed in syncStateFromGitea.
 type componentEnvStateYAML struct {
@@ -1101,7 +1154,7 @@ func (r *Runner) executeRunWorkflow(ctx context.Context, config Config, expectFa
 	}
 
 	// Store workflow result for assertions (expect.jobs, expect.expect_log).
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Handle expected failures (mirrors executeOrchestrate's ExpectFailure path).
 	// A failing conclusion is the success path: it proves the lane blocks an
@@ -1202,7 +1255,7 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	}
 
 	// Store workflow result for assertions
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Handle the suppressed-trigger case: the workflow scheduled no jobs because
 	// the event matches none of its triggers. act marks a zero-job targeted run
@@ -1336,11 +1389,18 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 			// it bypasses the no-op promotion guard.
 			inputs["force"] = "true"
 		}
-		if promote.RollbackOnFailure {
+		if promote.RollbackOnFailure != nil {
 			// Workflow input is named "rollback_on_failure"; preflight surfaces it
 			// to the rollback-<name> jobs, which re-deploy each successful deploy at
-			// the target env's previously deployed SHA when any deploy fails.
-			inputs["rollback_on_failure"] = "true"
+			// the target env's previously deployed SHA when any deploy fails. An
+			// explicit false is sent verbatim: a promotion over virgin destinations
+			// must ask for rollback-off (there is no pre-operation revision to
+			// restore) instead of tripping preflight's rollback-required refusal.
+			if *promote.RollbackOnFailure {
+				inputs["rollback_on_failure"] = "true"
+			} else {
+				inputs["rollback_on_failure"] = "false"
+			}
 		}
 		if promote.AllowBreaking {
 			// Workflow input is named allow_breaking_changes (see internal/generate
@@ -1373,7 +1433,7 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 	}
 
 	// Store workflow result for assertions
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Handle expected failures
 	if promote.ExpectFailure {
@@ -1512,6 +1572,10 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 		LatestRelease struct {
 			SHA     string `yaml:"sha"`
 			Version string `yaml:"version"`
+			// Components mirrors latest_release.components.<name> (the per-component
+			// pointer a component-scoped finalize writes on publish). Parsed in the
+			// same fresh reload so pointer ownership is asserted from the live
+			// manifest, never from a synthetic record.
 		} `yaml:"latest_release"`
 	}
 	if err := yaml.Unmarshal([]byte(manifestContent), &manifest); err != nil {
@@ -1583,6 +1647,22 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	if lr := ciData.LatestRelease; lr.Version != "" || lr.SHA != "" {
 		r.ctx.RecordState("release", lr.SHA, lr.Version)
 		r.t.Logf("  Synced state[release] (from latest_release) = %s @ %s", truncateSHA(lr.SHA), lr.Version)
+	}
+
+	// Record per-component latest_release pointers under the same composite
+	// addressing the component state parse uses (env key latest_release), so a
+	// scenario can assert which component owns the published release and that a
+	// release-disabled component never grows one. ClearState above already
+	// dropped prior records, so a component with no pointer asserts wiped.
+	if compLatest, err := parseComponentLatestReleases(manifestContent, "ci"); err == nil {
+		for comp, lr := range compLatest {
+			if lr.Version == "" && lr.SHA == "" {
+				continue
+			}
+			key := componentStateKey(comp, latestReleaseEnvKey)
+			r.ctx.RecordState(key, lr.SHA, lr.Version)
+			r.t.Logf("  Synced latest_release.components[%s] = %s @ %s", comp, truncateSHA(lr.SHA), lr.Version)
+		}
 	}
 
 	// Read component-scoped state (state.components.<name>.<env>) written by a
@@ -1768,6 +1848,26 @@ func (r *Runner) assertStep(ctx context.Context, step *Step, preState *Execution
 	if expect.ExpectLog != "" && r.lastWorkflowResult != nil {
 		if !strings.Contains(r.lastWorkflowResult.Logs, expect.ExpectLog) {
 			allErrs = append(allErrs, fmt.Errorf("expected workflow logs to contain %q but did not", expect.ExpectLog))
+		}
+	}
+
+	// Assert the all-required receipt list against the same run result. Every
+	// entry must appear, in any order, after expanding commit aliases to the
+	// SHAs they recorded — a receipt can therefore pin the exact revision the
+	// callback received. Unlike the scalar above, a step that produced NO
+	// workflow run fails here instead of skipping: a receipt list nobody
+	// checked is a silent green.
+	if len(expect.RequireLogs) > 0 {
+		if r.lastWorkflowResult == nil || r.workflowRunSeq == r.stepWorkflowRunSeq {
+			// Both the run-less case and the stale case fail: a step that ran no
+			// workflow (workflowRunSeq unchanged since the step began) must not
+			// satisfy its receipts from an EARLIER step's result — that list
+			// would be checked against logs nobody produced for it.
+			allErrs = append(allErrs, fmt.Errorf("require_logs asserts workflow receipts but the step produced no workflow run to read them from"))
+		} else {
+			for _, missing := range matchRequireLogs(r.lastWorkflowResult.Logs, expect.RequireLogs, r.ctx) {
+				allErrs = append(allErrs, fmt.Errorf("expected workflow logs to contain %q but did not", missing))
+			}
 		}
 	}
 

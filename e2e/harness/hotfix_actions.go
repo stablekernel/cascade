@@ -149,7 +149,7 @@ func (r *Runner) executeHotfixPlan(ctx context.Context, step *HotfixPlanStep) er
 	if err != nil {
 		return fmt.Errorf("failed to run hotfix plan workflow: %w", err)
 	}
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	if step.ExpectFailure {
 		if result.Conclusion == "failure" {
@@ -486,7 +486,7 @@ func (r *Runner) executeResolveConflict(ctx context.Context, step *ResolveConfli
 	if err != nil {
 		return fmt.Errorf("failed to run check workflow: %w", err)
 	}
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Be lenient on conclusion: jobs gated off this event are skipped, which can
 	// surface as a non-success overall conclusion. Surface logs but do not fail
@@ -560,7 +560,7 @@ func (r *Runner) executeHotfixMerged(ctx context.Context, step *HotfixMergedStep
 	if err != nil {
 		return fmt.Errorf("failed to run hotfix merged workflow: %w", err)
 	}
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Handle expected failures (mirrors executeRollback's ExpectFailure path).
 	// The step's expect.jobs / expect_log assertions still run afterwards

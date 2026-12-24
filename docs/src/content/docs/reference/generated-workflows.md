@@ -15,7 +15,7 @@ Every run of `generate-workflow` against an environment pipeline emits these fil
 | `.github/workflows/promote.yaml` | always | Manual promotion between environments, including publish at the release boundary. |
 | `.github/workflows/cascade-hotfix.yaml` | 2 or more environments configured | Roll a trunk fix onto a diverged environment. |
 | `.github/workflows/cascade-rollback.yaml` | 2 or more environments configured | Re-deploy a prior version or SHA to a promoted environment. |
-| `.github/actions/manage-release/action.yaml` | always | Composite action wrapping GitHub release create, update, lock, prerelease, publish, and delete. |
+| `.github/actions/manage-release/action.yaml` | always | Composite action wrapping GitHub release create, update, lock, prerelease, publish, and delete. Emitted even when unused by the generated workflows, so the action folder is stable; with [`release_build.disabled`](/cascade/reference/manifest/#release_build) no generated step invokes it. |
 
 `orchestrate.yaml` and `promote.yaml` are two separate files by design, generated together in one run; `--orchestrate-only` or `--promote-only` limits a run to one of them. Their output paths are configurable (`--output`, `--promote-output`); `cascade-hotfix.yaml` and `cascade-rollback.yaml` are always written to those fixed paths. The action folder name defaults to `manage-release` and is configurable via `--action-folder`.
 

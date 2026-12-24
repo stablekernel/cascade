@@ -425,6 +425,17 @@ func (c *TrunkConfig) GetCLIVersion() string {
 	}
 }
 
+// CLIVersionUnpinned reports whether cli_version is unset or the mutable
+// "latest", both of which resolve to the built-in DefaultCLIVersion. Install
+// modes that postdate that pin (checks-only, release-disabled promotion)
+// require an explicit version; the contracts that enforce it are
+// conscious-pinning guards, not compatibility tests, so they never compare
+// against DefaultCLIVersion — a bump would then reject a compatible explicit
+// pin while accepting the previous default pinned verbatim.
+func (c *TrunkConfig) CLIVersionUnpinned() bool {
+	return c.CLIVersion == "" || c.CLIVersion == "latest"
+}
+
 // GetTagPrefix returns the configured tag prefix, or "v" when none is set. The
 // prefix lives on tag_grammar.prefix; ResolveTagGrammar folds in the historical
 // default, so an unset prefix resolves to "v".
@@ -1082,6 +1093,32 @@ func (c *TrunkConfig) EnvironmentNames() []string {
 	return names
 }
 
+// PromotionLadderNames returns the environment ladder a promotion plans and
+// executes over. With release management enabled (the default) it is
+// EnvironmentNames verbatim. With release_build.disabled it excludes a literal
+// "release" entry: the marker is release-management bookkeeping a disabled
+// manifest never maintains, so it is neither a promotion source, a promotion
+// target, nor a mode choice, and walking over it would report deployments
+// "up to date" across the gap between the neighbors it separates. Environments
+// with a declared role: are preserved — a role moves the prerelease/release
+// markers onto a named environment, it does not create the marker, so a
+// disabled manifest's role: release entry keeps being promoted into like any
+// other environment.
+func (c *TrunkConfig) PromotionLadderNames() []string {
+	names := c.EnvironmentNames()
+	if c.ReleaseEnabled() {
+		return names
+	}
+	filtered := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "release" {
+			continue
+		}
+		filtered = append(filtered, name)
+	}
+	return filtered
+}
+
 // EnvConfig returns the inline per-environment settings for the named
 // environment and whether that environment is declared. It replaces the former
 // environment_config map lookup now that settings live on each environments
@@ -1182,6 +1219,43 @@ func (c *TrunkConfig) GetAllDirectPromotionOptions() []PromotionOption {
 // These are the direct promotion options (e.g., dev-to-test, dev-to-prod)
 func (c *TrunkConfig) GetCascadeTargets() []PromotionOption {
 	return c.GetAllDirectPromotionOptions()
+}
+
+// PromotionLadderOptions returns the cascade targets a release-disabled
+// promotion may request: every ordered pair over PromotionLadderNames. With
+// release_build.disabled the literal "release" marker is not a promotion
+// endpoint, so it is neither offered nor accepted. Roles are release-
+// management semantics; a disabled manifest's targets are purely positional
+// over the filtered ladder.
+func (c *TrunkConfig) PromotionLadderOptions() []PromotionOption {
+	envs := c.PromotionLadderNames()
+	if len(envs) < 2 {
+		return nil
+	}
+	prodEnv := envs[len(envs)-1]
+	prereleaseEnv := envs[len(envs)-2]
+
+	var options []PromotionOption
+	for i := 0; i < len(envs)-1; i++ {
+		fromEnv := envs[i]
+		for j := i + 1; j < len(envs); j++ {
+			toEnv := envs[j]
+			envsToUpdate := make([]string, 0, j-i)
+			for k := i + 1; k <= j; k++ {
+				envsToUpdate = append(envsToUpdate, envs[k])
+			}
+			options = append(options, PromotionOption{
+				Name:         fromEnv + "-to-" + toEnv,
+				FromEnv:      fromEnv,
+				ToEnv:        toEnv,
+				EnvsToUpdate: envsToUpdate,
+				IsRelease:    toEnv == prodEnv,
+				IncludesProd: toEnv == prodEnv,
+				IsPrerelease: toEnv == prereleaseEnv,
+			})
+		}
+	}
+	return options
 }
 
 // IsSingleEnvironment returns true if only one environment is configured

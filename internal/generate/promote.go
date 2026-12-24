@@ -13,6 +13,11 @@ import (
 
 // PromoteGenerator handles promote workflow generation
 type PromoteGenerator struct {
+	// deployOnly is the built release-disabled static graph, set by Generate
+	// when the resolved config disables release management and has a
+	// multi-hop promotion to make. Nil for every other shape, so the shared
+	// matrix/per-env emission stays byte-stable.
+	deployOnly *deployOnlyGraph
 	installModeHolder
 	config  *config.TrunkConfig
 	baseDir string
@@ -143,6 +148,28 @@ func (g *PromoteGenerator) Generate() (string, error) {
 	// Validate that all required inputs can be satisfied
 	if err := g.validateRequiredInputs(); err != nil {
 		return "", err
+	}
+
+	// Release-disabled manifests refuse the deploy-source shapes the
+	// promotion cannot represent (external deploy lanes) before any workflow
+	// text is written; the static graph's own shape checks run with the
+	// catalogue construction below.
+	if g.releaseDisabled() {
+		if err := validateDeployOnlyConfig(g.config); err != nil {
+			return "", err
+		}
+	}
+
+	// The release-disabled static graph is built once here so every emitter
+	// (jobs, barriers, finalize, native deployments) shares one catalogue and
+	// one set of refusals; a direct caller that skips Generate keeps the
+	// shared shapes.
+	if g.useDeployOnlyGraph() {
+		graph, err := g.buildDeployOnlyGraph()
+		if err != nil {
+			return "", err
+		}
+		g.deployOnly = graph
 	}
 
 	var sb strings.Builder
@@ -491,7 +518,11 @@ func (g *PromoteGenerator) declaredDeployInputs(workflow string, operatorInputs 
 // writeMatrixBuildingStep generates the bash step that builds deploy matrices from promotion result.
 // This step parses the promotion_result JSON and generates a matrix for each deploy that has inputs configured.
 func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
-	// Only generate this step if at least one deploy has inputs
+	// Only generate this step if at least one deploy has inputs, or when
+	// release-disabled promotion needs per-hop routing for every deploy: a
+	// multi-hop disabled plan deploys each environment at its own revision,
+	// so even a no-input deploy needs the per-environment sha entries the
+	// per-environment jobs read.
 	hasDeploysWithInputs := false
 	for _, d := range g.config.Deploys {
 		if len(d.Inputs) > 0 {
@@ -499,8 +530,7 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 			break
 		}
 	}
-
-	if !hasDeploysWithInputs {
+	if !hasDeploysWithInputs && (g.config.ReleaseEnabled() || len(g.config.Deploys) == 0) {
 		return
 	}
 
@@ -511,9 +541,11 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 	// Route each deploy's serialized input JSON through env: indirection so
 	// operator-authored values never appear inside a shell quote literal in
 	// the run script (same pattern as the dispatch-input handling in the
-	// external update workflow).
+	// external update workflow). A disabled-mode no-input deploy still gets
+	// its (empty) default/env JSON so the shared per-promotion logic runs
+	// unchanged and emits the per-hop sha entry the deploy job reads.
 	for _, d := range g.config.Deploys {
-		if len(d.Inputs) == 0 {
+		if len(d.Inputs) == 0 && !g.releaseDisabled() {
 			continue
 		}
 		upper := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
@@ -526,9 +558,10 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 	sb.WriteString("          PROMOTIONS=$(echo \"$PROMOTION_RESULT\" | jq -c '.promotions // []')\n")
 	sb.WriteString("          \n")
 
-	// Generate matrix building logic for each deploy with inputs
+	// Generate matrix building logic for each deploy with inputs, or every
+	// deploy under disabled promotion (per-hop sha routing).
 	for _, d := range g.config.Deploys {
-		if len(d.Inputs) == 0 {
+		if len(d.Inputs) == 0 && !g.releaseDisabled() {
 			continue
 		}
 
@@ -542,7 +575,7 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 			// inputs.
 			fmt.Fprintf(sb, "          # Build per-environment deploy entries for deploy: %s\n", d.Name)
 			fmt.Fprintf(sb, "          ENVS_%s='['\n", upper)
-			g.writeMatrixBuildingLogic(sb, outputName, true)
+			g.writeMatrixBuildingLogic(sb, &d, outputName, true)
 			fmt.Fprintf(sb, "          ENVS_%s=\"${ENVS_%s}]\"\n", upper, upper)
 			fmt.Fprintf(sb, "          echo \"deploy_%s_envs=$ENVS_%s\" >> \"$GITHUB_OUTPUT\"\n", outputName, upper)
 			fmt.Fprintf(sb, "          echo \"::notice::Deploy %s envs: $ENVS_%s\"\n", d.Name, upper)
@@ -550,16 +583,44 @@ func (g *PromoteGenerator) writeMatrixBuildingStep(sb *strings.Builder) {
 			continue
 		}
 
+		// Disabled promotion never takes the matrix form: every deploy uses
+		// the per-environment fan-out (see perEnvFanOut), so this arm is
+		// only reachable in enabled mode.
+		if g.releaseDisabled() {
+			continue
+		}
+
 		fmt.Fprintf(sb, "          # Build matrix for deploy: %s\n", d.Name)
 		fmt.Fprintf(sb, "          MATRIX_%s='['\n", upper)
 
 		// The input JSON is env-routed on the step; the logic reads it back.
-		g.writeMatrixBuildingLogic(sb, outputName, false)
+		g.writeMatrixBuildingLogic(sb, &d, outputName, false)
 
 		fmt.Fprintf(sb, "          MATRIX_%s=\"${MATRIX_%s}]\"\n", upper, upper)
 		fmt.Fprintf(sb, "          echo \"deploy_%s_matrix=$MATRIX_%s\" >> \"$GITHUB_OUTPUT\"\n", outputName, upper)
 		fmt.Fprintf(sb, "          echo \"::notice::Deploy %s matrix: $MATRIX_%s\"\n", d.Name, upper)
 		sb.WriteString("          \n")
+	}
+
+	// External-block deploys join the same per-hop routing under disabled
+	// promotion: their per-environment jobs read the same JSON shape (a
+	// synthetic DeployConfig carrying only the name — external deploys
+	// declare no inputs), so the per-hop sha is threaded exactly as for a
+	// local no-input deploy.
+	if g.releaseDisabled() {
+		for _, ext := range g.config.External {
+			for _, d := range ext.Deploys {
+				synthetic := config.DeployConfig{Name: d.Name}
+				outputName := strings.ReplaceAll(d.Name, "-", "_")
+				upper := strings.ToUpper(outputName)
+				fmt.Fprintf(sb, "          # Build per-environment deploy entries for external deploy: %s\n", d.Name)
+				fmt.Fprintf(sb, "          ENVS_%s='['\n", upper)
+				g.writeMatrixBuildingLogic(sb, &synthetic, outputName, true)
+				fmt.Fprintf(sb, "          ENVS_%s=\"${ENVS_%s}\"\n", upper, upper)
+				fmt.Fprintf(sb, "          echo \"deploy_%s_envs=$ENVS_%s\" >> \"$GITHUB_OUTPUT\"\n", outputName, upper)
+				sb.WriteString("          \n")
+			}
+		}
 	}
 }
 
@@ -727,7 +788,7 @@ func matrixInputsJSON(deploy *config.DeployConfig, envNames []string, state map[
 // quote in an ordinary value would break parsing; a crafted value would
 // execute). The step env: map carries the JSON and the script reads it
 // back through quoted variable references.
-func (g *PromoteGenerator) writeMatrixBuildingLogic(sb *strings.Builder, outputName string, perEnv bool) {
+func (g *PromoteGenerator) writeMatrixBuildingLogic(sb *strings.Builder, d *config.DeployConfig, outputName string, perEnv bool) {
 	upper := strings.ToUpper(outputName)
 	fmt.Fprintf(sb, "          DEFAULT_INPUTS=\"$DEFAULT_INPUTS_%s\"\n", upper)
 	fmt.Fprintf(sb, "          ENV_INPUTS=\"$ENV_INPUTS_%s\"\n", upper)
@@ -763,6 +824,20 @@ func (g *PromoteGenerator) writeMatrixBuildingLogic(sb *strings.Builder, outputN
 	sb.WriteString("              '. + {environment: $env, sha: $sha}')\n")
 	sb.WriteString("            \n")
 	if perEnv {
+		if g.releaseDisabled() {
+			// Deploy-only plans carry per-hop membership: a promotion may plan
+			// this deploy into some hops and not others (the hop's trigger
+			// scope saw no changes), so the entry is emitted and the
+			// environment collected only when the plan's expected_deploys
+			// includes this deploy. Unplanned neighbors skip via the job gate,
+			// which no sink counts as failure.
+			fmt.Fprintf(sb, "            PLANNED=$(echo \"$PROMO\" | jq -r '.expected_deploys // []')\n")
+			// Guarded assignment, not a test-condition substitution: a failed jq
+			// (malformed plan JSON) must fail the step under set -e, never yield
+			// an empty comparison that lets an unplanned deploy proceed.
+			fmt.Fprintf(sb, "            PLANNED_MEMBER=$(echo \"$PLANNED\" | jq -r 'index(%q) == null')\n", d.Name)
+			fmt.Fprintf(sb, "            if [ \"$PLANNED_MEMBER\" = \"true\" ]; then continue; fi\n")
+		}
 		sb.WriteString("            # Emit the resolved inputs under this promotion's environment\n")
 		sb.WriteString("            # (hyphens folded to underscores in the output key, matching the\n")
 		sb.WriteString("            # deploy-name folding the preflight outputs use) and collect the\n")
@@ -821,8 +896,13 @@ func (g *PromoteGenerator) writeHeader(sb *strings.Builder) {
 	}
 	sb.WriteString("#\n")
 
-	// Document cascade targets
+	// Document cascade targets. Disabled promotion plans over the filtered
+	// ladder (the "release" marker is not a promotion endpoint), so the
+	// documented targets are the ones the runtime accepts.
 	cascadeTargets := g.config.GetCascadeTargets()
+	if g.releaseDisabled() {
+		cascadeTargets = g.config.PromotionLadderOptions()
+	}
 	if len(cascadeTargets) > 0 {
 		sb.WriteString("# Cascade targets (for cascade mode):\n")
 		for _, ct := range cascadeTargets {
@@ -859,7 +939,13 @@ func (g *PromoteGenerator) writeWorkflowTriggers(sb *strings.Builder) {
 	sb.WriteString("        required: true\n")
 	sb.WriteString("        options:\n")
 	sb.WriteString("          - default\n")
-	for _, ct := range g.config.GetCascadeTargets() {
+	// Disabled promotion offers only the filtered ladder's targets: the
+	// "release" marker cannot be an endpoint, so it is not offered.
+	cascadeTargets := g.config.GetCascadeTargets()
+	if g.releaseDisabled() {
+		cascadeTargets = g.config.PromotionLadderOptions()
+	}
+	for _, ct := range cascadeTargets {
 		fmt.Fprintf(sb, "          - %s\n", ct.Name)
 	}
 	sb.WriteString("        default: default\n")
@@ -926,6 +1012,13 @@ func (g *PromoteGenerator) writeWorkflowTriggers(sb *strings.Builder) {
 
 func (g *PromoteGenerator) writeJobs(sb *strings.Builder) error {
 	sb.WriteString("jobs:\n")
+	// Release-disabled multi-hop promotion takes its own static per-destination
+	// graph: every (deploy, destination) pair is a static job chain behind an
+	// explicit barrier, so the hops sequence and every rollback binds the
+	// revision it must restore. The enabled shapes below stay byte-stable.
+	if g.deployOnly != nil {
+		return g.writeDeployOnlyJobs(sb, g.deployOnly)
+	}
 	g.writePreflightJob(sb)
 	g.writePromoteJob(sb)
 	if err := g.writeDeployJobs(sb); err != nil {
@@ -966,14 +1059,34 @@ func (g *PromoteGenerator) writePreflightJob(sb *strings.Builder) {
 	sb.WriteString("      can_proceed: ${{ steps.preflight.outputs.can_proceed }}\n")
 	sb.WriteString("      promotion_result: ${{ steps.preflight.outputs.promotion_result }}\n")
 
+	// Deploy-only handshake outputs (release_build.disabled preflight): the
+	// deploy/rollback job gates and the finalize consume these. Emitted only
+	// in disabled mode, matching the flag the preflight step passes.
+	if g.releaseDisabled() {
+		sb.WriteString("      deploy_only_v1: ${{ steps.preflight.outputs.deploy_only_v1 }}\n")
+		sb.WriteString("      plan_digest: ${{ steps.preflight.outputs.plan_digest }}\n")
+		sb.WriteString("      cli_sha256: ${{ steps.preflight.outputs.cli_sha256 }}\n")
+		for _, d := range g.config.Deploys {
+			key := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+			fmt.Fprintf(sb, "      deploy_rollback_shas_%s: ${{ steps.preflight.outputs.deploy_rollback_shas_%s }}\n", key, key)
+		}
+		for _, ext := range g.config.External {
+			for _, d := range ext.Deploys {
+				key := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+				fmt.Fprintf(sb, "      deploy_rollback_shas_%s: ${{ steps.preflight.outputs.deploy_rollback_shas_%s }}\n", key, key)
+			}
+		}
+	}
+
 	// Add build-matrices outputs for each deploy with inputs: the matrix at
 	// retries 0, or (retries > 0, #626) the per-environment fan-out contract —
 	// the promotion-target envs list the jobs gate on, plus each target's
-	// resolved-input JSON.
+	// resolved-input JSON. The release-disabled static graph takes the
+	// fan-out contract for EVERY deploy: each (deploy, destination) pair is
+	// a static job gated on the envs list and bound to the hop's resolved
+	// inputs, so a no-input deploy still needs both outputs exposed at the
+	// job level (the step emits them whenever the fan-out shape is active).
 	for _, d := range g.config.Deploys {
-		if len(d.Inputs) == 0 {
-			continue
-		}
 		outputName := strings.ReplaceAll(d.Name, "-", "_")
 		if g.perEnvFanOut(&d) {
 			fmt.Fprintf(sb, "      deploy_%s_envs: ${{ steps.build-matrices.outputs.deploy_%s_envs }}\n", outputName, outputName)
@@ -982,7 +1095,7 @@ func (g *PromoteGenerator) writePreflightJob(sb *strings.Builder) {
 				fmt.Fprintf(sb, "      deploy_%s_inputs_%s: ${{ steps.build-matrices.outputs.deploy_%s_inputs_%s }}\n",
 					outputName, envKey, outputName, envKey)
 			}
-		} else {
+		} else if len(d.Inputs) > 0 {
 			fmt.Fprintf(sb, "      deploy_%s_matrix: ${{ steps.build-matrices.outputs.deploy_%s_matrix }}\n", outputName, outputName)
 		}
 	}
@@ -1027,6 +1140,16 @@ func (g *PromoteGenerator) writePreflightJob(sb *strings.Builder) {
 	sb.WriteString("            --deploys=\"${DEPLOYS:-all}\" \\\n")
 	sb.WriteString("            --rollback-on-failure=\"${ROLLBACK_ON_FAILURE:-true}\" \\\n")
 	sb.WriteString("            --allow-downgrade=\"${ALLOW_DOWNGRADE:-false}\" \\\n")
+	// The deploy-only handshake rides every disabled-mode preflight: it proves
+	// the resolved config disables release management, annotates the plan per
+	// hop, and emits the digest and binary identity the finalize requires. An
+	// installed cascade older than the handshake rejects the unknown flag, so
+	// an old pin fails the preflight step BEFORE any deploy job can run
+	// (every deploy job needs: preflight) — the documented upgrade path is to
+	// bump cli_version and regenerate together.
+	if g.releaseDisabled() {
+		sb.WriteString("            --require-deploy-only-v1 \\\n")
+	}
 	sb.WriteString("            --gha-output\n")
 
 	// Fail if cannot proceed
@@ -1116,6 +1239,254 @@ func (g *PromoteGenerator) perEnvTargetEnvs() []string {
 	return envs[1:]
 }
 
+// useDeployOnlyGraph reports whether the promote workflow takes the
+// release-disabled static per-destination graph: release management is
+// disabled, at least one promotion target exists on the filtered ladder, and
+// at least one local deploy is configured. In this graph every (deploy,
+// destination) pair is a static job chain behind an explicit per-destination
+// barrier, so a multi-hop plan sequences its hops and carries per-hop
+// rollback identities; the enabled matrix/per-env shapes are not emitted at
+// all. A disabled manifest without promotion targets (single environment) or
+// without deploys keeps the shared shape: there is no multi-hop plan to
+// sequence, and the shared finalize's deploy-only path already holds every
+// pointer for an empty or filtered plan.
+func (g *PromoteGenerator) useDeployOnlyGraph() bool {
+	return g.releaseDisabled() && len(g.config.Deploys) > 0 && len(g.promotionDestinations()) > 0
+}
+
+// promotionDestinations returns the promotion target environments of the
+// release-disabled ladder in hop order: every filtered-ladder environment
+// except the first. PromotionLadderNames (not EnvironmentNames) is the source
+// so a literal "release" marker entry is never a destination: the marker is
+// release-management bookkeeping a disabled manifest never maintains, and no
+// preflight plan ever contains it.
+func (g *PromoteGenerator) promotionDestinations() []string {
+	envs := g.config.PromotionLadderNames()
+	if len(envs) <= 1 {
+		return nil
+	}
+	return envs[1:]
+}
+
+// deployOnlyPair is one static (deploy, destination) job family of the
+// release-disabled graph. The catalogue is built once per Generate and drives
+// every job id, needs: list, export key, gate and rollback binding in the
+// graph, so the emitted needs: lists and the conditions reading them can
+// never drift apart (the unexported-output and wrong-job-id class the
+// promote graph review demonstrated).
+type deployOnlyPair struct {
+	deploy *config.DeployConfig
+	// deployKey/envKey are the upper-underscore forms used in env var and
+	// output names (DEPLOY_RESULT_APP__TEST); raw names go into job ids and
+	// the JSON map keys the preflight handshake emits.
+	deployKey string
+	env       string
+	envKey    string
+	jobID     string
+	barrierID string
+}
+
+// deployOnlyGraph is the ordered static catalogue of one release-disabled
+// promote graph: every destination of the filtered ladder in hop order, the
+// (deploy, destination) pairs behind each, and the derived job ids.
+type deployOnlyGraph struct {
+	dests       []string
+	pairsByDest map[string][]deployOnlyPair
+	pairList    []deployOnlyPair
+	barriers    map[string]string
+	lastBarrier string
+}
+
+// buildDeployOnlyGraph constructs the static catalogue and refuses the
+// shapes the graph cannot represent before any workflow text is written.
+// The refusals repeat on the resolved preflight (the same checks live in the
+// promote preflight handshake) so an old generated workflow running a new
+// CLI also fails before any callback or state write.
+func (g *PromoteGenerator) buildDeployOnlyGraph() (*deployOnlyGraph, error) {
+	if err := validateDeployOnlyConfig(g.config); err != nil {
+		return nil, err
+	}
+	if err := validateDeployOnlyGraphShape(g.config); err != nil {
+		return nil, err
+	}
+	graph := &deployOnlyGraph{
+		dests:       g.promotionDestinations(),
+		pairsByDest: make(map[string][]deployOnlyPair),
+		barriers:    make(map[string]string),
+	}
+	seenJobIDs := make(map[string]string)
+	// newKeySet returns one fold-refusal domain over (key, owner) pairs: the
+	// shared check every identifier namespace reuses. Deploy keys and
+	// environment keys share one domain (they always have); composed pair
+	// keys get their own, because a deploy's bare key and a pair's composed
+	// key live in different variable families and must not over-refuse each
+	// other.
+	newKeySet := func(domain string) func(string, string) error {
+		seen := make(map[string]string)
+		return func(key, owner string) error {
+			if prev, ok := seen[key]; ok {
+				return fmt.Errorf("release_build.disabled promotion: identifier %q is ambiguous: %q and %q fold to the same %s; rename one so every deploy and environment has a distinct key", key, prev, owner, domain)
+			}
+			seen[key] = owner
+			return nil
+		}
+	}
+	takeKey := newKeySet("env var key")
+	takePairKey := newKeySet("composed pair key")
+	// claimJob registers one emitted job id. GitHub folds job keys
+	// case-insensitively and refuses duplicate ones at parse, so the fold is
+	// case-insensitive, and the catalogue covers every emitted id — a retry
+	// shim is named after its base (<base>-retry-1), so a destination literally
+	// named "test-retry-1" produces a base id equal to the plain destination's
+	// first shim, and a pair's compensation job is named the same way.
+	claimJob := func(jobID, owner string) error {
+		key := strings.ToLower(jobID)
+		if prev, ok := seenJobIDs[key]; ok {
+			return fmt.Errorf("release_build.disabled promotion: job id %q from %s collides with %s; rename one so every emitted job id is distinct case-insensitively", jobID, owner, prev)
+		}
+		seenJobIDs[key] = owner
+		return nil
+	}
+	for _, d := range g.config.Deploys {
+		if err := takeKey(deployResultKey(d.Name), "deploy "+d.Name); err != nil {
+			return nil, err
+		}
+	}
+	for _, env := range graph.dests {
+		if err := takeKey(pairEnvKey(env), "environment "+env); err != nil {
+			return nil, err
+		}
+		graph.barriers[env] = "barrier-" + env
+		if err := claimJob(graph.barriers[env], "the barrier for environment "+env); err != nil {
+			return nil, err
+		}
+		for i := range g.config.Deploys {
+			d := &g.config.Deploys[i]
+			pair := deployOnlyPair{
+				deploy:    d,
+				deployKey: deployResultKey(d.Name),
+				env:       env,
+				envKey:    pairEnvKey(env),
+				jobID:     fmt.Sprintf("deploy-%s-to-%s", d.Name, env),
+			}
+			pair.barrierID = graph.barriers[env]
+			// The full composed pair key: the finalize reads one
+			// DEPLOY_RESULT_<DEPLOY>__<ENV> variable per pair, so two pairs
+			// whose distinct halves join identically (deploy "api" in "b--c"
+			// and deploy "api--b" in "c") would share one result variable and
+			// one rollback key. The composed collision is refused alongside the
+			// per-half ones, and the same check rides the runtime handshake.
+			if err := takePairKey(pair.deployKey+"__"+pair.envKey, "deploy "+d.Name+" in "+env); err != nil {
+				return nil, err
+			}
+			if err := claimJob(pair.jobID, "deploy "+d.Name+" in "+env); err != nil {
+				return nil, err
+			}
+			for _, shim := range retryShimJobIDs(pair.jobID, d.Retries) {
+				if err := claimJob(shim, "a retry of deploy "+d.Name+" in "+env); err != nil {
+					return nil, err
+				}
+			}
+			if err := claimJob("rollback-"+d.Name+"-to-"+env, "the compensation for deploy "+d.Name+" in "+env); err != nil {
+				return nil, err
+			}
+			graph.pairsByDest[env] = append(graph.pairsByDest[env], pair)
+			graph.pairList = append(graph.pairList, pair)
+		}
+	}
+	graph.lastBarrier = graph.barriers[graph.dests[len(graph.dests)-1]]
+	return graph, nil
+}
+
+// deployResultKey folds a deploy name into the env var key its results and
+// handshake outputs use (hyphens to underscores, uppercased) - the same
+// folding pairResultEnv applies when the finalize reads them.
+func deployResultKey(name string) string {
+	return strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+}
+
+// pairEnvKey folds an environment name the same way for the env half of a
+// pair key.
+func pairEnvKey(name string) string {
+	return strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+}
+
+// validateDeployOnlyConfig refuses the manifest shapes the release-disabled
+// promotion graph cannot represent, before any workflow text is written.
+// Each refusal names the operator decision the shape needs instead of being
+// silently dropped. The same checks ride the promote preflight handshake, so
+// an old generated workflow running a new CLI refuses before any callback.
+func validateDeployOnlyConfig(cfg *config.TrunkConfig) error {
+	var errs []string
+	// External deploy lanes: the deploy-only graph binds every hop to a
+	// local (deploy, environment) pair with its own pre-operation revision,
+	// rollback identity and per-hop result. The external config carries none
+	// of that (no per-hop revision, no recorded prior identity, no External
+	// state binding), so a disabled manifest with external deploy lanes
+	// cannot be promoted soundly until that contract exists. External BUILD
+	// callbacks are unaffected: only deploy lanes are refused.
+	external := 0
+	for _, ext := range cfg.External {
+		external += len(ext.Deploys)
+	}
+	if external > 0 {
+		errs = append(errs, fmt.Sprintf("release_build.disabled promotion cannot represent external deploy lanes (a per-hop revision, rollback identity and recorded state do not exist for them); remove the external deploys block or re-enable release management (%d external deploy(s) configured)", external))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("release_build.disabled promotion refusers:\n  - %s", strings.Join(errs, "\n  - "))
+	}
+	return nil
+}
+
+// validateDeployOnlyGraphShape refuses the per-deploy manifest shapes the
+// static release-disabled graph cannot represent: a rollout strategy
+// (matrix-only fail-fast/max-parallel semantics), an operator-wired reserved
+// input (which would override the per-hop identity the graph binds), and
+// ambiguous identifier mappings (two deploys or environments folding to the
+// same env var key, two pairs composing the same DEPLOY_RESULT key, or two
+// emitted job ids colliding case-insensitively). Called with the
+// graph construction, so a single-environment disabled manifest that keeps
+// the shared matrix shape is not refused for shapes that shape can
+// represent.
+func validateDeployOnlyGraphShape(cfg *config.TrunkConfig) error {
+	var errs []string
+	for i := range cfg.Deploys {
+		d := &cfg.Deploys[i]
+		// Rollout strategy is a matrix knob (fail-fast/max-parallel over the
+		// matrix legs). The disabled graph replaces the matrix with static
+		// per-destination jobs, so a rollout config that would change the
+		// execution shape has no representation; a default-valued one is a
+		// no-op and stays allowed.
+		if r := d.Rollout; r != nil && (r.MaxParallel > 0 || (r.FailFast != nil && *r.FailFast)) {
+			errs = append(errs, fmt.Sprintf("deploy-%s sets a rollout strategy (fail-fast/max-parallel) that the release_build.disabled per-destination graph cannot represent; remove the rollout block or re-enable release management", d.Name))
+		}
+		// The per-hop identity is the graph's own binding: every (deploy,
+		// environment) pair receives its hop's environment and revision. An
+		// operator-wired environment or sha input would override that
+		// identity with one static value on every hop.
+		for _, reserved := range []string{"environment", "sha"} {
+			if _, ok := d.Inputs[reserved]; ok {
+				errs = append(errs, fmt.Sprintf("deploy-%s wires %q under inputs:, which would override the per-hop %s the release_build.disabled graph binds; remove the input or re-enable release management", d.Name, reserved, reserved))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("release_build.disabled promotion refusers:\n  - %s", strings.Join(errs, "\n  - "))
+	}
+	return nil
+}
+
+// releaseDisabled reports whether the resolved config disables release
+// management (release_build.disabled: true). Disabled promotion emits the
+// per-environment fan-out for every deploy regardless of retries or declared
+// inputs: a multi-hop plan (dev→test→prod in one invocation) must deploy each
+// hop at its own revision, which the single-target jobs cannot express, and
+// carries no release-management steps whose scopes or outputs would differ
+// per shape.
+func (g *PromoteGenerator) releaseDisabled() bool {
+	return !g.config.ReleaseEnabled()
+}
+
 // promotionChains returns the chains that carry a deploy's promotion legs —
 // the jobs whose aggregate result replaces the matrix/single job's result in
 // every promote result sink:
@@ -1135,6 +1506,19 @@ func (g *PromoteGenerator) perEnvTargetEnvs() []string {
 // aggregate keeps that scope.
 func (g *PromoteGenerator) promotionChains(d *config.DeployConfig) []promoteJobChain {
 	if !g.perEnvFanOut(d) {
+		// Release-disabled promotion plans every hop in one invocation, so
+		// each hop needs its own chain: the single-target job cannot express
+		// "deploy test at the dev revision, then prod at the test revision".
+		if g.releaseDisabled() && len(g.perEnvTargetEnvs()) > 0 {
+			chains := make([]promoteJobChain, 0, len(g.perEnvTargetEnvs()))
+			for _, env := range g.perEnvTargetEnvs() {
+				chains = append(chains, promoteJobChain{
+					jobID:   fmt.Sprintf("deploy-%s-to-%s", d.Name, env),
+					retries: d.Retries,
+				})
+			}
+			return chains
+		}
 		chainRetries := d.Retries
 		if len(d.Inputs) > 0 {
 			// The matrix job carries no ladder, so its chain has no shims.
@@ -1161,6 +1545,12 @@ func (g *PromoteGenerator) promotionChains(d *config.DeployConfig) []promoteJobC
 // retry can be scoped to, so the deploy keeps the matrix form and retries has
 // no per-environment surface there.
 func (g *PromoteGenerator) perEnvFanOut(d *config.DeployConfig) bool {
+	// Release-disabled promotion uses the per-environment fan-out for every
+	// deploy with a promotion target, so each hop deploys its own revision;
+	// retries and declared inputs no longer gate the shape.
+	if g.releaseDisabled() {
+		return len(g.perEnvTargetEnvs()) > 0
+	}
 	return d.Retries > 0 && len(d.Inputs) > 0 && len(g.perEnvTargetEnvs()) > 0
 }
 
@@ -1408,35 +1798,43 @@ func (g *PromoteGenerator) writeDeployJobs(sb *strings.Builder) error {
 	}
 
 	// Add prod deploy jobs for cascade mode (separate from intermediate promotions)
-	// These run in parallel with other deploy jobs when has_prod_deployment == 'true'
-	for _, d := range g.config.Deploys {
-		fmt.Fprintf(sb, "  deploy-%s-prod:\n", d.Name)
-		fmt.Fprintf(sb, "    name: Deploy %s (%s)\n", d.Name, finalEnv)
-		sb.WriteString("    needs: [preflight, promote]\n")
-		if d.SupportsDryRun {
-			// Callback handles dry-run internally: run regardless of dry_run input.
-			sb.WriteString("    if: ${{ needs.preflight.outputs.has_prod_deployment == 'true' }}\n")
-		} else {
-			sb.WriteString("    if: ${{ github.event.inputs.dry_run != 'true' && needs.preflight.outputs.has_prod_deployment == 'true' }}\n")
-		}
-		// The prod deploy job always targets a single known env (the final
-		// environment in the pipeline). This is a reusable-workflow (uses:) caller
-		// job, on which GitHub Actions forbids a job-level environment: key, so the
-		// environment name is threaded via the with: environment input below and
-		// GitHub Environment protection must be declared inside the reusable
-		// workflow's own job.
-		writeCallbackPermissions(sb, "    ", d.Permissions)
-		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
-		g.writeProdDeployWith(sb, &d, finalEnv)
-		writeSecretsBlock(sb, d.Secrets)
+	// These run in parallel with other deploy jobs when has_prod_deployment == 'true'.
+	// Release-disabled promotion skips them: the per-environment jobs above
+	// already cover every planned hop (including the final environment) at
+	// that hop's own revision, and a second prod lane would deploy the same
+	// revision twice for a multi-hop plan. ProdDeployment is only produced by
+	// an enabled-mode publish flow, so nothing consumes has_prod_deployment
+	// in a disabled workflow.
+	if !g.releaseDisabled() {
+		for _, d := range g.config.Deploys {
+			fmt.Fprintf(sb, "  deploy-%s-prod:\n", d.Name)
+			fmt.Fprintf(sb, "    name: Deploy %s (%s)\n", d.Name, finalEnv)
+			sb.WriteString("    needs: [preflight, promote]\n")
+			if d.SupportsDryRun {
+				// Callback handles dry-run internally: run regardless of dry_run input.
+				sb.WriteString("    if: ${{ needs.preflight.outputs.has_prod_deployment == 'true' }}\n")
+			} else {
+				sb.WriteString("    if: ${{ github.event.inputs.dry_run != 'true' && needs.preflight.outputs.has_prod_deployment == 'true' }}\n")
+			}
+			// The prod deploy job always targets a single known env (the final
+			// environment in the pipeline). This is a reusable-workflow (uses:) caller
+			// job, on which GitHub Actions forbids a job-level environment: key, so the
+			// environment name is threaded via the with: environment input below and
+			// GitHub Environment protection must be declared inside the reusable
+			// workflow's own job.
+			writeCallbackPermissions(sb, "    ", d.Permissions)
+			fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
+			g.writeProdDeployWith(sb, &d, finalEnv)
+			writeSecretsBlock(sb, d.Secrets)
 
-		// The prod job is already single-environment, so retries attaches a
-		// plain ladder to it directly (#626).
-		if d.Retries > 0 {
-			if err := g.writeDeployRetryLadder(sb, &d,
-				prodChain(&d).jobID, fmt.Sprintf("Deploy %s (%s)", d.Name, finalEnv),
-				func(sb *strings.Builder) { g.writeProdDeployWith(sb, &d, finalEnv) }); err != nil {
-				return err
+			// The prod job is already single-environment, so retries attaches a
+			// plain ladder to it directly (#626).
+			if d.Retries > 0 {
+				if err := g.writeDeployRetryLadder(sb, &d,
+					prodChain(&d).jobID, fmt.Sprintf("Deploy %s (%s)", d.Name, finalEnv),
+					func(sb *strings.Builder) { g.writeProdDeployWith(sb, &d, finalEnv) }); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1587,7 +1985,12 @@ func (g *PromoteGenerator) writePerEnvDeployJobs(sb *strings.Builder, d *config.
 		// includes this environment, and not on a dry run unless the callback
 		// handles dry runs itself. An environment outside the promotion skips
 		// (result 'skipped'), which no sink counts as failure.
-		if d.SupportsDryRun {
+		// The handshake gate rides every disabled deploy job: a preflight
+		// that failed (an installed cascade older than the handshake rejects
+		// the unknown flag) never reaches a deploy.
+		if g.releaseDisabled() {
+			fmt.Fprintf(sb, "    if: ${{ needs.preflight.outputs.deploy_only_v1 == 'ok' && contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') }}\n", outputName, env)
+		} else if d.SupportsDryRun {
 			fmt.Fprintf(sb, "    if: ${{ contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') }}\n", outputName, env)
 		} else {
 			fmt.Fprintf(sb, "    if: ${{ github.event.inputs.dry_run != 'true' && contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') }}\n", outputName, env)
@@ -1615,7 +2018,12 @@ func (g *PromoteGenerator) writePerEnvDeployJobs(sb *strings.Builder, d *config.
 // preflight emitted instead of a matrix context.
 func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.DeployConfig, outputName, env, envKey string) {
 	declared := g.declaredDeployInputs(d.Workflow, d.Inputs, d.SupportsDryRun)
-	sb.WriteString("    with:\n")
+	// The block is buffered and emitted only when at least one input lands:
+	// GitHub rejects an empty with: mapping on a reusable-workflow call, so a
+	// callee declaring no inputs must get no with: block at all. The enabled
+	// fan-out keeps the historical bare with: line byte-for-byte; the
+	// omission is a disabled-graph repair only.
+	var withLines []string
 	// The job stands for exactly this environment, which the gate already
 	// proved is in the promotion, so the environment input is the literal -
 	// but only for a callee that declares it, so the with: block never passes
@@ -1623,10 +2031,10 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	// wires environment explicitly so the block never emits a duplicate
 	// mapping key (the input loop below covers it).
 	if _, ok := d.Inputs["environment"]; !ok && declared["environment"] {
-		fmt.Fprintf(sb, "      environment: %s\n", env)
+		withLines = append(withLines, fmt.Sprintf("      environment: %s", env))
 	}
 	if _, ok := d.Inputs["sha"]; !ok && declared["sha"] {
-		fmt.Fprintf(sb, "      sha: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).sha }}\n", outputName, envKey)
+		withLines = append(withLines, fmt.Sprintf("      sha: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).sha }}", outputName, envKey))
 	}
 	// When the callback declares the dry_run input, forward the dispatch
 	// input so it can emulate internally (#705's declared-inputs rule, the
@@ -1635,7 +2043,7 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	// mapping key (the input loop below threads it from the per-environment
 	// JSON, the fan-out's counterpart of the matrix entry).
 	if _, ok := d.Inputs["dry_run"]; !ok && declared["dry_run"] {
-		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 	// Passthrough-expression inputs (e.g. ${{ vars.X }}) survive verbatim, as
 	// on the matrix path - and, like every operator-wired input on both paths,
@@ -1649,7 +2057,7 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 		if !declared[name] {
 			continue
 		}
-		fmt.Fprintf(sb, "      %s: %s\n", name, passthroughInputValue(d, name))
+		withLines = append(withLines, fmt.Sprintf("      %s: %s", name, passthroughInputValue(d, name)))
 	}
 	// Remaining inputs (literals, resolved state.* refs, and the values the
 	// matrix path keyed on matrix.*) read from the per-environment JSON,
@@ -1666,8 +2074,18 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	}
 	sort.Strings(inputNames)
 	for _, inputName := range inputNames {
-		fmt.Fprintf(sb, "      %s: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).%s }}\n",
-			inputName, outputName, envKey, inputName)
+		withLines = append(withLines, fmt.Sprintf("      %s: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).%s }}",
+			inputName, outputName, envKey, inputName))
+	}
+	if len(withLines) == 0 {
+		if !g.releaseDisabled() {
+			sb.WriteString("    with:\n")
+		}
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 
@@ -1713,6 +2131,14 @@ func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv
 			// cross-repo path).
 			declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil, false)
 
+			// Disabled promotion emits one job per planned hop (the same
+			// per-hop routing the local lanes use): each hop deploys its own
+			// revision, so the single-target jobs cannot express the plan.
+			if g.releaseDisabled() {
+				g.writeExternalPerEnvDeployJobs(sb, ext, &d, declared)
+				continue
+			}
+
 			// Standard external deploy job
 			fmt.Fprintf(sb, "  deploy-%s:\n", d.Name)
 			fmt.Fprintf(sb, "    name: Deploy %s (external)\n", d.Name)
@@ -1755,6 +2181,47 @@ func (g *PromoteGenerator) writeExternalDeployJobs(sb *strings.Builder, finalEnv
 			writeWith(prodLines)
 			writeSecretsBlock(sb, d.Secrets)
 		}
+	}
+}
+
+// writeExternalPerEnvDeployJobs emits the disabled-mode per-hop external
+// deploy jobs: one per promotion target, gated on that deploy's planned
+// membership (the per-environment list the matrix-building step computed
+// from the plan's expected_deploys), threading the hop's own revision from
+// the per-environment JSON. Mirrors writePerEnvDeployJobs on the local
+// lanes; no prod ladder is emitted since the per-hop jobs cover every
+// planned environment.
+func (g *PromoteGenerator) writeExternalPerEnvDeployJobs(sb *strings.Builder, ext config.ExternalRepoConfig, d *config.ExternalDeployConfig, declared map[string]bool) {
+	for _, env := range g.perEnvTargetEnvs() {
+		envKey := strings.ReplaceAll(env, "-", "_")
+		outputName := strings.ReplaceAll(d.Name, "-", "_")
+		jobID := fmt.Sprintf("deploy-%s-to-%s", d.Name, env)
+		fmt.Fprintf(sb, "  %s:\n", jobID)
+		fmt.Fprintf(sb, "    name: Deploy %s (%s, external)\n", d.Name, env)
+		sb.WriteString("    needs: [preflight, promote]\n")
+		// The handshake gate rides every disabled deploy job: a preflight
+		// that failed (an installed cascade older than the handshake rejects
+		// the unknown flag) never reaches a deploy.
+		fmt.Fprintf(sb, "    if: ${{ needs.preflight.outputs.deploy_only_v1 == 'ok' && contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') }}\n", outputName, env)
+		writeCallbackPermissions(sb, "    ", d.Permissions)
+		fmt.Fprintf(sb, "    uses: %s\n", g.resolveExternalWorkflow(ext, d.Workflow))
+		var withLines []string
+		if declared["environment"] {
+			withLines = append(withLines, fmt.Sprintf("      environment: %s", env))
+		}
+		if declared["sha"] {
+			withLines = append(withLines, fmt.Sprintf("      sha: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).sha }}", outputName, envKey))
+		}
+		if declared["dry_run"] {
+			withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+		}
+		if len(withLines) > 0 {
+			sb.WriteString("    with:\n")
+			for _, line := range withLines {
+				sb.WriteString(line + "\n")
+			}
+		}
+		writeSecretsBlock(sb, d.Secrets)
 	}
 }
 
@@ -1825,6 +2292,15 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 	}
 	anyFailure := strings.Join(failureConditions, " || ")
 
+	// Disabled promotion emits one rollback per (deploy, environment) pair:
+	// each hop has its own pre-promotion revision, so a compensation must
+	// restore THAT hop's revision, not the first target's. The enabled-mode
+	// single-target rollback jobs below are unchanged.
+	if g.releaseDisabled() {
+		g.writeDeployOnlyRollbackJobs(sb, allDeployJobs, anyFailure)
+		return
+	}
+
 	sb.WriteString("  # Rollback jobs - revert successful deploys if any deploy fails\n")
 
 	// Write rollback jobs for local deploys
@@ -1882,6 +2358,465 @@ func (g *PromoteGenerator) writeRollbackJobs(sb *strings.Builder) {
 	}
 }
 
+// writeDeployOnlyJobs emits the release-disabled static per-destination
+// promote graph. Every (deploy, destination) pair of the filtered ladder is
+// a static job chain behind an explicit per-destination barrier, so:
+//
+//   - the hops sequence: a destination's deploys run only when the previous
+//     destination's barrier reports continue, never in parallel across hops;
+//   - every attempt carries its own hop's revision and environment, bound by
+//     the same catalogue that writes the needs: lists and the gates;
+//   - one compensation job per pair runs off the global decision (the last
+//     barrier) and restores THAT pair's pre-operation revision;
+//   - the finalize consumes per-pair results from barrier outputs and
+//     validates the exact plan.
+//
+// The enabled shapes (matrix, dedicated prod ladder, release steps) are not
+// emitted here at all, so they stay byte-stable. The job count is bound by
+// 3 + H + H*sum(2+r_i) for H destinations and per-deploy retries r_i:
+// preflight, validation and finalize, one barrier per destination, and per
+// pair a base job, its retry shims and one compensation job.
+func (g *PromoteGenerator) writeDeployOnlyJobs(sb *strings.Builder, graph *deployOnlyGraph) error {
+	g.writePreflightJob(sb)
+	g.writePromoteJob(sb)
+	for pos, env := range graph.dests {
+		var attemptIDs []string
+		for _, pair := range graph.pairsByDest[env] {
+			if err := g.writeDeployOnlyPairJobs(sb, graph, pair, pos); err != nil {
+				return err
+			}
+			attemptIDs = append(attemptIDs, pair.jobID)
+			attemptIDs = append(attemptIDs, retryShimJobIDs(pair.jobID, pair.deploy.Retries)...)
+		}
+		g.writeDeployOnlyBarrier(sb, graph, env, attemptIDs, pos)
+	}
+	g.writeDeployOnlyCompensationJobs(sb, graph)
+	g.writeFinalizeJob(sb)
+	return nil
+}
+
+// writeDeployOnlyPairJobs emits one pair's static chain: the base deploy job
+// plus its retry shims. The base directly needs preflight, the validation
+// job and the previous destination's barrier (the first destination uses the
+// validation job as its only prior gate), gated on an explicit status
+// predicate so a skipped or failed barrier never unlocks the hop; the shims
+// chain on the attempt before them through the shared retry-shim emitter.
+//
+// The gate carries an explicit !cancelled() status function, mirroring the
+// retry shims' own gate: without a status function GitHub skips the job by
+// its implicit needs-success rule whenever an ancestor failed or was
+// skipped, so the explicit predicate below — the previous barrier's success
+// with an explicit continue — would never be evaluated, and a hop whose
+// ancestor base failed but was rescued by its retry would stay locked out.
+// !cancelled() (never always()) also keeps a cancelled run from deploying:
+// the run-level cancel remains authoritative.
+//
+// Promote success is required on EVERY base, not just the first: the
+// barriers run under always(), so a failed in-memory promote no longer skips
+// them implicitly, and an unselected hop's barrier passes the prior decision
+// through with continue=true. Without the promote-success clause a
+// noncancelled promote failure would still dispatch later destinations
+// against barriers that reduced nothing but skipped attempts. The clause
+// sits alongside the barrier proof, never instead of it, and the retry
+// shims (gated on their own predecessor's failure) still rescue a failed
+// attempt: promote success is about the plan step, not the deploy attempt.
+func (g *PromoteGenerator) writeDeployOnlyPairJobs(sb *strings.Builder, graph *deployOnlyGraph, pair deployOnlyPair, pos int) error {
+	d := pair.deploy
+	priorGate := "needs.promote.result == 'success'"
+	if pos > 0 {
+		prior := graph.barriers[graph.dests[pos-1]]
+		priorGate = fmt.Sprintf("(needs.promote.result == 'success' && needs.%s.result == 'success' && needs.%s.outputs.continue == 'true')", prior, prior)
+	}
+	displayName := fmt.Sprintf("Deploy %s (%s)", d.Name, pair.env)
+	dryGate := ""
+	if !d.SupportsDryRun {
+		dryGate = "github.event.inputs.dry_run != 'true' && "
+	}
+	needs := []string{"preflight", "promote"}
+	if pos > 0 {
+		needs = append(needs, graph.barriers[graph.dests[pos-1]])
+	}
+	fmt.Fprintf(sb, "  %s:\n", pair.jobID)
+	fmt.Fprintf(sb, "    name: %s\n", displayName)
+	fmt.Fprintf(sb, "    needs: [%s]\n", strings.Join(needs, ", "))
+	fmt.Fprintf(sb, "    if: ${{ !cancelled() && %sneeds.preflight.outputs.deploy_only_v1 == 'ok' && contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') && %s }}\n",
+		dryGate, pair.deployKey, pair.env, priorGate)
+	writeCallbackPermissions(sb, "    ", d.Permissions)
+	fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
+	g.writePerEnvWithInputs(sb, d, pair.deployKey, pair.env, pair.envKey)
+	writeSecretsBlock(sb, d.Secrets)
+
+	// The pair's retry shims re-invoke the same callback with identical
+	// inputs, chained on the attempt before them, needing preflight directly
+	// for the per-hop outputs (the shared emitter's contract).
+	return g.writeDeployRetryLadder(sb, d, pair.jobID, displayName, func(sb *strings.Builder) {
+		g.writePerEnvWithInputs(sb, d, pair.deployKey, pair.env, pair.envKey)
+	})
+}
+
+// writeDeployOnlyBarrier emits one destination's runner barrier: a small job
+// that reduces the destination's actual attempt results into per-pair
+// conclusions and the hop's continue/cumulative-failure decision. It runs
+// with explicit status handling (always()) so skipped or failed attempts are
+// reduced rather than silently dropping the decision, and every reduction is
+// a checked shell operation: an unreadable result or a shell failure fails
+// the barrier, and a missing barrier output is never an affirmative
+// decision.
+func (g *PromoteGenerator) writeDeployOnlyBarrier(sb *strings.Builder, graph *deployOnlyGraph, env string, attemptIDs []string, pos int) {
+	pairs := graph.pairsByDest[env]
+	barrierID := graph.barriers[env]
+	prior := ""
+	if pos > 0 {
+		prior = graph.barriers[graph.dests[pos-1]]
+	}
+	fmt.Fprintf(sb, "  %s:\n", barrierID)
+	fmt.Fprintf(sb, "    name: Gate %s\n", env)
+	sb.WriteString("    needs: [preflight, promote")
+	if prior != "" {
+		fmt.Fprintf(sb, ", %s", prior)
+	}
+	fmt.Fprintf(sb, ", %s]\n", strings.Join(attemptIDs, ", "))
+	sb.WriteString("    if: always() && needs.preflight.result == 'success'\n")
+	sb.WriteString("    runs-on: ubuntu-latest\n")
+	sb.WriteString("    outputs:\n")
+	sb.WriteString("      continue: ${{ steps.gate.outputs.continue }}\n")
+	sb.WriteString("      cumulative_failure: ${{ steps.gate.outputs.cumulative_failure }}\n")
+	for _, pair := range pairs {
+		fmt.Fprintf(sb, "      deploy_result_%s__%s: ${{ steps.gate.outputs.deploy_result_%s__%s }}\n", pair.deployKey, pair.envKey, pair.deployKey, pair.envKey)
+	}
+	sb.WriteString("    steps:\n")
+	sb.WriteString("      - name: Reduce deploy results\n")
+	sb.WriteString("        id: gate\n")
+	sb.WriteString("        env:\n")
+	if prior == "" {
+		// First destination: the prior decision is preflight's can-proceed
+		// result; there is no cumulative failure to inherit.
+		sb.WriteString("          PRIOR_CONTINUE: ${{ needs.preflight.outputs.can_proceed }}\n")
+	} else {
+		fmt.Fprintf(sb, "          PRIOR_CONTINUE: ${{ needs.%s.outputs.continue }}\n", prior)
+		fmt.Fprintf(sb, "          PRIOR_CUMULATIVE: ${{ needs.%s.outputs.cumulative_failure }}\n", prior)
+	}
+	for _, pair := range pairs {
+		fmt.Fprintf(sb, "          SELECTED_%s: ${{ contains(fromJSON(needs.preflight.outputs.deploy_%s_envs), '%s') }}\n", pair.deployKey, pair.deployKey, pair.env)
+		attempts := append([]string{pair.jobID}, retryShimJobIDs(pair.jobID, pair.deploy.Retries)...)
+		for i, attempt := range attempts {
+			fmt.Fprintf(sb, "          RESULT_%s__%d: ${{ needs.%s.result }}\n", pair.deployKey, i, attempt)
+		}
+	}
+	sb.WriteString("        run: |\n")
+	writeDeployOnlyReducer(sb, pairs, pos)
+}
+
+// writeDeployOnlyReducer emits the barrier's reduction script: one shared
+// ordered reducer function, defined once per barrier step and invoked once
+// per planned pair (never a per-pair copy of the body, which would push a
+// four-deploy three-retry barrier past GitHub Actions' 21,000-character
+// run-script limit). For every planned pair the reducer decides exactly one
+// conclusion — success (any attempt succeeded, a rescued retry included),
+// failure (the ladder exhausted on failure), cancelled (a cancelled attempt,
+// which never unlocks downstream work), or blocked (the pair was selected
+// but every attempt was gated off by an upstream failure). An unplanned pair
+// emits no output at all, so the finalize can tell a planned pair from an
+// unplanned one without inferring from a sentinel value. The hop continues
+// only when the prior hop continued and no selected pair failed, was
+// cancelled or was blocked; an entirely unplanned hop passes the prior
+// decision through and emits nothing per pair.
+func writeDeployOnlyReducer(sb *strings.Builder, pairs []deployOnlyPair, pos int) {
+	sb.WriteString("          set -euo pipefail\n")
+	if pos == 0 {
+		sb.WriteString("          CONTINUE=\"$PRIOR_CONTINUE\"\n")
+		sb.WriteString("          CUMULATIVE=false\n")
+	} else {
+		sb.WriteString("          CONTINUE=\"$PRIOR_CONTINUE\"\n")
+		sb.WriteString("          CUMULATIVE=\"$PRIOR_CUMULATIVE\"\n")
+	}
+	// The shared reducer body. Attempt i+1 runs only when attempt i reported
+	// 'failure' (the retry shim's own gate), so the recorded attempt results
+	// must form a plausible ladder — and only a legal one rescues: a reported
+	// attempt after a terminal one (success or cancelled) or after an
+	// unreported one, a skipped or unreported attempt after a failure, or a
+	// reported attempt after a skipped one is an impossible record and fails
+	// the barrier loudly. A second success, or a success followed by a
+	// cancellation, is exactly such an impossible record (a retry runs only
+	// after a failure), so the 'success' arm refuses every reported
+	// successor the same way the '' arm does. Without this proof a 'missing
+	// then success' history would unlock downstream work on a success nothing
+	// observed, and a 'failure then skipped' ladder would raise the
+	// compensation flag without exhausting its retries.
+	sb.WriteString("          reduce_pair() {\n")
+	sb.WriteString("            key=\"$1\"; name=\"$2\"; env_name=\"$3\"; outkey=\"$4\"; nattempts=\"$5\"\n")
+	sb.WriteString("            eval \"selected=\\${SELECTED_${key}:-}\"\n")
+	sb.WriteString("            if [ \"$selected\" != 'true' ]; then return 0; fi\n")
+	sb.WriteString("            history=''\n")
+	sb.WriteString("            i=0\n")
+	sb.WriteString("            while [ \"$i\" -lt \"$nattempts\" ]; do\n")
+	sb.WriteString("              eval \"cur=\\${RESULT_${key}__${i}:-}\"\n")
+	sb.WriteString("              if [ \"$i\" -gt 0 ]; then\n")
+	sb.WriteString("                case \"$history\" in\n")
+	sb.WriteString("                  '')\n")
+	sb.WriteString("                    if [ -n \"$cur\" ] && [ \"$cur\" != 'skipped' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after no reported predecessor\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  success)\n")
+	sb.WriteString("                    if [ -n \"$cur\" ] && [ \"$cur\" != 'skipped' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after the previous attempt succeeded; a retry runs only after a failure\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  failure)\n")
+	sb.WriteString("                    if [ \"$cur\" = 'skipped' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports 'skipped' after the previous attempt failed; the retry ladder neither ran nor exhausted\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  cancelled)\n")
+	sb.WriteString("                    if [ \"$cur\" = 'success' ] || [ \"$cur\" = 'failure' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after the previous attempt was cancelled\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                  skipped)\n")
+	sb.WriteString("                    if [ \"$cur\" = 'success' ] || [ \"$cur\" = 'failure' ]; then echo \"deploy $name in $env_name: attempt $((i+1)) reports '$cur' after the previous attempt was skipped\" >&2; exit 1; fi ;;\n")
+	sb.WriteString("                esac\n")
+	sb.WriteString("              fi\n")
+	sb.WriteString("              history=\"$cur\"\n")
+	sb.WriteString("              i=$((i+1))\n")
+	sb.WriteString("            done\n")
+	// Conclusion, in precedence order: an effective success (any attempt
+	// succeeded — a rescued retry counts), then a cancelled attempt (checked
+	// before exhaustion; it never unlocks downstream work and never rolls
+	// back), then missing proof (an attempt that never reported a result is
+	// not an observed failure: it stops the hop like a blocked pair and
+	// never raises the compensation flag, because exhaustion was not
+	// observed; the conclusion emitted is 'blocked' — the finalize's
+	// recognized unproven-pair conclusion), then an exhausted ladder (the
+	// base failed and no shim rescued it — every attempt reported and none
+	// succeeded, was cancelled or was unreported; an all-skipped selected
+	// ladder stays blocked, and only a fully reported, never-rescued ladder
+	// is an exhausted failure, and only that raises the compensation flag).
+	sb.WriteString("            result=blocked\n")
+	sb.WriteString("            missing=false\n")
+	sb.WriteString("            i=0\n")
+	sb.WriteString("            while [ \"$i\" -lt \"$nattempts\" ]; do\n")
+	sb.WriteString("              eval \"cur=\\${RESULT_${key}__${i}:-}\"\n")
+	sb.WriteString("              if [ \"$cur\" = 'success' ]; then result=success; fi\n")
+	sb.WriteString("              if [ \"$cur\" = 'cancelled' ] && [ \"$result\" != 'success' ]; then result=cancelled; fi\n")
+	sb.WriteString("              if [ -z \"$cur\" ]; then missing=true; fi\n")
+	sb.WriteString("              i=$((i+1))\n")
+	sb.WriteString("            done\n")
+	sb.WriteString("            if [ \"$missing\" = 'true' ] && [ \"$result\" != 'success' ] && [ \"$result\" != 'cancelled' ]; then result=blocked; fi\n")
+	sb.WriteString("            i=0\n")
+	sb.WriteString("            while [ \"$i\" -lt \"$nattempts\" ]; do\n")
+	sb.WriteString("              eval \"cur=\\${RESULT_${key}__${i}:-}\"\n")
+	sb.WriteString("              if [ \"$cur\" != 'skipped' ] && [ \"$result\" != 'success' ] && [ \"$result\" != 'cancelled' ] && [ \"$missing\" = 'false' ]; then result=failure; fi\n")
+	sb.WriteString("              i=$((i+1))\n")
+	sb.WriteString("            done\n")
+	sb.WriteString("            echo \"deploy_result_$outkey=$result\" >> \"$GITHUB_OUTPUT\"\n")
+	// success: pass the inherited decision through. failure: an observed
+	// exhausted failure — stop the hop and raise the global compensation
+	// flag. blocked/cancelled: stop subsequent work WITHOUT raising the
+	// compensation flag — no proven rollback source exists for an unproven
+	// or cancelled pair, and a cancellation must never trigger compensation
+	// of the pairs that did succeed.
+	sb.WriteString("            case \"$result\" in success) ;; failure) CONTINUE=false; CUMULATIVE=true ;; *) CONTINUE=false ;; esac\n")
+	sb.WriteString("          }\n")
+	for _, pair := range pairs {
+		attempts := append([]string{pair.jobID}, retryShimJobIDs(pair.jobID, pair.deploy.Retries)...)
+		fmt.Fprintf(sb, "          reduce_pair '%s' '%s' '%s' '%s__%s' %d\n",
+			pair.deployKey, pair.deploy.Name, pair.env, pair.deployKey, pair.envKey, len(attempts))
+	}
+	sb.WriteString("          {\n")
+	sb.WriteString("            echo \"continue=$CONTINUE\"\n")
+	sb.WriteString("            echo \"cumulative_failure=$CUMULATIVE\"\n")
+	sb.WriteString("          } >> \"$GITHUB_OUTPUT\"\n")
+}
+
+// writeDeployOnlyCompensationJobs emits one compensation job per (deploy,
+// destination) pair. The gate requires the global decision (the last
+// barrier's cumulative failure), the pair's own effective success, an
+// enabled rollback, a known pre-operation revision and a live (not cancelled,
+// not dry-run) run — so a rescued retry, a success alone, a blocked later
+// hop or absent data never triggers a rollback, and the revision restored is
+// THAT pair's pre-operation revision, never a mutated neighbor's.
+func (g *PromoteGenerator) writeDeployOnlyCompensationJobs(sb *strings.Builder, graph *deployOnlyGraph) {
+	sb.WriteString("  # Compensation jobs - restore a promoted pair's pre-operation revision\n")
+	sb.WriteString("  # when another pair in the plan exhausted its ladder. Each job is gated\n")
+	sb.WriteString("  # on the global decision (the last barrier's cumulative failure), this\n")
+	sb.WriteString("  # pair's own effective success, an enabled rollback, and a known\n")
+	sb.WriteString("  # pre-operation revision.\n")
+	for _, pair := range graph.pairList {
+		jobID := "rollback-" + pair.deploy.Name + "-to-" + pair.env
+		needs := []string{"preflight", pair.barrierID}
+		if pair.barrierID != graph.lastBarrier {
+			needs = append(needs, graph.lastBarrier)
+		}
+		fmt.Fprintf(sb, "  %s:\n", jobID)
+		fmt.Fprintf(sb, "    name: Rollback %s (%s)\n", pair.deploy.Name, pair.env)
+		fmt.Fprintf(sb, "    needs: [%s]\n", strings.Join(needs, ", "))
+		sb.WriteString("    if: |\n")
+		sb.WriteString("      always() && !cancelled() &&\n")
+		sb.WriteString("      needs.preflight.outputs.deploy_only_v1 == 'ok' &&\n")
+		sb.WriteString("      github.event.inputs.dry_run != 'true' &&\n")
+		sb.WriteString("      needs.preflight.outputs.rollback_on_failure == 'true' &&\n")
+		fmt.Fprintf(sb, "      needs.%s.outputs.cumulative_failure == 'true' &&\n", graph.lastBarrier)
+		fmt.Fprintf(sb, "      needs.%s.outputs.deploy_result_%s__%s == 'success' &&\n", pair.barrierID, pair.deployKey, pair.envKey)
+		fmt.Fprintf(sb, "      fromJSON(needs.preflight.outputs.deploy_rollback_shas_%s)['%s'] != ''\n", pair.deployKey, pair.env)
+		writeCallbackPermissions(sb, "    ", pair.deploy.Permissions)
+		fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(pair.deploy.Workflow))
+		g.writeDeployOnlyRollbackWith(sb, pair.deploy.Workflow, pair.deploy.Inputs, pair.deploy.SupportsDryRun, pair.deploy.Name, pair.env)
+		writeSecretsBlock(sb, pair.deploy.Secrets)
+	}
+}
+
+// writeDeployOnlyRollbackWith emits the with: block of one static-graph
+// compensation job: the pair's pre-operation revision and environment, each
+// gated on the callee's declared workflow_call inputs (the same rule every
+// rollback lane follows). The revision is read from the handshake's
+// per-deploy rollback map with the RAW environment name as the JSON key —
+// the CLI emits raw names, so the graph must not read the folded key.
+func (g *PromoteGenerator) writeDeployOnlyRollbackWith(sb *strings.Builder, workflow string, operatorInputs map[string]interface{}, supportsDryRun bool, dName, env string) {
+	declared := g.declaredDeployInputs(workflow, operatorInputs, supportsDryRun)
+	var withLines []string
+	if declared["environment"] {
+		withLines = append(withLines, fmt.Sprintf("      environment: %s", env))
+	}
+	if declared["sha"] {
+		withLines = append(withLines, fmt.Sprintf("      sha: ${{ fromJSON(needs.preflight.outputs.deploy_rollback_shas_%s)['%s'] }}", deployResultKey(dName), env))
+	}
+	if declared["dry_run"] {
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+	}
+	if len(withLines) == 0 {
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
+	}
+}
+
+// writeDeployOnlyFinalizeJob emits the release-disabled finalize: its needs
+// list is preflight, the validation job, every barrier (whose outputs carry
+// the per-pair results it reads) and every compensation job; the pair env
+// block reads barrier outputs instead of deploy-job results, so GitHub's
+// direct-needs rule is satisfied without copying every attempt into the
+// finalize.
+func (g *PromoteGenerator) writeDeployOnlyFinalizeJob(sb *strings.Builder, graph *deployOnlyGraph) {
+	needs := []string{"preflight", "promote"}
+	for _, env := range graph.dests {
+		needs = append(needs, graph.barriers[env])
+	}
+	for _, pair := range graph.pairList {
+		needs = append(needs, "rollback-"+pair.deploy.Name+"-to-"+pair.env)
+	}
+	g.writeFinalizeJobBody(sb, needs, func(sb *strings.Builder) {
+		g.writeDeployOnlyPairEnvBlock(sb, graph)
+	})
+}
+
+// writeDeployOnlyPairEnvBlock emits the finalize env vars of the static
+// graph: one DEPLOY_RESULT_<DEPLOY>__<ENV> per (deploy, destination) pair,
+// read from the pair's barrier output (empty when the pair was unplanned,
+// which the finalize treats as never-run rather than a conclusion), plus one
+// ROLLBACK_RESULT per compensation job read off the job's raw result, and
+// the handshake bindings the finalize run block requires.
+func (g *PromoteGenerator) writeDeployOnlyPairEnvBlock(sb *strings.Builder, graph *deployOnlyGraph) {
+	sb.WriteString("          PLAN_DIGEST: ${{ needs.preflight.outputs.plan_digest }}\n")
+	sb.WriteString("          EXPECTED_CLI_SHA256: ${{ needs.preflight.outputs.cli_sha256 }}\n")
+	for _, pair := range graph.pairList {
+		fmt.Fprintf(sb, "          DEPLOY_RESULT_%s__%s: ${{ needs.%s.outputs.deploy_result_%s__%s }}\n",
+			pair.deployKey, pair.envKey, pair.barrierID, pair.deployKey, pair.envKey)
+		fmt.Fprintf(sb, "          ROLLBACK_RESULT_%s__%s: ${{ needs.rollback-%s-to-%s.result }}\n",
+			pair.deployKey, pair.envKey, pair.deploy.Name, pair.env)
+	}
+}
+
+// writeDeployOnlyRollbackJobs emits the disabled-mode per-(deploy,
+// environment) compensation jobs. Each job fires only when its own pair
+// succeeded (a failed or never-ran pair has nothing to compensate), the plan
+// failed somewhere (otherwise there is nothing to unwind), and the pair has
+// a recorded pre-promotion revision to restore. The revision comes from
+// preflight's per-deploy rollback map — the deploy's own recorded state,
+// preferring its per-deploy row over the env pointer — so a compensation
+// restores exactly what this pair replaced.
+func (g *PromoteGenerator) writeDeployOnlyRollbackJobs(sb *strings.Builder, allDeployJobs []string, anyFailure string) {
+	sb.WriteString("  # Rollback jobs - revert successful per-hop deploys if any deploy in the plan fails\n")
+
+	pairRollbackWith := func(workflow string, operatorInputs map[string]interface{}, supportsDryRun bool, dName, env string) {
+		declared := g.declaredDeployInputs(workflow, operatorInputs, supportsDryRun)
+		outputName := strings.ReplaceAll(dName, "-", "_")
+		envKey := strings.ReplaceAll(env, "-", "_")
+		var withLines []string
+		if declared["environment"] {
+			withLines = append(withLines, fmt.Sprintf("      environment: %s", env))
+		}
+		if declared["sha"] {
+			withLines = append(withLines, fmt.Sprintf("      sha: ${{ fromJSON(needs.preflight.outputs.deploy_rollback_shas_%s).%s }}", outputName, envKey))
+		}
+		if declared["dry_run"] {
+			withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+		}
+		if len(withLines) == 0 {
+			return
+		}
+		sb.WriteString("    with:\n")
+		for _, line := range withLines {
+			sb.WriteString(line + "\n")
+		}
+	}
+
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
+		for _, env := range g.perEnvTargetEnvs() {
+			envKey := strings.ReplaceAll(env, "-", "_")
+			outputName := strings.ReplaceAll(d.Name, "-", "_")
+			jobID := fmt.Sprintf("rollback-%s-to-%s", d.Name, env)
+			fmt.Fprintf(sb, "  %s:\n", jobID)
+			fmt.Fprintf(sb, "    name: Rollback %s (%s)\n", d.Name, env)
+			fmt.Fprintf(sb, "    needs: [preflight, %s]\n", strings.Join(allDeployJobs, ", "))
+			sb.WriteString("    if: |\n")
+			sb.WriteString("      always() &&\n")
+			sb.WriteString("      needs.preflight.outputs.deploy_only_v1 == 'ok' &&\n")
+			sb.WriteString("      needs.preflight.outputs.rollback_on_failure == 'true' &&\n")
+			fmt.Fprintf(sb, "      fromJSON(needs.preflight.outputs.deploy_rollback_shas_%s).%s != '' &&\n", outputName, envKey)
+			// This pair's own effective success: a chain a retry rescued
+			// still counts, matching the promote-side success semantics.
+			chain := promoteJobChain{jobID: fmt.Sprintf("deploy-%s-to-%s", d.Name, env), retries: d.Retries}
+			fmt.Fprintf(sb, "      %s &&\n", effectiveSuccessCond(chain.jobID, chain.retries))
+			fmt.Fprintf(sb, "      (%s)\n", anyFailure)
+			writeCallbackPermissions(sb, "    ", d.Permissions)
+			fmt.Fprintf(sb, "    uses: %s\n", normalizeWorkflowPath(d.Workflow))
+			pairRollbackWith(d.Workflow, d.Inputs, d.SupportsDryRun, d.Name, env)
+			writeSecretsBlock(sb, d.Secrets)
+		}
+	}
+
+	for _, ext := range g.config.External {
+		for _, d := range ext.Deploys {
+			declared := declaredCallbackInputs(g.baseDir, config.CallbackTypeDeploy, d.Workflow, nil, false)
+			for _, env := range g.perEnvTargetEnvs() {
+				envKey := strings.ReplaceAll(env, "-", "_")
+				outputName := strings.ReplaceAll(d.Name, "-", "_")
+				fmt.Fprintf(sb, "  rollback-%s-to-%s:\n", d.Name, env)
+				fmt.Fprintf(sb, "    name: Rollback %s (%s, external)\n", d.Name, env)
+				fmt.Fprintf(sb, "    needs: [preflight, %s]\n", strings.Join(allDeployJobs, ", "))
+				sb.WriteString("    if: |\n")
+				sb.WriteString("      always() &&\n")
+				sb.WriteString("      needs.preflight.outputs.deploy_only_v1 == 'ok' &&\n")
+				sb.WriteString("      needs.preflight.outputs.rollback_on_failure == 'true' &&\n")
+				fmt.Fprintf(sb, "      fromJSON(needs.preflight.outputs.deploy_rollback_shas_%s).%s != '' &&\n", outputName, envKey)
+				fmt.Fprintf(sb, "      needs.deploy-%s-to-%s.result == 'success' &&\n", d.Name, env)
+				fmt.Fprintf(sb, "      (%s)\n", anyFailure)
+				writeCallbackPermissions(sb, "    ", d.Permissions)
+				fmt.Fprintf(sb, "    uses: %s\n", g.resolveExternalWorkflow(ext, d.Workflow))
+				var withLines []string
+				if declared["environment"] {
+					withLines = append(withLines, fmt.Sprintf("      environment: %s", env))
+				}
+				if declared["sha"] {
+					withLines = append(withLines, fmt.Sprintf("      sha: ${{ fromJSON(needs.preflight.outputs.deploy_rollback_shas_%s).%s }}", outputName, envKey))
+				}
+				if declared["dry_run"] {
+					withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
+				}
+				if len(withLines) > 0 {
+					sb.WriteString("    with:\n")
+					for _, line := range withLines {
+						sb.WriteString(line + "\n")
+					}
+				}
+				writeSecretsBlock(sb, d.Secrets)
+			}
+		}
+	}
+}
+
 // writeRollbackWith emits the with: block a promote rollback job threads into
 // its deploy callback: the callback-contract environment and sha inputs, each
 // gated on the callee's declared workflow_call inputs, with the standard
@@ -1930,68 +2865,14 @@ func (g *PromoteGenerator) writeRollbackWith(sb *strings.Builder, workflow strin
 	}
 }
 
-func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
-	// Build needs list: [preflight, promote, deploy-<name1>, deploy-<name2>, deploy-<name1>-prod, ...]
-	//
-	// Deploy jobs are only emitted when there is at least one environment (see
-	// writeDeployJobs). With no environments there are no deploy jobs, so
-	// referencing them in needs: would produce a "needs job X which does not
-	// exist" parse error on GitHub.
-	//
-	// A deploy with retries contributes its whole ladder — every promotion
-	// chain (per-environment jobs at retries > 0, #626) plus the prod ladder —
-	// because the DEPLOY_RESULT aggregate below reads each chain's result, and
-	// GitHub only exposes a needs: entry's result to direct dependents.
-	needs := []string{"preflight", "promote"}
-	if len(g.config.Environments) > 0 {
-		for i := range g.config.Deploys {
-			for _, chain := range g.promotionChains(&g.config.Deploys[i]) {
-				needs = append(needs, chain.jobIDs()...)
-			}
-		}
-		// Add prod deploy jobs
-		for i := range g.config.Deploys {
-			needs = append(needs, prodChain(&g.config.Deploys[i]).jobIDs()...)
-		}
-		// Add external deploy jobs
-		for _, ext := range g.config.External {
-			for _, d := range ext.Deploys {
-				needs = append(needs, fmt.Sprintf("deploy-%s", d.Name))
-				needs = append(needs, fmt.Sprintf("deploy-%s-prod", d.Name))
-			}
-		}
-	}
-
-	sb.WriteString("  finalize:\n")
-	sb.WriteString("    name: Finalize\n")
-	fmt.Fprintf(sb, "    needs: [%s]\n", strings.Join(needs, ", "))
-	sb.WriteString("    if: always() && needs.preflight.result == 'success'\n")
-	sb.WriteString("    runs-on: ubuntu-latest\n")
-
-	// Push the write scopes down to the finalize job: contents: write to commit
-	// state, actions: write to dispatch the Release workflow, and deployments:
-	// write when the GitHub Deployments API is enabled. The top-level block stays
-	// read-only.
-	finalizeScopes := [][2]string{{"contents", "write"}, {"actions", "write"}}
-	if nativeDeploymentsEnabled(g.config) {
-		finalizeScopes = append(finalizeScopes, [2]string{"deployments", "write"})
-	}
-	writeJobPermissions(sb, "    ", finalizeScopes)
-
-	sb.WriteString("    steps:\n")
-	writeMintSteps(sb, g.config, "      ", seamRelease, seamState)
-	writeActionStep(sb, g.config, "      ", actionCheckout)
-	sb.WriteString("        with:\n")
-	sb.WriteString("          fetch-depth: 0\n")
-	writeSetupCLIStep(sb, setupCLIStep{
-		installMode:        g.installMode,
-		ref:                g.getCLIRef(),
-		version:            g.config.GetCLIVersion(),
-		source:             g.config.GetCLISource(),
-		token:              g.getReleaseTokenRef(),
-		tokenBeforeVersion: true,
-	})
-
+// writeReleaseSteps emits the release-management steps of the finalize job:
+// changelog generation, release-data extraction, release object
+// create/update/prerelease/publish, orphan cleanup, the release-build
+// dispatch, and the per-build publish callback. Called only when release
+// management is enabled (the default), so a release_build.disabled manifest
+// emits none of these steps; the deploy gating, state finalize, native
+// deployment reporting, and summary stay unconditional.
+func (g *PromoteGenerator) writeReleaseSteps(sb *strings.Builder) {
 	// Generate changelog
 	sb.WriteString("      - name: Generate Changelog\n")
 	sb.WriteString("        id: changelog\n")
@@ -2190,6 +3071,185 @@ func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
 		sb.WriteString("\n")
 	}
 
+}
+
+func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
+	// The release-disabled static graph takes its own finalize (barrier-and-
+	// compensation needs, per-pair results read from barrier outputs); the
+	// shared body below serves every other shape. A caller that skipped
+	// Generate (no built graph) keeps the shared shape rather than emitting a
+	// half-built workflow.
+	if g.deployOnly != nil {
+		g.writeDeployOnlyFinalizeJob(sb, g.deployOnly)
+		return
+	}
+	// Build needs list: [preflight, promote, deploy-<name1>, deploy-<name2>, deploy-<name1>-prod, ...]
+	//
+	// Deploy jobs are only emitted when there is at least one environment (see
+	// writeDeployJobs). With no environments there are no deploy jobs, so
+	// referencing them in needs: would produce a "needs job X which does not
+	// exist" parse error on GitHub.
+	//
+	// A deploy with retries contributes its whole ladder — every promotion
+	// chain (per-environment jobs at retries > 0, #626) plus the prod ladder —
+	// because the DEPLOY_RESULT aggregate below reads each chain's result, and
+	// GitHub only exposes a needs: entry's result to direct dependents.
+	needs := []string{"preflight", "promote"}
+	// Disabled promotion: the DEPLOY_RESULT/ROLLBACK_RESULT per-pair reads
+	// below consume every deploy chain and every compensation chain, so each
+	// is listed in needs: (GitHub only exposes a needs: entry's result to
+	// direct dependents).
+	if g.releaseDisabled() {
+		var rollbackJobs []string
+		for i := range g.config.Deploys {
+			for _, chain := range g.promotionChains(&g.config.Deploys[i]) {
+				needs = append(needs, chain.jobIDs()...)
+			}
+			for _, env := range g.perEnvTargetEnvs() {
+				rollbackJobs = append(rollbackJobs, fmt.Sprintf("rollback-%s-to-%s", g.config.Deploys[i].Name, env))
+			}
+		}
+		for _, ext := range g.config.External {
+			for _, d := range ext.Deploys {
+				for _, env := range g.perEnvTargetEnvs() {
+					needs = append(needs, fmt.Sprintf("deploy-%s-to-%s", d.Name, env))
+					rollbackJobs = append(rollbackJobs, fmt.Sprintf("rollback-%s-to-%s", d.Name, env))
+				}
+			}
+		}
+		needs = append(needs, rollbackJobs...)
+	} else if len(g.config.Environments) > 0 {
+		for i := range g.config.Deploys {
+			for _, chain := range g.promotionChains(&g.config.Deploys[i]) {
+				needs = append(needs, chain.jobIDs()...)
+			}
+		}
+		// Add prod deploy jobs
+		for i := range g.config.Deploys {
+			needs = append(needs, prodChain(&g.config.Deploys[i]).jobIDs()...)
+		}
+		// Add external deploy jobs
+		for _, ext := range g.config.External {
+			for _, d := range ext.Deploys {
+				needs = append(needs, fmt.Sprintf("deploy-%s", d.Name))
+				needs = append(needs, fmt.Sprintf("deploy-%s-prod", d.Name))
+			}
+		}
+	}
+
+	// Disabled promotion without the static graph (single environment, or no
+	// deploys): the shared shape carries no pair results to read, so the
+	// deploy-only finalize path is the pair-parity env block alone.
+	if g.releaseDisabled() && len(g.config.Environments) > 0 {
+		g.writeFinalizeJobBody(sb, needs, func(sb *strings.Builder) {
+			g.writeLegacyDeployOnlyEnvBlock(sb)
+		})
+		return
+	}
+	if len(g.config.Environments) > 0 {
+		g.writeFinalizeJobBody(sb, needs, func(sb *strings.Builder) {
+			g.writeEnabledDeployEnvBlock(sb)
+		})
+		return
+	}
+	g.writeFinalizeJobBody(sb, needs, nil)
+}
+
+// writeEnabledDeployEnvBlock emits the per-deploy aggregate result env vars
+// the enabled-mode finalize reads (DEPLOY_RESULT_<NAME> per deploy).
+func (g *PromoteGenerator) writeEnabledDeployEnvBlock(sb *strings.Builder) {
+	sb.WriteString("          DEPLOYS_TO_RUN: ${{ needs.preflight.outputs.deploys_to_run }}\n")
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
+		envKey := "DEPLOY_RESULT_" + strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+		chains := g.promotionChains(d)
+		if chainsHaveLadder(chains) {
+			// One aggregate value across the deploy's promotion chains and
+			// attempts (#626): 'failure' if any chain exhausted, 'success'
+			// if any environment succeeded, else 'skipped'. The finalize
+			// CLI gate consumes exactly these three behaviors: failure (or
+			// the cancelled it folds in) holds the env pointer, success
+			// records the per-deploy row, skipped does neither.
+			fmt.Fprintf(sb, "          %s: %s\n", envKey, promoteAggregateResultExpr(chains))
+		} else {
+			fmt.Fprintf(sb, "          %s: ${{ needs.deploy-%s.result }}\n", envKey, d.Name)
+		}
+	}
+}
+
+// writeLegacyDeployOnlyEnvBlock emits the per-pair result env vars for a
+// release-disabled manifest that does NOT take the static graph (single
+// environment or no deploys): the shared-shape finalize reads the pair
+// results straight off the per-environment deploy jobs and their rollback
+// jobs. The static graph's finalize reads them from barrier outputs instead
+// (writeDeployOnlyPairEnvBlock).
+func (g *PromoteGenerator) writeLegacyDeployOnlyEnvBlock(sb *strings.Builder) {
+	// The handshake bindings the finalize run block consumes.
+	sb.WriteString("          PLAN_DIGEST: ${{ needs.preflight.outputs.plan_digest }}\n")
+	sb.WriteString("          EXPECTED_CLI_SHA256: ${{ needs.preflight.outputs.cli_sha256 }}\n")
+	for i := range g.config.Deploys {
+		d := &g.config.Deploys[i]
+		deployKey := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+		for _, env := range g.perEnvTargetEnvs() {
+			envKey := strings.ToUpper(strings.ReplaceAll(env, "-", "_"))
+			chain := promoteJobChain{jobID: fmt.Sprintf("deploy-%s-to-%s", d.Name, env), retries: d.Retries}
+			fmt.Fprintf(sb, "          DEPLOY_RESULT_%s__%s: %s\n", deployKey, envKey, promoteAggregateResultExpr([]promoteJobChain{chain}))
+			fmt.Fprintf(sb, "          ROLLBACK_RESULT_%s__%s: ${{ needs.rollback-%s-to-%s.result }}\n", deployKey, envKey, d.Name, env)
+		}
+	}
+}
+
+// writeFinalizeJobBody emits the finalize job skeleton shared by every
+// promote shape: the needs list, permissions, the read-only prologue, the
+// promotion finalize step (the caller supplies the shape-specific result env
+// block), the shared run invocation, native deployments and the summary. The
+// release-management steps stay gated on release_build.disabled here so an
+// enabled manifest emits byte-identical output.
+func (g *PromoteGenerator) writeFinalizeJobBody(sb *strings.Builder, needs []string, envBlock func(*strings.Builder)) {
+	sb.WriteString("  finalize:\n")
+	sb.WriteString("    name: Finalize\n")
+	fmt.Fprintf(sb, "    needs: [%s]\n", strings.Join(needs, ", "))
+	sb.WriteString("    if: always() && needs.preflight.result == 'success'\n")
+	sb.WriteString("    runs-on: ubuntu-latest\n")
+
+	// Push the write scopes down to the finalize job: contents: write to commit
+	// state, actions: write to dispatch the Release workflow, and deployments:
+	// write when the GitHub Deployments API is enabled. The top-level block stays
+	// read-only.
+	// actions: write dispatches the Release workflow at the publish boundary;
+	// a disabled manifest has no publish step, so the scope is not requested.
+	finalizeScopes := [][2]string{{"contents", "write"}}
+	if g.config.ReleaseEnabled() {
+		finalizeScopes = append(finalizeScopes, [2]string{"actions", "write"})
+	}
+	if nativeDeploymentsEnabled(g.config) {
+		finalizeScopes = append(finalizeScopes, [2]string{"deployments", "write"})
+	}
+	writeJobPermissions(sb, "    ", finalizeScopes)
+
+	sb.WriteString("    steps:\n")
+	writeMintSteps(sb, g.config, "      ", seamRelease, seamState)
+	writeActionStep(sb, g.config, "      ", actionCheckout)
+	sb.WriteString("        with:\n")
+	sb.WriteString("          fetch-depth: 0\n")
+	writeSetupCLIStep(sb, setupCLIStep{
+		installMode:        g.installMode,
+		ref:                g.getCLIRef(),
+		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
+		token:              g.getReleaseTokenRef(),
+		tokenBeforeVersion: true,
+	})
+
+	// Release-management steps: changelog, release object create/update/
+	// prerelease/publish, orphan cleanup, release-build dispatch, and the
+	// publish callback. Gated on release_build.disabled: a disabled component
+	// promotes over its real environment ladder without emitting any
+	// release-management step, while an enabled (or default) manifest emits
+	// byte-identical output.
+	if g.config.ReleaseEnabled() {
+		g.writeReleaseSteps(sb)
+	}
 	// Finalize promotion with CLI (replaces "Query Deploy Results" and "Update State")
 	//
 	// Each deploy job's conclusion is passed in as DEPLOY_RESULT_<NAME>, derived
@@ -2207,37 +3267,30 @@ func (g *PromoteGenerator) writeFinalizeJob(sb *strings.Builder) {
 	fmt.Fprintf(sb, "          GH_TOKEN: %s\n", g.getStateTokenRef())
 	fmt.Fprintf(sb, "          GITHUB_TOKEN: %s\n", g.getReleaseTokenRef())
 	sb.WriteString("          PROMOTION_RESULT: ${{ needs.preflight.outputs.promotion_result }}\n")
-	// Deploy result env vars reference deploy jobs, which only exist when there
-	// is at least one environment. Skip them otherwise so finalize does not
-	// dereference a job that was never emitted. DEPLOYS_TO_RUN forwards
-	// preflight's planned deploy set verbatim so finalize can refuse the state
-	// write when planned deploys all skipped (nothing actually deployed);
-	// it rides the same condition because the plan is only meaningful when
-	// deploy jobs exist.
-	if len(g.config.Environments) > 0 {
-		sb.WriteString("          DEPLOYS_TO_RUN: ${{ needs.preflight.outputs.deploys_to_run }}\n")
-		for i := range g.config.Deploys {
-			d := &g.config.Deploys[i]
-			envKey := "DEPLOY_RESULT_" + strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
-			chains := g.promotionChains(d)
-			if chainsHaveLadder(chains) {
-				// One aggregate value across the deploy's promotion chains and
-				// attempts (#626): 'failure' if any chain exhausted, 'success'
-				// if any environment succeeded, else 'skipped'. The finalize
-				// CLI gate consumes exactly these three behaviors: failure (or
-				// the cancelled it folds in) holds the env pointer, success
-				// records the per-deploy row, skipped does neither.
-				fmt.Fprintf(sb, "          %s: %s\n", envKey, promoteAggregateResultExpr(chains))
-			} else {
-				fmt.Fprintf(sb, "          %s: ${{ needs.deploy-%s.result }}\n", envKey, d.Name)
-			}
-		}
+	// Deploy result env vars are the caller's shape-specific block: the
+	// enabled graph reads per-deploy aggregates off the deploy jobs, the
+	// static disabled graph reads per-pair results off the barriers, and the
+	// legacy disabled shape reads them off the per-environment jobs. Deploy
+	// jobs only exist when there is at least one environment; shapes without
+	// them pass no block, so finalize does not dereference a job that was
+	// never emitted. DEPLOYS_TO_RUN forwards preflight's planned deploy set
+	// verbatim so finalize can refuse the state write when planned deploys
+	// all skipped (nothing actually deployed).
+	if envBlock != nil {
+		envBlock(sb)
 	}
 	sb.WriteString("        run: |\n")
 	fmt.Fprintf(sb, "          cascade promote finalize \\\n")
 	fmt.Fprintf(sb, "            --config %s \\\n", g.getManifestFilePath())
 	g.writeComponentFlag(sb, "            ")
 	sb.WriteString("            --promotion-result \"$PROMOTION_RESULT\" \\\n")
+	if g.releaseDisabled() {
+		// The handshake binds the finalize to the preflight's exact plan and
+		// binary before any state write; see the preflight flag comment.
+		sb.WriteString("            --require-deploy-only-v1 \\\n")
+		sb.WriteString("            --plan-digest \"$PLAN_DIGEST\" \\\n")
+		sb.WriteString("            --expected-cli-sha256 \"$EXPECTED_CLI_SHA256\" \\\n")
+	}
 	sb.WriteString("            --repo \"${{ github.repository }}\" \\\n")
 	sb.WriteString("            --run-id \"${{ github.run_id }}\" \\\n")
 	sb.WriteString("            --commit-push\n")
@@ -2286,19 +3339,30 @@ func (g *PromoteGenerator) writeNativeDeploymentSteps(sb *strings.Builder) {
 	resultExpr := "success"
 	if len(g.config.Environments) > 0 && len(g.config.Deploys) > 0 {
 		var conds []string
-		for i := range g.config.Deploys {
-			d := &g.config.Deploys[i]
-			// A promotion runs a subset of deploys (only those whose scope
-			// includes the target env), and the prod deploy runs only in cascade
-			// mode, so a deploy job legitimately SKIPS. A skip is not a deploy
-			// failure, so success-or-skipped is the per-chain success signal.
-			// The prod ladder is included so a failed prod deploy is not omitted
-			// from the Deployment's terminal status. With retries each chain's
-			// success is its effective result (any attempt succeeded), so a
-			// chain a retry rescued reports success here too.
-			for _, chain := range g.deployChains(d) {
+		if g.deployOnly != nil {
+			// The static disabled graph emits no prod ladder: its chains are
+			// exactly the (deploy, destination) pairs, so the Deployment's
+			// terminal status reads the pairs the graph actually emitted. A
+			// pair outside the promotion skips, which is not a deploy failure.
+			for _, pair := range g.deployOnly.pairList {
 				conds = append(conds, fmt.Sprintf("(%s || needs.%s.result == 'skipped')",
-					effectiveSuccessCond(chain.jobID, chain.retries), chain.jobID))
+					effectiveSuccessCond(pair.jobID, pair.deploy.Retries), pair.jobID))
+			}
+		} else {
+			for i := range g.config.Deploys {
+				d := &g.config.Deploys[i]
+				// A promotion runs a subset of deploys (only those whose scope
+				// includes the target env), and the prod deploy runs only in cascade
+				// mode, so a deploy job legitimately SKIPS. A skip is not a deploy
+				// failure, so success-or-skipped is the per-chain success signal.
+				// The prod ladder is included so a failed prod deploy is not omitted
+				// from the Deployment's terminal status. With retries each chain's
+				// success is its effective result (any attempt succeeded), so a
+				// chain a retry rescued reports success here too.
+				for _, chain := range g.deployChains(d) {
+					conds = append(conds, fmt.Sprintf("(%s || needs.%s.result == 'skipped')",
+						effectiveSuccessCond(chain.jobID, chain.retries), chain.jobID))
+				}
 			}
 		}
 		resultExpr = fmt.Sprintf("${{ (%s) && 'success' || 'failure' }}", strings.Join(conds, " && "))
