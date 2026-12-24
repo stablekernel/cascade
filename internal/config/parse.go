@@ -532,6 +532,17 @@ func Validate(cfg *TrunkConfig) []string {
 				if topSeen[e] {
 					continue
 				}
+				// A single-environment root generates no promote workflow for any
+				// component — the root keeps the single release workflow, and
+				// promote-<name>.yaml files are fanned out only for a
+				// multi-environment root — so the component's own multi-environment
+				// disabled pin refusal, fired inside the recursive Validate above,
+				// has no promote surface to bite and is skipped here. The
+				// root-level guard above already judged the only promotion path
+				// this manifest has.
+				if cfg.IsSingleEnvironment() && e == deployOnlyPinRefusal() {
+					continue
+				}
 				errors = append(errors, fmt.Sprintf("components.%s: %s", name, e))
 			}
 			// A multi-environment manifest emits a promote-<name>.yaml for EVERY

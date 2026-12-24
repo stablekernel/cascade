@@ -457,7 +457,7 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 			// unproven build, and the key stays present so the ladder covers every
 			// configured build and the JSON/GHA output names the unknown explicitly.
 			baseSHAs[key] = ""
-			log.Info("Build %s: no provably successful build in state (sha/successful_sha missing or mismatched); baseline unknown - will run (rebuild-once policy)", build.Name)
+			log.Info("Build %s: no provably successful build in state (sha/successful_sha missing or mismatched); baseline unknown - will run on every dispatch until it succeeds, even if its triggers did not match", build.Name)
 		}
 	}
 

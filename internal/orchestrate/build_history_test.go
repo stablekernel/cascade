@@ -1,6 +1,7 @@
 package orchestrate
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stablekernel/cascade/internal/log"
 )
 
 // TestBuildHistoryCompatibility pins the build base-SHA ladder's treatment of
@@ -353,6 +356,26 @@ func TestBuildHistoryCompatibility(t *testing.T) {
 		assert.Equal(t, freshDefault, res.BaseSHAs["build_app"],
 			"nil state keeps the historical HEAD~1 first-run fallback")
 		assert.True(t, res.RunBuilds["app"])
+	})
+
+	t.Run("unproven-build log line states the rerun is not once", func(t *testing.T) {
+		// The setup log is where an operator meets the rerun, so pin its wording:
+		// the policy is every dispatch until the build provably succeeds, not
+		// once — a build that keeps failing re-runs each time even when its
+		// trigger paths did not change (see the manifest reference's build-state
+		// section, which quotes this line).
+		manifestPath := writeManifest(t, repoDir, head)
+
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		log.SetColors(false)
+		defer func() { log.SetOutput(os.Stderr); log.SetColors(true) }()
+
+		res, err := newOrch(t, manifestPath).Setup(head)
+		require.NoError(t, err)
+		assert.True(t, res.RunBuilds["app"])
+		assert.Contains(t, buf.String(),
+			"baseline unknown - will run on every dispatch until it succeeds, even if its triggers did not match")
 	})
 }
 

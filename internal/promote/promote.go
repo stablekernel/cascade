@@ -674,7 +674,7 @@ func validateDeployOnlyRuntimeShape(cfg *config.TrunkConfig, promoResult *Promot
 		external += len(ext.Deploys)
 	}
 	if external > 0 {
-		errs = append(errs, fmt.Sprintf("release_build.disabled promotion cannot represent external deploy lanes (a per-hop revision, rollback identity and recorded state do not exist for them); remove the external deploys block or re-enable release management (%d external deploy(s) configured)", external))
+		errs = append(errs, fmt.Sprintf("release_build.disabled promotion cannot represent external deploy lanes (a per-hop revision, rollback identity and recorded state do not exist for them); remove the whole external entry or re-enable release management (%d external deploy(s) configured)", external))
 	}
 	if promoResult != nil && promoResult.Force {
 		errs = append(errs, "--force has no sound per-hop representation in a release_build.disabled promotion (the plan sequences its hops behind barriers that a failure blocks); re-dispatch without force")

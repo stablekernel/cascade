@@ -89,6 +89,8 @@ A build or deploy is triggered by comparing the changed files between two commit
 3. For each deploy: if it depends on a build, it is triggered when that build is triggered; otherwise it is triggered by its own patterns, or unconditionally if it has none.
 4. Builds and deploys are then ordered by `depends_on` through a topological sort, so a dependent never starts before its prerequisite.
 
+One exception: a build with no recorded success re-runs on every dispatch regardless of its trigger patterns — see [Builds without recorded success](/cascade/reference/manifest/#builds-without-recorded-success).
+
 Promotions apply the same idea per deployable, not per environment: a promotion compares the target's recorded SHA for one deployable against the source's, and only runs the deploys where that comparison shows a real change. A deployable already at the source's SHA is skipped; only ones that lag are promoted.
 
 ## Multi-repo model

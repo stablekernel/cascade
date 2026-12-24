@@ -405,6 +405,10 @@ func TestInitialBuildInventory_RequiresTrulyVirginRow(t *testing.T) {
 		"build leaf without sha": "      builds:\n        app: {}\n",
 		// A previous-state snapshot from the deploy-history ring.
 		"previous snapshot": "      previous:\n        - sha: " + head + "\n          version: v1.0.0\n",
+		// An external-repo deploy state row.
+		"external entry": "      external:\n        web: {}\n",
+		// Patch commits recorded on top of the row's base SHA.
+		"patches": "      patches:\n        - " + head + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			manifest := `ci:
@@ -435,6 +439,25 @@ func TestInitialBuildInventory_RequiresTrulyVirginRow(t *testing.T) {
 				"recorded state of any shape is history: the unproven build re-runs under the rebuild-once policy")
 			assert.Empty(t, res.BaseSHAs["build_app"],
 				"an unproven build on a recorded row gets an explicit empty base, not the HEAD~1 fallback")
+
+			// Discriminator: the with-opt-in assertions above also pass if every
+			// row were treated as having no history (opt-in on a virgin row selects
+			// the build on an empty base too). Run the same row with the option
+			// off: the row is still history, so the #729 ladder — not the virgin
+			// HEAD~1 fallback — applies. A mutant that ignores the row's history
+			// takes the fallback here, HEAD~1 is the docs commit, and the build
+			// skips, failing both assertions below.
+			withoutManifest := strings.Replace(manifest, "    initial_build_inventory: true\n", "", 1)
+			require.NotEqual(t, manifest, withoutManifest, "the flag line must be present before the comparison")
+			require.NoError(t, os.WriteFile(manifestPath, []byte(withoutManifest), 0o644))
+			withoutInventory, err := NewOrchestrator(manifestPath, "ci", "prerelease")
+			require.NoError(t, err)
+			withoutRes, err := withoutInventory.Setup(head)
+			require.NoError(t, err)
+			assert.True(t, withoutRes.RunBuilds["app"],
+				"a recorded row is history even without the opt-in: the unproven build re-runs, it is not a virgin fallback")
+			assert.Empty(t, withoutRes.BaseSHAs["build_app"],
+				"a recorded row without the opt-in gets the #729 empty base, not the HEAD~1 fallback")
 		})
 	}
 }
