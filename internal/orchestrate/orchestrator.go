@@ -368,6 +368,27 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 		defaultBase, _ = o.gitOutput("rev-list", "--max-parents=0", "HEAD")
 	}
 
+	// Initial build inventory (#731): when the repository opts in and the
+	// selected environment has no recorded history, a build's baseline is
+	// explicitly empty instead of the HEAD~1 fallback. HEAD~1 answers "what
+	// changed in the last commit?", not "which outputs have been built?", so a
+	// first dispatch trailing several commits would otherwise skip a build
+	// whose sources changed earlier. An empty base short-circuits trigger
+	// evaluation entirely: every configured build is selected, including one
+	// whose trigger paths match nothing in the repository. Opt-in so existing
+	// repositories keep the historical fallback byte-for-byte; deploy bases are
+	// never blanked. Virgin means the row records none of: an aggregate SHA or
+	// version, a build/deploy/external entry, a divergence ref, patches, or a
+	// previous snapshot. Metadata-only bookkeeping (who or when the row was
+	// committed, the recorded divergence base) does not by itself count as
+	// history. An aggregate version or SHA written by an earlier run is history,
+	// not a blank slate.
+	virgin := envStateIsVirgin(envState)
+	initialInventory := virgin && o.cicdFile.Config != nil && o.cicdFile.Config.InitialBuildInventory
+	if initialInventory {
+		log.Info("Initial build inventory: no recorded history for %s; selecting every configured build", o.environment)
+	}
+
 	// Set base SHAs from per-deployable state. The build base-SHA ladder is, in
 	// priority order:
 	//
@@ -399,9 +420,11 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 	//     finalize, including a finalize after a FAILED build, so it records an
 	//     orchestration attempt, not build success.
 	//  3. defaultBase (HEAD~1, or the initial commit) — but ONLY for virgin
-	//     history: no env state has ever been recorded (#731). With state on
+	//     history: no env state has ever been recorded. With state on
 	//     record, an empty base means "unknown", which detectChanges treats
-	//     as run.
+	//     as run. On a virgin row the initial-build-inventory opt-in (#731)
+	//     replaces this fallback with an explicit empty base, selecting every
+	//     configured build.
 	//
 	// An aggregate-only legacy row (no per-build leaf at all) is therefore an
 	// unproven build too: it re-runs once, the new per-build leaf re-anchors it,
@@ -410,10 +433,17 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 	//   "skipped: no changes" from "re-run: no proof".
 	for _, build := range o.cicdFile.Config.Builds {
 		key := "build_" + build.Name
-		if isVirginEnvState(envState) {
-			// Virgin history (#731): no state has ever been recorded, so the
-			// historical first-run fallback applies unchanged.
-			baseSHAs[key] = defaultBase
+		if virgin {
+			// Virgin history: no state has ever been recorded. With the
+			// initial-build-inventory opt-in the baseline is explicitly empty, so
+			// the first dispatch selects every configured build — trigger matching
+			// is not evaluated against an empty base (#731). Without the opt-in
+			// the historical first-run fallback applies unchanged.
+			if initialInventory {
+				baseSHAs[key] = ""
+			} else {
+				baseSHAs[key] = defaultBase
+			}
 			continue
 		}
 		// 1. The build's own recorded leaf, trusted only with its own proof.
@@ -446,18 +476,23 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 	return baseSHAs
 }
 
-// isVirginEnvState reports whether an environment row carries NO recorded
-// history at all. config.Parse synthesizes an empty EnvState for every
-// configured environment (internal/config/parse.go), so a nil check alone
-// cannot distinguish "nothing has ever run here" (#731 virgin history, where
-// the historical HEAD~1 first-run fallback applies) from "state recorded but
-// this build unproven" (the aggregate-only legacy row, which must re-run
-// rather than fall back to HEAD~1 — that could BE the failed attempt). Only a
-// wholly empty row is virgin history.
-func isVirginEnvState(es *config.EnvState) bool {
-	return es == nil || (es.SHA == "" && es.Version == "" &&
-		len(es.Builds) == 0 && len(es.Deploys) == 0 && len(es.External) == 0 &&
-		es.Ref == "" && len(es.Patches) == 0 && len(es.Previous) == 0)
+// envStateIsVirgin reports whether an environment row carries NO recorded
+// history at all: nil, or the synthesized empty row config.Parse creates for
+// every configured environment (internal/config/parse.go), so a nil check
+// alone cannot distinguish "nothing has ever run here" — the #731 virgin
+// history where the HEAD~1 first-run fallback (or the initial-build-inventory
+// empty base) applies — from "state recorded but this build unproven" (the
+// aggregate-only legacy row, which must re-run rather than fall back to
+// HEAD~1: that could BE the failed attempt). A row counts as history when it
+// carries ANY recorded state — an environment-level SHA or version, a
+// populated build/deploy/external map (even one whose leaves carry no SHA), a
+// divergence ref, patches, or a previous-state snapshot. Metadata-only
+// bookkeeping fields (committed_by, committed_at, base_sha) are not checked:
+// a row carrying only those still counts as virgin.
+func envStateIsVirgin(envState *config.EnvState) bool {
+	return envState == nil || (envState.SHA == "" && envState.Version == "" &&
+		len(envState.Builds) == 0 && len(envState.Deploys) == 0 && len(envState.External) == 0 &&
+		envState.Ref == "" && len(envState.Patches) == 0 && len(envState.Previous) == 0)
 }
 
 // detectChanges checks if any files matching triggers changed between base and head.
