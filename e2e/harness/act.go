@@ -544,7 +544,20 @@ func (a *ActRunner) RunWorkflow(ctx context.Context, opts RunOpts) (*ExtendedWor
 	return result, nil
 }
 
-// RunWorkflowFromRepo runs a workflow from the cloned repo at /tmp/repo
+// actWorkDir selects the container directory act runs from. opts.RepoPath is
+// an internal, fixed-root choice scoped to this selection: callers that need
+// every checkout and every `git fetch/push origin` inside the job containers
+// to resolve to a specific repository pass a directory already cloned from
+// that repository's remote. Empty selects the historical /tmp/repo clone.
+func actWorkDir(repoPath string) string {
+	if repoPath == "" {
+		return "/tmp/repo"
+	}
+	return repoPath
+}
+
+// RunWorkflowFromRepo runs a workflow from the cloned repo at /tmp/repo, or
+// from opts.RepoPath when set (see actWorkDir).
 func (a *ActRunner) RunWorkflowFromRepo(ctx context.Context, opts RunOpts) (*ExtendedWorkflowResult, error) {
 	// Build act command - run from within the repo directory
 	// We configure Gitea as the Git server for checkout operations
@@ -574,7 +587,7 @@ func (a *ActRunner) RunWorkflowFromRepo(ctx context.Context, opts RunOpts) (*Ext
 		return nil, err
 	}
 
-	actCmd := "cd /tmp/repo && act " + opts.Event +
+	actCmd := "cd " + actWorkDir(opts.RepoPath) + " && act " + opts.Event +
 		" -W " + workflowsPath +
 		" --detect-event" +
 		" --json" +

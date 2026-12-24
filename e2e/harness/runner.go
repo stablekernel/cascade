@@ -31,6 +31,15 @@ type Runner struct {
 	ctx                *ExecutionContext
 	harness            *Harness // The existing harness for infra
 	lastWorkflowResult *ExtendedWorkflowResult
+	// scenarioSourcePath is the discovery-relative path of the scenario being
+	// run, used by the fixture-scoped paired inline-callback registry
+	// (inline_pair.go) to select its one registered step. Empty for runners
+	// constructed outside discovery.
+	scenarioSourcePath string
+	// lastOrchestrateInput records the event, workflow and source SHA the most
+	// recent control orchestrate run executed under, so the paired inline run
+	// can bind the same inputs and receipt the binding explicitly.
+	lastOrchestrateInput orchestrateInput
 	// Hotfix apply bookkeeping, carried across steps so merge_pr,
 	// resolve_conflict, and hotfix_merged can act on the most recent apply.
 	lastPRIndex         int64            // PR index opened by the most recent hotfix_apply
@@ -188,6 +197,7 @@ func (r *Runner) Run(ctx context.Context, scenario *MultiStepScenario) error {
 		return fmt.Errorf("invalid scenario: %w", err)
 	}
 
+	r.scenarioSourcePath = scenario.SourcePath
 	r.t.Logf("Running scenario: %s", scenario.Name)
 
 	// Apply initial setup if provided
@@ -208,14 +218,40 @@ func (r *Runner) Run(ctx context.Context, scenario *MultiStepScenario) error {
 			return fmt.Errorf("step %d (%s) failed: %w", i+1, step.Name, err)
 		}
 
+		// Paired inline-callback arm, fixture-scoped (inline_pair.go). For a
+		// registered fixture step it is scheduled HERE — after the control
+		// step's callbacks have executed, BEFORE this step's assertions are
+		// evaluated — and unconditionally: this fixture's known-failing state
+		// assertion must not prevent the paired diagnostics from running.
+		// Both arms' receipts are recorded by the pair itself. The original
+		// assertions below are evaluated exactly as before. A pair failure and
+		// an assertion failure surface INDEPENDENTLY — each is logged on its
+		// own, and when both fire the returned error names both, so a
+		// diagnostic can never hide a seed or localization error behind the
+		// expected state failure (or vice versa).
+		pairErr := r.runInlinePair(ctx, &step, scenario.Config)
+
 		// Run assertions if present
+		var assertErr error
 		if step.Expect != nil {
 			if errs := r.assertStep(ctx, &step, preState); len(errs) > 0 {
 				for _, err := range errs {
 					r.t.Errorf("  assertion failed: %v", err)
 				}
-				return fmt.Errorf("step %d (%s) assertions failed", i+1, step.Name)
+				assertErr = fmt.Errorf("step %d (%s) assertions failed", i+1, step.Name)
 			}
+		}
+
+		if pairErr != nil {
+			r.t.Errorf("  inline-callback pair failed: %v", pairErr)
+		}
+		switch {
+		case assertErr != nil && pairErr != nil:
+			return errors.Join(assertErr, fmt.Errorf("step %d (%s) inline-callback pair failed", i+1, step.Name))
+		case assertErr != nil:
+			return assertErr
+		case pairErr != nil:
+			return fmt.Errorf("step %d (%s) inline-callback pair failed: %w", i+1, step.Name, pairErr)
 		}
 	}
 
@@ -1170,6 +1206,10 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	if err != nil {
 		return fmt.Errorf("failed to run orchestrate workflow: %w", err)
 	}
+
+	// Bind the control run's inputs so the paired inline run (inline_pair.go)
+	// can receipt the same-input binding explicitly.
+	r.lastOrchestrateInput = orchestrateInput{event: event, workflow: workflowPath, sha: sha}
 
 	// Store workflow result for assertions
 	r.lastWorkflowResult = result

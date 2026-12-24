@@ -15,11 +15,15 @@ import (
 
 // MultiStepScenario represents a full lifecycle E2E test with multiple steps
 type MultiStepScenario struct {
-	Name        string      `yaml:"name"`
-	Description string      `yaml:"description"`
-	Config      Config      `yaml:"config"`
-	Setup       *SetupState `yaml:"setup,omitempty"` // Optional initial state
-	Steps       []Step      `yaml:"steps"`
+	Name        string `yaml:"name"`
+	Description string `yaml:"description"`
+	// SourcePath is the discovery-relative path the scenario was parsed from.
+	// It is set by DiscoverMultiStepScenarios, never read from YAML, and keys
+	// the fixture-scoped paired inline-callback registry (inline_pair.go).
+	SourcePath string      `yaml:"-"`
+	Config     Config      `yaml:"config"`
+	Setup      *SetupState `yaml:"setup,omitempty"` // Optional initial state
+	Steps      []Step      `yaml:"steps"`
 	// OwnRepo runs generation in cascade's own-repo mode (`cascade generate-workflow
 	// --own-repo`), the variant cascade's own manifest uses for its rc-cut release
 	// plumbing (tag-only manage-release + the non-triggering GITHUB_TOKEN
@@ -754,6 +758,7 @@ func DiscoverMultiStepScenarios(dir string) ([]*MultiStepScenario, error) {
 
 		// Store relative path for test naming
 		relPath, _ := filepath.Rel(dir, path)
+		scenario.SourcePath = relPath
 		if scenario.Description != "" {
 			scenario.Description = relPath + ": " + scenario.Description
 		} else {
