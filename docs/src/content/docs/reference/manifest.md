@@ -140,9 +140,51 @@ The `environments` list is fully configurable. cascade attaches no meaning to sp
 |-------|--------|------|---------|-------------|
 | `triggers` | emitted | list | - | Global path patterns that activate orchestration. See [Trigger patterns](#trigger-patterns). |
 | `release_trigger` | emitted | string | `push` | How orchestrate fires. `push` keeps push-on-trunk plus `workflow_dispatch`; `dispatch` drops `push:` so releases run only on manual `workflow_dispatch`. |
+| `initial_build_inventory` | validated-only | bool | `false` | Read by `orchestrate setup` at run time; never emitted into YAML. Opt-in for the first dispatch with no recorded history: a build's baseline becomes explicitly empty, so setup selects every configured build — trigger matching is not evaluated against an empty base, so even a build whose trigger paths match nothing runs. Repository-wide; never overridden per component. Deploy bases are never blanked. See [First dispatch with no history](#first-dispatch-with-no-history). |
 
 The version tag prefix lives on [`tag_grammar.prefix`](#tag_grammar) and defaults to `v`.
 Workflow-level trigger types beyond `push` are set under [`extra_triggers`](#extra_triggers).
+
+### First dispatch with no history
+
+Without recorded state, setup anchors change detection on `HEAD~1` (or the initial
+commit when `HEAD~1` does not exist). That answers "what changed in the last
+commit?", not "which outputs have been built?": a first dispatch that trails
+several commits can skip a build whose sources changed in an earlier one, even
+though nothing was ever built for it.
+
+Set `initial_build_inventory: true` to opt the first dispatch into an explicit
+empty baseline: with no recorded history for the selected environment, every
+build's base SHA is empty and setup selects every configured build — trigger
+matching is not evaluated against an empty base, so even a build whose trigger
+paths match nothing in the repository runs. The option is repository-wide
+(never overridden per component) and only applies while history is empty.
+"No recorded history" means the environment row records none of: an aggregate
+SHA or version written by an earlier run, a build/deploy/external entry (even
+one without a recorded SHA), a divergence ref, patches, or a previous-state
+snapshot. Metadata-only bookkeeping (who or when the row was committed, the
+recorded divergence base) does not count as history either: such a row is
+still treated as having no recorded history, so with the opt-in setup still
+selects every configured build with an empty base. Without the opt-in, the
+historical fallback applies exactly as before. A build that runs
+under the opt-in and succeeds can enable its linked deploy on that same
+dispatch, subject to the deploy's existing gates: the generated workflow gates a
+dependent deploy directly on the current build's result, before any state is
+recorded. The state leaf the successful build writes is what keeps the
+ordinary no-change skip working on later runs. If the environment has a
+linked deploy, enabling this option can therefore deploy on the first
+successful dispatch, subject to that deploy's gates. Deploy bases are never blanked.
+Removing the option restores the historical fallback exactly. The runtime CLI
+pin must support the option; upgrade the setup CLI and regenerate the
+workflows together.
+
+```yaml
+ci:
+  config:
+    trunk_branch: main
+    initial_build_inventory: true
+```
+
 
 ### tag_grammar
 
@@ -1111,10 +1153,14 @@ parse error.
 These fields are set once at the top level and cannot be overridden per component,
 because they describe the repository or the single writer of shared state rather
 than one component: `schema_version`, `trunk_branch`, `cli_version`,
-`cli_version_sha`, `state_token`, `state_token_app`, `manifest_file`,
-`manifest_key`, `action_folder`, `git`, `drift_check`, `reconcile`, `pin_mode`,
-`action_pins`, `checks_only`, `telemetry`, `merge_queue`, and `shared_paths`. Setting any of them
-under a component is a parse error, as is any unknown field.
+`cli_version_sha`, `initial_build_inventory`, `cli_source`, `state_token`,
+`state_token_app`, `manifest_file`, `manifest_key`, `action_folder`, `git`,
+`drift_check`, `reconcile`, `pin_mode`, `action_pins`, `checks_only`,
+`telemetry`, `merge_queue`, and `shared_paths`. Setting any of them under a
+component is a validation error (rejected by `generate-workflow` and other
+config validation before any output is written), not a parse error: the
+manifest still parses, and a plain `orchestrate setup --component` run follows
+the top-level value. The same applies to any unknown field.
 
 ### Shared paths
 

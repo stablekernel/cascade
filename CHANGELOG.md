@@ -19,6 +19,27 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Added
 
+- **orchestrate:** `initial_build_inventory: true` opts the first dispatch
+  into an explicit empty baseline (#731). Without recorded state, setup
+  anchored change detection on `HEAD~1` (or the initial commit), which answers
+  "what changed in the last commit?" — so a first dispatch trailing several
+  commits skipped a build whose sources changed in an earlier one. With the
+  opt-in and no recorded history for the selected environment, a build's base
+  SHA is explicit empty and setup selects every configured build — trigger
+  matching is not evaluated against an empty base, so even a build whose
+  trigger paths match nothing runs. Repository-wide (never overridden per
+  component); deploy bases are never blanked; recorded run state (an aggregate
+  SHA or version, a build/deploy entry, a divergence ref, or a previous
+  snapshot) is history: the option then has no effect and build selection
+  follows the `successful_sha` proof rule (#729), while metadata-only
+  bookkeeping (who or when a row was committed, the recorded divergence base)
+  is not history — a row carrying only those still counts as having no
+  recorded history, so the opt-in still applies to it; a build that succeeds
+  can enable its linked deploy on that same dispatch, subject to the deploy's
+  existing gates, and its recorded leaf keeps the later no-change skip.
+  Omitted or false keeps the #729 selection behavior unchanged. The runtime
+  CLI pin must support the option: upgrade the setup CLI and regenerate the
+  workflows together.
 - **generate:** a `cli_source` manifest field (#679) names the `owner/repo`
   distribution the generated workflows install the cascade CLI from. Action
   mode references that distribution's setup-cli action, binds its `source:`

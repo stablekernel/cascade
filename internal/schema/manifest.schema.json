@@ -80,6 +80,10 @@
           "enum": ["push", "dispatch"],
           "description": "How the generated orchestrate workflow fires. \"push\" (default) keeps the trunk-push trigger plus workflow_dispatch. \"dispatch\" drops the push trigger so orchestrate runs only on workflow_dispatch, for a maintainer-gated release cadence."
         },
+        "initial_build_inventory": {
+          "type": "boolean",
+          "description": "Opt-in for the first orchestrate run: when true and the selected environment has no recorded history, a build's baseline is explicitly empty so change detection selects every configured build, even one whose trigger paths match nothing (trigger matching is not evaluated against an empty base), instead of the historical HEAD~1 fallback that answers only what the last commit changed. A successful build can enable its linked deploy on that same dispatch, subject to the deploy's existing gates. Repository-wide; never overridden per component. Omitted or false keeps the fallback unchanged. Deploy bases are never blanked by this option."
+        },
         "environments": {
           "type": "array",
           "items": { "$ref": "#/definitions/environmentEntry" },

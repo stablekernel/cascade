@@ -1,0 +1,97 @@
+name: "Initial build inventory"
+description: |
+  Verifies that initial_build_inventory: true makes the first dispatch select
+  every configured build when no state exists (trigger matching is not
+  evaluated against an empty base, so even a build whose paths match nothing
+  runs), instead of anchoring change detection on the last commit (#731).
+
+  Runtime assertion. Two source commits (feature, then docs) land before any
+  orchestrate run; the feature is not in the last commit. Without the opt-in,
+  the HEAD~1 fallback diffs only the docs commit and skips the src build — the
+  missed first build #731 tracks. With the opt-in, the empty explicit base
+  selects every configured build (trigger matching is not evaluated against
+  an empty base), so the build runs, records state at the
+  dispatch tip, and a subsequent unchanged dispatch skips (the no-change skip
+  is preserved). The no-state, dispatch-only shape means no promoted
+  environment is touched; defaults without the flag are pinned by the
+  orchestrate unit tests and every other generator scenario.
+
+config:
+  trunk_branch: main
+  release_trigger: dispatch
+  initial_build_inventory: true
+  environments: []
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+  deploys: []
+
+steps:
+  - name: "Feature commit, then a docs commit, with no orchestrate in between"
+    action: commit
+    commit:
+      message: "feat: add app"
+      files:
+        src/app.go: |
+          package main
+          func main() {}
+
+  - name: "Docs-only commit advances the tip without a src change"
+    action: commit
+    commit:
+      message: "docs: add guide"
+      files:
+        docs/guide.md: |
+          # guide
+
+  - name: "First dispatch selects the earlier src change and records state"
+    action: orchestrate
+    orchestrate:
+      event: workflow_dispatch
+    expect:
+      state:
+        prerelease:
+          sha: commit2
+          # The success proof marker the #729 ladder skips on: the leaf's
+          # successful_sha equals its sha, both at the dispatch tip. The
+          # no-change skip in the next step only holds because of it.
+          builds:
+            app:
+              sha: commit2
+              successful_sha: commit2
+      jobs:
+        build-app: success
+      tags:
+        exist: ["v0.1.0-rc.0"]
+
+  - name: "An unchanged re-dispatch still skips the build"
+    action: orchestrate
+    orchestrate:
+      event: workflow_dispatch
+    expect:
+      jobs:
+        build-app: skipped
+
+  - name: "A later source edit re-runs the build on the recorded anchor"
+    action: commit
+    commit:
+      message: "feat: extend app"
+      files:
+        src/next.go: |
+          package main
+
+  - name: "Re-dispatch after the source edit runs the build again"
+    action: orchestrate
+    orchestrate:
+      event: workflow_dispatch
+    expect:
+      state:
+        prerelease:
+          sha: commit3
+          builds:
+            app:
+              sha: commit3
+              successful_sha: commit3
+      jobs:
+        build-app: success
