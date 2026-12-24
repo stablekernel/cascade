@@ -241,6 +241,15 @@ func TestInlineCallbackWorkflow_Refusals(t *testing.T) {
 	calleeWithWholeSecrets := strings.Replace(calleeText, `echo "$prefix: failing callback executed"`, `echo "secrets are ${{ toJSON(secrets) }}"`, 1)
 	calleeWithSpacedInputs := strings.Replace(calleeText, `echo "$prefix: failing callback executed"`, `echo "sha is ${{ inputs .sha }}"`, 1)
 	calleeWithUpperInputs := strings.Replace(calleeText, `echo "$prefix: failing callback executed"`, `echo "sha is ${{ INPUTS.sha }}"`, 1)
+	// A step's `if:` value is an expression even without ${{ }} markers, so
+	// each of these conditions reads a context the inlining cannot bind.
+	calleeWithBareIfInputs := strings.Replace(calleeText, "- name: failing build callback", "- name: failing build callback\n        if: inputs.dry_run", 1)
+	calleeWithBareIfSecrets := strings.Replace(calleeText, "- name: failing build callback", "- name: failing build callback\n        if: secrets.TOKEN != ''", 1)
+	calleeWithBracketUpperIf := strings.Replace(calleeText, "- name: failing build callback", "- name: failing build callback\n        if: always() && INPUTS['dry_run']", 1)
+	calleeWithMarkedIf := strings.Replace(calleeText, "- name: failing build callback", "- name: failing build callback\n        if: ${{ inputs.dry_run }}", 1)
+	// Not a context use, but the whole condition is an expression, so the
+	// scan refuses it too; the error fails loudly either way.
+	calleeWithWordInIf := strings.Replace(calleeText, "- name: failing build callback", "- name: failing build callback\n        if: github.ref == 'refs/heads/inputs'", 1)
 	calleeWithTopEnv := strings.Replace(calleeText, "name: build\n", "name: build\nenv:\n  BUILD_FLAG: full\n", 1)
 	calleeWithTopDefaults := strings.Replace(calleeText, "name: build\n", "name: build\ndefaults:\n  run:\n    shell: bash\n", 1)
 	calleeWithTopPermissions := strings.Replace(calleeText, "name: build\n", "name: build\npermissions:\n  contents: read\n", 1)
@@ -370,6 +379,41 @@ jobs:
 			want:     "runs-on reads the inputs or secrets context",
 		},
 		{
+			name:     "callee step if reads inputs",
+			workflow: string(realWorkflow),
+			jobID:    "build-app",
+			callees:  map[string]string{".github/workflows/build.yaml": calleeWithBareIfInputs},
+			want:     "reads the inputs or secrets context",
+		},
+		{
+			name:     "callee step if reads secrets",
+			workflow: string(realWorkflow),
+			jobID:    "build-app",
+			callees:  map[string]string{".github/workflows/build.yaml": calleeWithBareIfSecrets},
+			want:     "reads the inputs or secrets context",
+		},
+		{
+			name:     "callee step if reads inputs by bracket in upper case",
+			workflow: string(realWorkflow),
+			jobID:    "build-app",
+			callees:  map[string]string{".github/workflows/build.yaml": calleeWithBracketUpperIf},
+			want:     "reads the inputs or secrets context",
+		},
+		{
+			name:     "callee step if reads inputs with markers",
+			workflow: string(realWorkflow),
+			jobID:    "build-app",
+			callees:  map[string]string{".github/workflows/build.yaml": calleeWithMarkedIf},
+			want:     "reads the inputs or secrets context",
+		},
+		{
+			name:     "callee step if string contains the word inputs",
+			workflow: string(realWorkflow),
+			jobID:    "build-app",
+			callees:  map[string]string{".github/workflows/build.yaml": calleeWithWordInIf},
+			want:     "reads the inputs or secrets context",
+		},
+		{
 			name:     "callee carries top-level env",
 			workflow: string(realWorkflow),
 			jobID:    "build-app",
@@ -476,5 +520,34 @@ func TestInlineCallbackWorkflow_OrdinaryTextPasses(t *testing.T) {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("inlined steps lost %q:\n%s", want, rendered)
 		}
+	}
+}
+
+// TestInlineCallbackWorkflow_StepIfAlwaysPasses is the control for the step
+// `if:` refusal: a condition that reads a context the inlining CAN bind
+// (always() takes no context) must still inline, and the condition must land
+// in the rewritten job's steps.
+func TestInlineCallbackWorkflow_StepIfAlwaysPasses(t *testing.T) {
+	workflow, _, scenarioFiles := generateScenarioOrchestrate(t)
+	amended := strings.Replace(scenarioFiles[".github/workflows/build.yaml"],
+		"- name: failing build callback",
+		"- name: failing build callback\n        if: always()", 1)
+	if amended == scenarioFiles[".github/workflows/build.yaml"] {
+		t.Fatalf("fixture drift: the amended step text did not replace anything")
+	}
+
+	got, err := inlineCallbackWorkflow(workflow, "build-app", calleeMapReader(map[string]string{".github/workflows/build.yaml": amended}))
+	if err != nil {
+		t.Fatalf("step with if: always() was refused: %v", err)
+	}
+
+	inlined := jobNode(t, got, "build-app")
+	steps := mappingValueNode(inlined, "steps")
+	if steps == nil || len(steps.Content) == 0 {
+		t.Fatalf("inlined build-app job carries no steps")
+	}
+	cond := mappingValueNode(steps.Content[0], "if")
+	if cond == nil || cond.Value != "always()" {
+		t.Errorf("inlined step lost its if condition:\n%s", renderNode(t, steps))
 	}
 }

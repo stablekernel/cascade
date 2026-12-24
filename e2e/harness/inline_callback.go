@@ -36,11 +36,15 @@ var inlineCallbackWorkflowKeys = map[string]bool{"name": true, "on": true, "jobs
 // `./.github/workflows/` callback; when the callee carries a top-level key
 // other than name, on and jobs, has more than one job, or declares outputs;
 // and when the callee's runs-on or steps read the inputs or secrets context
-// in any case or form (dotted, bracketed, spaced, or passed whole as in
-// toJSON(inputs)): the caller's `with`/`secrets` bindings are dropped by the
-// inlining, so a callee that read them would behave differently than the real
-// callback. Ordinary text that merely contains the words — a step named
-// "gather inputs" — is not a context use and is not refused.
+// in any case or form (dotted, bracketed, spaced, passed whole as in
+// toJSON(inputs), or a step's `if:` condition, which is an expression even
+// without ${{ }} markers): the caller's `with`/`secrets` bindings are dropped
+// by the inlining, so a callee that read them would behave differently than
+// the real callback. Ordinary text that merely contains the words — a step
+// named "gather inputs" — is not a context use and is not refused. A step
+// `if:` condition whose text merely contains the word is refused with the
+// rest: the whole condition is an expression, and a false refusal there fails
+// loudly instead of silently changing the step's behavior.
 //
 // readCallee resolves the callee's repo-relative path to its content, read
 // from the synced repository at the commit being run.
@@ -128,12 +132,16 @@ func inlineCallbackWorkflow(workflow []byte, jobID string, readCallee func(path 
 	// runs-on and steps are the only job keys the rewrite carries over, so
 	// they are the only places a inputs/secrets reference could survive the
 	// inlining unbound. Any expression form counts: dotted, bracketed,
-	// spaced, upper-case, or the context object passed whole.
+	// spaced, upper-case, or the context object passed whole. A step's `if:`
+	// value is an expression even without ${{ }} markers, so it is scanned
+	// in full as well — which also refuses a condition whose text merely
+	// contains the word.
 	if runsOn := mappingValueNode(calleeJob, "runs-on"); runsOn != nil && nodeContextRef(runsOn) {
 		return nil, fmt.Errorf("the callback %q's runs-on reads the inputs or secrets context, which the inlined form cannot bind; refusing to inline", calleePath)
 	}
 	for i, calleeStep := range calleeSteps.Content {
-		if nodeContextRef(calleeStep) {
+		cond := mappingValueNode(calleeStep, "if")
+		if nodeContextRef(calleeStep) || (cond != nil && contextRefRE.MatchString(cond.Value)) {
 			return nil, fmt.Errorf("callback step %d reads the inputs or secrets context, which the inlined form cannot bind; refusing to inline", i+1)
 		}
 	}
