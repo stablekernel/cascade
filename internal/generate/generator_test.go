@@ -556,7 +556,7 @@ on:
 	assert.Contains(t, result, "MANIFEST_FILE=")
 
 	// Verify per-deploy tracking
-	assert.Contains(t, result, "APP_DEPLOY_RESULT:")
+	assert.Contains(t, result, "DEPLOY_RESULT_APP_DEPLOY:")
 	assert.Contains(t, result, ".$MANIFEST_KEY.state.$ENVIRONMENT.sha")
 	assert.Contains(t, result, ".$MANIFEST_KEY.state.$ENVIRONMENT.committed_at")
 }
@@ -1091,12 +1091,12 @@ on:
 	assert.Contains(t, content, ".state.$ENVIRONMENT.deploys.k8s.sha")
 
 	// Should have environment variables for deploy results
-	assert.Contains(t, content, "CDK_RESULT:")
-	assert.Contains(t, content, "K8S_RESULT:")
+	assert.Contains(t, content, "DEPLOY_RESULT_CDK:")
+	assert.Contains(t, content, "DEPLOY_RESULT_K8S:")
 
 	// Should check deploy result before updating
-	assert.Contains(t, content, "if [[ \"$CDK_RESULT\" == \"success\" ]]; then")
-	assert.Contains(t, content, "if [[ \"$K8S_RESULT\" == \"success\" ]]; then")
+	assert.Contains(t, content, "if [[ \"$DEPLOY_RESULT_CDK\" == \"success\" ]]; then")
+	assert.Contains(t, content, "if [[ \"$DEPLOY_RESULT_K8S\" == \"success\" ]]; then")
 
 	// Should update deployed_at/by for each deploy
 	assert.Contains(t, content, ".state.$ENVIRONMENT.deploys.cdk.deployed_at")
@@ -1326,7 +1326,7 @@ on:
 	require.NoError(t, err)
 
 	// Environment variable should have hyphens converted to underscores
-	assert.Contains(t, content, "MY_APP_DEPLOY_RESULT")
+	assert.Contains(t, content, "DEPLOY_RESULT_MY_APP_DEPLOY")
 }
 
 func TestGenerator_FinalizeNeedsAllDeployJobs(t *testing.T) {
@@ -1389,7 +1389,7 @@ on:
 	require.NoError(t, err)
 
 	// Should only update state on success
-	assert.Contains(t, content, `if [[ "$APP_RESULT" == "success" ]]; then`)
+	assert.Contains(t, content, `if [[ "$DEPLOY_RESULT_APP" == "success" ]]; then`)
 	assert.Contains(t, content, ".state.$ENVIRONMENT.deploys.app.sha")
 }
 
@@ -1449,7 +1449,7 @@ on:
 
 	// Should still have proper YAML structure
 	assert.Contains(t, content, "deploy-only-one:")
-	assert.Contains(t, content, "ONLY_ONE_RESULT")
+	assert.Contains(t, content, "DEPLOY_RESULT_ONLY_ONE")
 }
 
 func TestGenerator_DeployWithBuildOutputs(t *testing.T) {
@@ -1563,9 +1563,12 @@ on:
 	// Finalize should capture artifact_id from the build job output
 	assert.Contains(t, content, "BUILD_ARTIFACT_APP: ${{ needs.build-app.outputs.artifact_id }}")
 
-	// Finalize should write artifact_id into per-build state
+	// Finalize should write artifact_id into per-build state as DATA:
+	// yq's strenv() reads the env var verbatim, never as expression source.
 	assert.Contains(t, content, ".state.$ENVIRONMENT.builds.app.artifact_id")
-	assert.Contains(t, content, "$BUILD_ARTIFACT_APP")
+	assert.Contains(t, content, "artifact_id = strenv(BUILD_ARTIFACT_APP)")
+	assert.NotContains(t, content, `artifact_id = "$BUILD_ARTIFACT_APP"`,
+		"the id must never be interpolated into yq expression source")
 }
 
 // TestGenerator_SummaryStep_GroupsRedirects pins the SC2129 grouping (#700):
@@ -1671,9 +1674,17 @@ on:
 	content, err := gen.Generate()
 	require.NoError(t, err)
 
-	// No artifact_id references when the workflow doesn't declare it
-	assert.NotContains(t, content, "BUILD_ARTIFACT_APP")
-	assert.NotContains(t, content, "builds.app.artifact_id")
+	// No artifact_id env var is emitted when the workflow doesn't declare it,
+	// and no artifact write exists — the success branch deletes any stale id
+	// UNCONDITIONALLY: the env var has no legitimate source on this step, so
+	// an ambient BUILD_ARTIFACT_APP left by a callback must never be recorded
+	// and a legacy id can never pair with a fresh SHA (del() of an absent key
+	// is a no-op, #729).
+	assert.NotContains(t, content, "BUILD_ARTIFACT_APP: ")
+	assert.NotContains(t, content, `builds.app.artifact_id = "`)
+	assert.NotContains(t, content, `if [[ -n "${BUILD_ARTIFACT_APP:-}" ]]; then`,
+		"an undeclared output must not trust an ambient env var")
+	assert.Contains(t, content, `yq eval -i "del(.$MANIFEST_KEY.state.$ENVIRONMENT.builds.app.artifact_id)" "$MANIFEST_FILE"`)
 }
 
 // TestGenerator_ExtraTriggers_None verifies that omitting extra_triggers

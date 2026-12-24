@@ -2236,6 +2236,58 @@ func (g *Generator) writeSummaryStep(sb *strings.Builder, sorted []string) {
 	}
 }
 
+// writeBuildStateLeaf emits one build's success-gated state leaf under the
+// manifest subtree selected by sel (an environment selector or the prerelease
+// selector). Both branches of writeManifestUpdateStep share this helper so the
+// two emitted scripts cannot drift apart.
+//
+// The leaf is recorded on the ladder's EFFECTIVE success, never on artifact
+// presence: this leaf is the "build succeeded here" anchor the next setup's
+// base-SHA ladder consults (#729). A build with no artifact output still gets
+// a leaf, so its no-change skip survives. On success, sha and successful_sha
+// are written together from the same $HEAD_SHA: the marker records that this
+// exact revision built successfully (rebuild-once policy), and the next setup
+// reselects any leaf whose marker is missing or mismatched. The marker
+// attests the revision, not id provenance — ids are trustworthy only while
+// every active writer is post-upgrade. The artifact id binds ONLY a fresh,
+// non-empty id from this run's winning attempt (effectiveArtifactIDExpr): an
+// absent declaration or an empty capture must DELETE the previous leaf's id,
+// not keep it — a kept id would pair the old artifact's identity with this
+// run's SHA, and consumers (preflight's source_image_digest, the publish
+// callback) would pass the wrong bytes downstream. Two safeguards make the
+// deletion real: the value is written through yq's strenv(), so the id is
+// data and never yq expression source (a backslash-n in an id stays two
+// characters); and a build that declares no artifact_id output skips the
+// capture check entirely and deletes unconditionally, because the env var has
+// no legitimate source on this step. del() of an absent key is a no-op, so a
+// first success with no id is unchanged.
+func (g *Generator) writeBuildStateLeaf(sb *strings.Builder, sel string, b config.BuildConfig) {
+	envName := strings.ToUpper(strings.ReplaceAll(b.Name, "-", "_"))
+	declaresID := false
+	for _, out := range g.outputs[config.JobID(config.CallbackTypeBuild, b.Name)] {
+		if out == "artifact_id" {
+			declaresID = true
+			break
+		}
+	}
+	fmt.Fprintf(sb, "            if [[ \"$BUILD_RESULT_%s\" == \"success\" ]]; then\n", envName)
+	fmt.Fprintf(sb, "              yq eval -i \"%s.builds.%s.sha = \\\"$HEAD_SHA\\\"\" \"$MANIFEST_FILE\"\n", sel, b.Name)
+	fmt.Fprintf(sb, "              yq eval -i \"%s.builds.%s.successful_sha = \\\"$HEAD_SHA\\\"\" \"$MANIFEST_FILE\"\n", sel, b.Name)
+	if declaresID {
+		fmt.Fprintf(sb, "              if [[ -n \"${BUILD_ARTIFACT_%s:-}\" ]]; then\n", envName)
+		fmt.Fprintf(sb, "                yq eval -i \"%s.builds.%s.artifact_id = strenv(BUILD_ARTIFACT_%s)\" \"$MANIFEST_FILE\"\n", sel, b.Name, envName)
+		fmt.Fprintf(sb, "              else\n")
+		fmt.Fprintf(sb, "                yq eval -i \"del(%s.builds.%s.artifact_id)\" \"$MANIFEST_FILE\"\n", sel, b.Name)
+		sb.WriteString("              fi\n")
+	} else {
+		// No declared output: no legitimate source for BUILD_ARTIFACT_%s on
+		// this step, so delete unconditionally instead of trusting an ambient
+		// variable an earlier step or callback may have left behind.
+		fmt.Fprintf(sb, "              yq eval -i \"del(%s.builds.%s.artifact_id)\" \"$MANIFEST_FILE\"\n", sel, b.Name)
+	}
+	sb.WriteString("            fi\n")
+}
+
 func (g *Generator) writeManifestUpdateStep(sb *strings.Builder, sorted []string) {
 	sb.WriteString("      - name: Update Manifest\n")
 	sb.WriteString("        env:\n")
@@ -2254,14 +2306,31 @@ func (g *Generator) writeManifestUpdateStep(sb *strings.Builder, sorted []string
 		fmt.Fprintf(sb, "          ENVIRONMENT: ${{ github.event.inputs.environment || '%s' }}\n", g.config.Environments[0].Name)
 	}
 
-	// Add env vars for each deploy result. A deploy declaring retries reports its
-	// ladder's effective result: the base job's result is immutable, so a deploy
-	// that failed and was then rescued by a retry shim would otherwise be denied
-	// in recorded state even though the environment really was deployed.
+	// Add env vars for each deploy result. A deploy declaring retries reports
+	// its ladder's effective result: the base job's result is immutable, so a
+	// deploy that failed and was then rescued by a retry shim would otherwise be
+	// denied in recorded state even though the environment really was deployed.
+	// The DEPLOY_RESULT_ prefix is one of the three disjoint key families below
+	// (DEPLOY_RESULT_, BUILD_RESULT_, BUILD_ARTIFACT_): upper-cased deploy and
+	// build names share one namespace, so family-specific prefixes — not a
+	// shared suffix — are what keeps e.g. deploy "build-result-app" and build
+	// "app-result" from emitting the same env var twice (actionlint rejects
+	// a duplicate key; #729).
 	for _, d := range g.config.Deploys {
 		envName := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
 		jobName := fmt.Sprintf("deploy-%s", d.Name)
-		fmt.Fprintf(sb, "          %s_RESULT: %s\n", envName, effectiveResultExpr(jobName, d.Retries))
+		fmt.Fprintf(sb, "          DEPLOY_RESULT_%s: %s\n", envName, effectiveResultExpr(jobName, d.Retries))
+	}
+
+	// Add env vars for each build result, judged on the ladder's effective
+	// result exactly like the deploys above: the finalize step records state
+	// after a failed run too, so a build whose base attempt failed but whose
+	// retry shim rescued it must be recorded as a success, and a build that
+	// failed or was cancelled must never read as one (#729).
+	for _, b := range g.config.Builds {
+		envName := strings.ToUpper(strings.ReplaceAll(b.Name, "-", "_"))
+		jobID := config.JobID(config.CallbackTypeBuild, b.Name)
+		fmt.Fprintf(sb, "          BUILD_RESULT_%s: %s\n", envName, effectiveResultExpr(jobID, b.Retries))
 	}
 
 	// Add env vars for build artifact IDs. Only emitted when the build
@@ -2269,12 +2338,14 @@ func (g *Generator) writeManifestUpdateStep(sb *strings.Builder, sorted []string
 	// this via discoverOutputsAndInputs. When present, finalize captures
 	// the immutable identifier (e.g., a Docker image digest) so it can be
 	// stored in state and later passed to the publish callback on release.
+	// BUILD_ARTIFACT_ is a third disjoint key family (see the deploy comment
+	// above), so an artifact env var can never collide with a result var.
 	for _, b := range g.config.Builds {
 		jobID := config.JobID(config.CallbackTypeBuild, b.Name)
 		for _, out := range g.outputs[jobID] {
 			if out == "artifact_id" {
 				envName := strings.ToUpper(strings.ReplaceAll(b.Name, "-", "_"))
-				fmt.Fprintf(sb, "          BUILD_ARTIFACT_%s: ${{ needs.%s.outputs.artifact_id }}\n", envName, jobID)
+				fmt.Fprintf(sb, "          BUILD_ARTIFACT_%s: %s\n", envName, effectiveArtifactIDExpr(jobID, b.Retries))
 				break
 			}
 		}
@@ -2335,7 +2406,7 @@ func (g *Generator) writeManifestUpdateStep(sb *strings.Builder, sorted []string
 
 		for _, d := range g.config.Deploys {
 			envName := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
-			fmt.Fprintf(sb, "            if [[ \"$%s_RESULT\" == \"success\" ]]; then\n", envName)
+			fmt.Fprintf(sb, "            if [[ \"$DEPLOY_RESULT_%s\" == \"success\" ]]; then\n", envName)
 			fmt.Fprintf(sb, "              yq eval -i \"%s.deploys.%s.sha = \\\"$HEAD_SHA\\\"\" \"$MANIFEST_FILE\"\n", envSel, d.Name)
 			fmt.Fprintf(sb, "              yq eval -i \"%s.deploys.%s.deployed_at = \\\"$TIMESTAMP\\\"\" \"$MANIFEST_FILE\"\n", envSel, d.Name)
 			fmt.Fprintf(sb, "              yq eval -i \"%s.deploys.%s.deployed_by = \\\"${{ github.actor }}\\\"\" \"$MANIFEST_FILE\"\n", envSel, d.Name)
@@ -2343,17 +2414,7 @@ func (g *Generator) writeManifestUpdateStep(sb *strings.Builder, sorted []string
 		}
 
 		for _, b := range g.config.Builds {
-			jobID := config.JobID(config.CallbackTypeBuild, b.Name)
-			for _, out := range g.outputs[jobID] {
-				if out == "artifact_id" {
-					envName := strings.ToUpper(strings.ReplaceAll(b.Name, "-", "_"))
-					fmt.Fprintf(sb, "            if [[ -n \"$BUILD_ARTIFACT_%s\" ]]; then\n", envName)
-					fmt.Fprintf(sb, "              yq eval -i \"%s.builds.%s.sha = \\\"$HEAD_SHA\\\"\" \"$MANIFEST_FILE\"\n", envSel, b.Name)
-					fmt.Fprintf(sb, "              yq eval -i \"%s.builds.%s.artifact_id = \\\"$BUILD_ARTIFACT_%s\\\"\" \"$MANIFEST_FILE\"\n", envSel, b.Name, envName)
-					sb.WriteString("            fi\n")
-					break
-				}
-			}
+			g.writeBuildStateLeaf(sb, envSel, b)
 		}
 	} else {
 		// No environments - update state under 'prerelease' key (consistent with orchestrator.DefaultStateKey)
@@ -2363,6 +2424,16 @@ func (g *Generator) writeManifestUpdateStep(sb *strings.Builder, sorted []string
 		fmt.Fprintf(sb, "            yq eval -i \"%s.version = \\\"$VERSION\\\"\" \"$MANIFEST_FILE\"\n", preSel)
 		fmt.Fprintf(sb, "            yq eval -i \"%s.committed_at = \\\"$TIMESTAMP\\\"\" \"$MANIFEST_FILE\"\n", preSel)
 		fmt.Fprintf(sb, "            yq eval -i \"%s.committed_by = \\\"${{ github.actor }}\\\"\" \"$MANIFEST_FILE\"\n", preSel)
+
+		// Per-build leaves under the prerelease subtree, identical in shape and
+		// gating to the environment branch above. This is the #729 fix: the
+		// aggregate prerelease.sha advances on every finalize (even after a
+		// failed build — partial progress is real progress), so WITHOUT these
+		// leaves the aggregate was the only build anchor and a failed build's
+		// attempted SHA read back as a successful baseline on retry.
+		for _, b := range g.config.Builds {
+			g.writeBuildStateLeaf(sb, preSel, b)
+		}
 	}
 
 	sb.WriteString("          }\n")
@@ -2612,6 +2683,32 @@ func effectiveResultExpr(jobName string, retries int) string {
 		return fmt.Sprintf("${{ needs.%s.result }}", jobName)
 	}
 	return fmt.Sprintf("${{ (%s) && 'success' || 'failure' }}", effectiveSuccessCond(jobName, retries))
+}
+
+// effectiveArtifactIDExpr renders a ${{ }} expression resolving a build's
+// artifact_id output from the WINNING attempt of the run (#729): the base job
+// when it succeeded, else the first retry shim that rescued the ladder. The
+// plain needs.<job>.outputs read is wrong under retries — a failed base's
+// outputs are empty even when a shim rescued the run, and wiring only the base
+// read would drop a rescued build's artifact and leave its state leaf stale.
+// An empty result means this run captured no id; callers must treat that as
+// "nothing to record", never as permission to keep a previous attempt's id
+// under this run's SHA. With no retries it collapses to the bare output read,
+// so a manifest without retries emits byte-identical output.
+func effectiveArtifactIDExpr(jobName string, retries int) string {
+	if retries <= 0 {
+		return fmt.Sprintf("${{ needs.%s.outputs.artifact_id }}", jobName)
+	}
+	// Seed with the base clause and let retryShimJobIDs own the shim names and
+	// bounds (validated 0..3 at parse). Computing the capacity as retries+1
+	// here would overflow for an unvalidated value before any bound check ran,
+	// and the old attempt<=retries loop wraps around at MaxInt; deriving the
+	// ladder from the shared helper keeps one bounded source of truth.
+	clauses := []string{fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.artifact_id)", jobName, jobName)}
+	for _, shim := range retryShimJobIDs(jobName, retries) {
+		clauses = append(clauses, fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.artifact_id)", shim, shim))
+	}
+	return fmt.Sprintf("${{ %s || '' }}", strings.Join(clauses, " || "))
 }
 
 // effectiveFailureOrCancelledCond builds a condition that matches when a

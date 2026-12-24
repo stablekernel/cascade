@@ -299,7 +299,7 @@ var releaseModeBaselineDigests = map[string]map[string]string{
 		".github/workflows/cascade-reconcile-companion.yaml": "9111dc38ba31d00847faf52cbbd0b85e1b7877698e649735072c4ae9fa921914",
 		".github/workflows/cascade-validate.yaml":            "e4505a6b152785614a64b008ef3313486c08782a53d9adda8bd86ec9374f7a5d",
 		".github/workflows/external-update.yaml":             "5f78b52ca6d36cf5bd7e058e3ee1a3c3c3aa73ed987172add56e41c523838731",
-		".github/workflows/orchestrate.yaml":                 "9b5e88a8e40338245a385197d6432fc586b07c3a7f2c5f78403a8c15f354cf30",
+		".github/workflows/orchestrate.yaml":                 "e32b0dcd507ca52cd7190ba8a7ca758330fc92d1ecde722b01b9b602ee9451f3",
 		".github/workflows/release.yaml":                     "76b5cb5c96ceeebbd71cc1a250040d9e2853739442c4c657dea06b312a5432b5",
 	},
 	"binary": {
@@ -311,7 +311,7 @@ var releaseModeBaselineDigests = map[string]map[string]string{
 		".github/workflows/cascade-reconcile-companion.yaml": "99f347ea4c7b756dfdf8d899b0f865672bb6fb4dc7b9db2cb59c85a233ae9aee",
 		".github/workflows/cascade-validate.yaml":            "43a643989365fc23d30c702b9d1587fb9fd61315dd6c83c45d802f4522af73bc",
 		".github/workflows/external-update.yaml":             "12e7e0e2ba5dadda4efd63c2ea2b203cf049748c52be60689d2a739860fdffe5",
-		".github/workflows/orchestrate.yaml":                 "cdecc924bc1c815784a31f467231cc59c7a9f9020eef28a428c11bafd2b16f8f",
+		".github/workflows/orchestrate.yaml":                 "3cb2693bd770edaf3c96d6e0e26612480a525a24791888adc0d07d84517ae331",
 		".github/workflows/release.yaml":                     "e235c5635a89425882067d855b98193cd4f3fbb72a06ba7d62d3e6361b1e0819",
 	},
 }

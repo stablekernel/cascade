@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stablekernel/cascade/internal/config"
@@ -104,11 +105,11 @@ func TestEffectiveResult_ManifestGate_RecordsSucceedingRetry(t *testing.T) {
 	result, err := NewGenerator(cfg, tmpDir).Generate()
 	require.NoError(t, err)
 
-	assert.NotContains(t, result, "WEB_RESULT: ${{ needs.deploy-web.result }}",
-		"WEB_RESULT must not bind to the immutable base result when retries are declared")
+	assert.NotContains(t, result, "DEPLOY_RESULT_WEB: ${{ needs.deploy-web.result }}",
+		"DEPLOY_RESULT_WEB must not bind to the immutable base result when retries are declared")
 	assert.Contains(t, result,
-		"WEB_RESULT: ${{ (needs.deploy-web.result == 'success' || needs.deploy-web-retry-1.result == 'success' || needs.deploy-web-retry-2.result == 'success') && 'success' || 'failure' }}",
-		"WEB_RESULT must reflect whether any attempt in the ladder succeeded")
+		"DEPLOY_RESULT_WEB: ${{ (needs.deploy-web.result == 'success' || needs.deploy-web-retry-1.result == 'success' || needs.deploy-web-retry-2.result == 'success') && 'success' || 'failure' }}",
+		"DEPLOY_RESULT_WEB must reflect whether any attempt in the ladder succeeded")
 }
 
 // TestEffectiveResult_ZeroRetries_IsUnchanged pins the frozen-schema promise:
@@ -121,7 +122,7 @@ func TestEffectiveResult_ZeroRetries_IsUnchanged(t *testing.T) {
 	result, err := NewGenerator(cfg, tmpDir).Generate()
 	require.NoError(t, err)
 
-	assert.Contains(t, result, "WEB_RESULT: ${{ needs.deploy-web.result }}",
+	assert.Contains(t, result, "DEPLOY_RESULT_WEB: ${{ needs.deploy-web.result }}",
 		"a retry-free deploy must keep the bare base result")
 	assert.Contains(t, result,
 		"contains(fromJSON('[\"failure\", \"cancelled\"]'), needs.deploy-web.result)",
@@ -166,7 +167,7 @@ func TestEffectiveResult_AllAttemptsFail_StillFails(t *testing.T) {
 	assert.Contains(t, result, "- name: Check for Failures")
 	assert.Contains(t, result, "exit 1")
 	// The manifest write is still conditional rather than unconditional.
-	assert.Contains(t, result, `if [[ "$WEB_RESULT" == "success" ]]; then`)
+	assert.Contains(t, result, `if [[ "$DEPLOY_RESULT_WEB" == "success" ]]; then`)
 }
 
 // TestEffectiveResult_Promote_EmitsRetryLadder pins the scope of the promote
@@ -280,4 +281,36 @@ on:
 		"an explicit retries: 0 must emit byte-identical promote output to an omitted retries")
 	assert.NotContains(t, explicitZero, "deploy-web-retry-",
 		"the zero boundary must emit no ladder")
+}
+
+// TestEffectiveArtifactIDExpr_PinsTheLadderShape guards the generated artifact
+// id expression: retries: 0 collapses to the bare output read (the frozen
+// no-retry boundary), and retries 1..3 emit exactly base + N shim clauses in
+// ladder order with the empty fallback, matching the consumer contract pinned
+// by TestGeneratedBuildRetryRoundTrip. The 0..3 bound is the parser's
+// contract (internal/config), not this helper's: the helper is not a validation
+// API, and no manifest can reach it with anything else.
+func TestEffectiveArtifactIDExpr_PinsTheLadderShape(t *testing.T) {
+	clause := func(id string) string {
+		return fmt.Sprintf("(needs.%s.result == 'success' && needs.%s.outputs.artifact_id)", id, id)
+	}
+
+	assert.Equal(t,
+		"${{ needs.build-app.outputs.artifact_id }}",
+		effectiveArtifactIDExpr("build-app", 0),
+		"retries: 0 must collapse to the bare output read")
+	assert.NotContains(t, effectiveArtifactIDExpr("build-app", 0), "|| ''",
+		"the no-retry form must not carry the empty fallback")
+
+	for retries := 1; retries <= 3; retries++ {
+		clauses := []string{clause("build-app")}
+		for attempt := 1; attempt <= retries; attempt++ {
+			clauses = append(clauses, clause(fmt.Sprintf("build-app-retry-%d", attempt)))
+		}
+		want := "${{ " + strings.Join(clauses, " || ") + " || '' }}"
+		got := effectiveArtifactIDExpr("build-app", retries)
+		assert.Equal(t, want, got, "retries=%d must emit base + %d shim clauses in ladder order", retries, retries)
+		assert.NotContains(t, got, fmt.Sprintf("build-app-retry-%d", retries+1),
+			"retries=%d must emit exactly %d shims", retries, retries)
+	}
 }
