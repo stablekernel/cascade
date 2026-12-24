@@ -29,7 +29,6 @@ const (
 	ModeCascade PromotionMode = "cascade"
 )
 
-// EnvPromotion describes what should happen for a single environment
 // DeployOnlyProtocolV1 names the deploy-only handshake's wire protocol. A
 // promotion result carries it (and the matching Pairs envelope) only when the
 // preflight ran the deploy-only handshake — release_build.disabled preflights
@@ -60,6 +59,7 @@ type DeployPairPlan struct {
 	PriorVersion string `json:"prior_version,omitempty"`
 }
 
+// EnvPromotion describes what should happen for a single environment
 type EnvPromotion struct {
 	Environment string `json:"environment"`
 	SourceEnv   string `json:"source_env"`

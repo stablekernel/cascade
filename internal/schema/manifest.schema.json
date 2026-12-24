@@ -94,10 +94,19 @@
           "pattern": "^[0-9a-f]{40}$",
           "description": "40-character lowercase-hex commit SHA that cli_version resolves to. When set and pin_mode is sha, generated setup-cli self-action refs are pinned to this commit with cli_version carried as a trailing comment. Written by the version-bump automation, which peels the annotated cli_version tag to its commit."
         },
+        "cli_source": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$",
+          "description": "owner/repo slug of the cascade distribution the generated workflows install the CLI from: the setup-cli action reference in action mode, and the release downloads plus cosign certificate identity in binary mode. Defaults to stablekernel/cascade. Set it on a fork that owns its supply chain so generated pipelines never run upstream binaries. Global-only: components cannot override it. The fork must carry the pinned cli_version ref and a source-aware setup-cli action, or the generated confirmation step fails closed."
+        },
         "tag_grammar": { "$ref": "#/definitions/tagGrammarConfig" },
         "allow_breaking_changes": {
           "type": "boolean",
           "description": "Disable the breaking-change promote gate for this repository. Default false keeps the gate enabled, so a feat!: or BREAKING CHANGE: commit blocks the pre-release to release and release to prod crossings. Set true to let those crossings proceed without the per-run override."
+        },
+        "checks_only": {
+          "type": "boolean",
+          "description": "Checks-only adoption mode. When true, plan, generate-workflow and verify agree on a reduced read-only file set: the enabled check lanes (validate_check, merge_queue, pr_preview, drift_check) and nothing else. No orchestrate, promote, release, hotfix, rollback, reconcile, state write or manage-release action is installed, so a repo can adopt cascade for review before installing any writer. Requires at least one enabled check lane and rejects write-capable companions (drift_check.comment, pr_preview.comment, reconcile.enabled) and a custom manifest_key. Top-level only: never settable per component. Default false keeps the full generation byte-identical."
         },
         "release_token": {
           "type": "string",

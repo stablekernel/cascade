@@ -35,6 +35,13 @@ type OwnRepoOptions struct {
 	ManifestKey    string
 	ActionPinsPath string
 	ChangedFiles   []string
+
+	// CLIInstall is the explicit CLI install mode ("action" or "binary") the
+	// regenerate must produce, threaded from the generated own-repo
+	// companion's --cli-install flag (empty selects the default action
+	// mode). It is never inferred from generated output; see
+	// Options.CLIInstall for why.
+	CLIInstall string
 }
 
 // RunOwnRepo adopts a governed pin bump observed in opts.ChangedFiles into
@@ -43,6 +50,9 @@ type OwnRepoOptions struct {
 // regenerates every workflow cascade's own manifest produces so it agrees
 // again. It reports whether anything actually changed.
 func RunOwnRepo(opts OwnRepoOptions) (bool, error) {
+	if err := validateCLIInstallMode(opts.CLIInstall); err != nil {
+		return false, err
+	}
 	manifestPath := resolveManifestPath(opts.Root, opts.ManifestPath)
 	manifestKey := opts.ManifestKey
 	if manifestKey == "" {
@@ -98,7 +108,7 @@ func RunOwnRepo(opts OwnRepoOptions) (bool, error) {
 		return false, err
 	}
 
-	if err := regenerate(manifestPath, manifestKey, opts.ActionPinsPath); err != nil {
+	if err := regenerate(manifestPath, manifestKey, opts.ActionPinsPath, true, opts.CLIInstall); err != nil {
 		return false, err
 	}
 

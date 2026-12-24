@@ -3,6 +3,7 @@ package verify
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,6 +280,63 @@ func TestRun_OwnRepoMarkedFile_NeverOrphan(t *testing.T) {
 	err := Run(opts(dir), &out, &errOut)
 	require.NoError(t, err, "own-repo marked file must not be reported as drift")
 	require.NotContains(t, errOut.String(), "pin-reconcile.yaml")
+}
+
+// TestRun_OwnRepoCompanion_Drift_CountedOnce locks the single source of the
+// own-repo companion drift check: verify --own-repo plans the committed
+// pin-reconcile.yaml through generate.Plan (which renders it itself), so the
+// companion is compared exactly once. This is the regression guard for the
+// removed second comparison in verify.Run, which double-counted a drifted
+// companion (two identical entries, and a clean plan reported 5 files on a
+// 4-file tree).
+func TestRun_OwnRepoCompanion_Drift_CountedOnce(t *testing.T) {
+	t.Parallel()
+	dir := newRepo(t)
+	// An own-repo verify run plans (and drift-checks) the own-repo rendered
+	// tree, so the fixture must materialize THAT plan, companion included.
+	po := planOpts(dir)
+	po.OwnRepo = true
+	planned, err := generate.Plan(po)
+	require.NoError(t, err)
+	var want string
+	for _, p := range planned {
+		path := p.Path
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(p.Content), 0o644))
+		if p.Path == generate.OwnRepoCompanionPath {
+			want = p.Content
+		}
+	}
+	require.NotEmpty(t, want, "an own-repo plan must include the self-heal companion")
+	companion := filepath.Join(dir, generate.OwnRepoCompanionPath)
+
+	o := opts(dir)
+	o.OwnRepo = true
+
+	t.Run("committed companion agreeing with the plan is clean", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		require.NoError(t, Run(o, &out, &errOut))
+		require.Contains(t, out.String(), "no drift")
+		// The planned companion counts toward the total exactly once: the
+		// removed second comparison reported one file more than planned.
+		require.Contains(t, out.String(), fmt.Sprintf("verify: %d files, no drift", len(planned)))
+	})
+
+	t.Run("drifted companion is reported exactly once", func(t *testing.T) {
+		original, err := os.ReadFile(companion)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(companion, append(original, '\n', '#', ' ', 'x'), 0o644))
+
+		var out, errOut bytes.Buffer
+		err = Run(o, &out, &errOut)
+		require.ErrorIs(t, err, ErrDrift)
+		report := errOut.String()
+		require.Equal(t, 1, strings.Count(report, "pin-reconcile.yaml"),
+			"the own companion must be compared once, not once per checker")
+	})
 }
 
 func TestRun_PlainMarkedFile_StillOrphan_RegressionGuard(t *testing.T) {

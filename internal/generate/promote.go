@@ -1111,6 +1111,7 @@ func (g *PromoteGenerator) writePreflightJob(sb *strings.Builder) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 	})
@@ -1175,6 +1176,7 @@ func (g *PromoteGenerator) writePromoteJob(sb *strings.Builder) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 	})
@@ -3234,6 +3236,7 @@ func (g *PromoteGenerator) writeFinalizeJobBody(sb *strings.Builder, needs []str
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 	})

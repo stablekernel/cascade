@@ -510,6 +510,22 @@ var emittedFieldRegistry = map[string]registryEntry{
 	}},
 	"cli_version":     {shape: shapeCLIVersion, set: func(c *config.TrunkConfig, v string) { c.CLIVersion = v }},
 	"cli_version_sha": {shape: shapeCommitSHA, set: func(c *config.TrunkConfig, v string) { c.CLIVersionSHA = v }},
+	"cli_source": {shape: shapeRepoSlug, set: func(c *config.TrunkConfig, v string) {
+		c.CLISource = v
+		// A nondefault source in action mode pins the reviewed action bytes
+		// (validateCLISourcePinning): the sweep's good value must carry the
+		// companions or Plan would reject the manifest before actionlint ever
+		// saw the emitted output. The default source leaves them unset — the
+		// default mode has no pin contract to satisfy.
+		if v != "" && v != config.DefaultCLISource {
+			c.CLIVersion = "v1.2.3"
+			c.PinMode = "sha"
+			// A distinct synthetic commit SHA: the sweep only needs a well-formed
+			// pin (validateCLISourcePinning), and conflating it with the action
+			// directory's tree id would misrepresent what each object is.
+			c.CLIVersionSHA = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+		}
+	}},
 
 	"components[key]": {shape: shapeJobIDName, good: "api", set: func(c *config.TrunkConfig, v string) {
 		c.Components = map[string]config.ComponentConfig{v: {

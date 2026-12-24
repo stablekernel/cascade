@@ -1,0 +1,58 @@
+name: "Custom CLI Source Distribution"
+description: |
+  Verifies that cli_source points every CLI install reference at the
+  configured distribution: the setup action reference in action mode, the
+  source input that tells the action which repository its releases come from,
+  and the fail-closed confirmation step that aborts when the executing
+  setup-cli action cannot prove it installed from that source (a fork
+  revision without source awareness would otherwise silently install the
+  upstream CLI).
+
+  Generator-output verification only: no callback runs, nothing is
+  downloaded, and the confirmation step's failure path is exercised by the
+  unit tests on the emitter, not by invoking GitHub here.
+
+config:
+  trunk_branch: main
+  environments: [staging, prod]
+  cli_source: acme/cascade
+  cli_version: v1.2.3
+  pin_mode: sha
+  cli_version_sha: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4
+  builds:
+    - name: app
+      workflow: build-app.yaml
+      triggers: ["src/**"]
+  deploys:
+    - name: app
+      workflow: deploy-app.yaml
+      triggers: ["src/**"]
+
+steps:
+  - name: "Initial commit; assert every CLI install targets the custom source"
+    action: commit
+    commit:
+      message: "feat: add app"
+      files:
+        src/app.go: |
+          package main
+          func main() {}
+    expect:
+      workflow_files:
+        - path: ".github/workflows/orchestrate.yaml"
+          contains:
+            # The setup action is referenced from the configured distribution.
+            - "uses: acme/cascade/.github/actions/setup-cli@"
+            # The source input binds the action's release downloads and cosign
+            # identity to that distribution.
+            - "          source: acme/cascade"
+            # The confirmation step fails closed on a source-unaware action.
+            - "name: Confirm CLI source"
+            - "EXPECTED_SOURCE: acme/cascade"
+            # The tree-identity preflight precedes the setup action: a pinned
+            # ref that resolves to a legacy composite is refused before it runs.
+            - "name: Verify setup-cli action identity"
+            - "EXPECTED_TREE_ID: "
+          not_contains:
+            # No reference may silently fall back to the upstream distribution.
+            - "uses: stablekernel/cascade/.github/actions/setup-cli@"

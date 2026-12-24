@@ -42,9 +42,10 @@ func (g *ValidateCheckGenerator) getCLIRef() string {
 }
 
 // getManifestFilePath returns the repo-relative manifest path for use in the
-// generated workflow, matching the release generator's resolution.
+// generated workflow, matching the release generator's resolution. The
+// checks-only render (#732) re-roots the embedded path at the manifest root.
 func (g *ValidateCheckGenerator) getManifestFilePath() string {
-	return relativeManifestPath(g.config, g.baseDir)
+	return g.manifestPathForEmbed(g.config, g.baseDir)
 }
 
 // Generate renders the manifest-validation PR-check workflow.
@@ -102,6 +103,7 @@ func (g *ValidateCheckGenerator) writeJob(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 	})
 
@@ -117,7 +119,7 @@ func (g *ValidateCheckGenerator) writeJob(sb *strings.Builder) {
 	sb.WriteString("        env:\n")
 	sb.WriteString("          GH_TOKEN: ${{ github.token }}\n")
 	sb.WriteString("        run: |\n")
-	fmt.Fprintf(sb, "          MANIFEST_FILE=\"%s\"\n", g.getManifestFilePath())
+	fmt.Fprintf(sb, "          MANIFEST_FILE=%s\n", g.manifestFileAssignment(g.config, g.baseDir))
 	sb.WriteString("          if [[ ! -f \"$MANIFEST_FILE\" ]]; then\n")
 	sb.WriteString("            echo \"::error::$MANIFEST_FILE not found\"\n")
 	sb.WriteString("            exit 1\n")

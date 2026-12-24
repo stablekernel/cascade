@@ -137,6 +137,14 @@ type TrunkConfig struct {
 	// map). Empty = no-environment setup (library/CLI projects).
 	Environments []EnvironmentEntry `yaml:"environments,omitempty" json:"environments,omitempty"`
 	CLIVersion   string             `yaml:"cli_version,omitempty" json:"cli_version,omitempty"` // cascade CLI version (e.g., v1.0.0)
+	// CLISource is the owner/repo slug of the cascade distribution the generated
+	// workflows install the CLI from: the setup-cli composite action reference in
+	// action mode, and every release download plus the cosign certificate identity
+	// in binary mode. Empty or the default keeps every generated file byte-identical to
+	// the upstream behavior. A fork that owns its supply chain sets its own slug so
+	// generated pipelines never run upstream binaries. Global-only: components
+	// cannot override it, because one repository installs exactly one CLI.
+	CLISource string `yaml:"cli_source,omitempty" json:"cli_source,omitempty"`
 	// CLIVersionSHA is the 40-hex commit SHA that cli_version resolves to. When
 	// set and pin_mode is sha, generated setup-cli self-action refs are pinned to
 	// this commit with cli_version carried as a trailing comment; otherwise the
@@ -194,7 +202,16 @@ type TrunkConfig struct {
 	Deployments *DeploymentsConfig `yaml:"deployments,omitempty" json:"deployments,omitempty"`
 	PinMode     string             `yaml:"pin_mode,omitempty" json:"pin_mode,omitempty"` // tag | sha (default tag)
 	ActionPins  map[string]string  `yaml:"action_pins,omitempty" json:"action_pins,omitempty"`
-	Telemetry   *TelemetryConfig   `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
+	// ChecksOnly is the opt-in checks-only adoption mode (#732). When true, plan,
+	// generate-workflow and verify all agree on a reduced, read-only file set: the
+	// enabled check lanes (validate_check, merge_queue, pr_preview, drift_check)
+	// and nothing else. No orchestrate, promote/release, external-update, hotfix,
+	// rollback, reconcile, state write, or manage-release action is planned,
+	// generated, or required by verify, so a repo can adopt cascade for review
+	// before installing any writer. Absent or false keeps the full default set
+	// byte-identical. Global-only: never settable per component.
+	ChecksOnly bool             `yaml:"checks_only,omitempty" json:"checks_only,omitempty"`
+	Telemetry  *TelemetryConfig `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
 	// Components reserves the shape for independently versioned components sharing
 	// one manifest (#176). v1 contract: parse + structural validation only; no
 	// generator, state, or runtime behavior is attached. Absent by default.
@@ -377,6 +394,22 @@ func (c *TrunkConfig) ValidateSchemaVersion() (warnings []string, fatalErr error
 // and keep the doc examples in sync (TestDefaultCLIVersion_MatchesDocsExamples).
 const DefaultCLIVersion = "v0.16.2"
 
+// DefaultCLISource is the cascade distribution the generated workflows install
+// the CLI from when cli_source is unset: the upstream repository. Its releases
+// carry the signed archives the setup action and binary mode verify.
+const DefaultCLISource = "stablekernel/cascade"
+
+// GetCLISource returns the configured CLI distribution source, defaulting to
+// the upstream repository when unset. The value is a validated owner/repo slug
+// (validateEmittedScalars), spliced into the setup action reference, the binary
+// install's release downloads and the cosign certificate identity.
+func (c *TrunkConfig) GetCLISource() string {
+	if c.CLISource == "" {
+		return DefaultCLISource
+	}
+	return c.CLISource
+}
+
 // GetCLIVersion returns the configured CLI version, resolving mutable refs to the
 // immutable pinned default for supply-chain integrity.
 // Supported values:
@@ -390,6 +423,17 @@ func (c *TrunkConfig) GetCLIVersion() string {
 	default:
 		return c.CLIVersion
 	}
+}
+
+// CLIVersionUnpinned reports whether cli_version is unset or the mutable
+// "latest", both of which resolve to the built-in DefaultCLIVersion. Install
+// modes that postdate that pin (checks-only, release-disabled promotion)
+// require an explicit version; the contracts that enforce it are
+// conscious-pinning guards, not compatibility tests, so they never compare
+// against DefaultCLIVersion — a bump would then reject a compatible explicit
+// pin while accepting the previous default pinned verbatim.
+func (c *TrunkConfig) CLIVersionUnpinned() bool {
+	return c.CLIVersion == "" || c.CLIVersion == "latest"
 }
 
 // GetTagPrefix returns the configured tag prefix, or "v" when none is set. The

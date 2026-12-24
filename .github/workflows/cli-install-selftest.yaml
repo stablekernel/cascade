@@ -113,6 +113,8 @@ jobs:
             exit 1
           fi
           # Bullet 1 - mandatory sha256 gate and pinned cosign identity present.
+          # The default source keeps the historical hardcoded identity: the
+          # generated step embeds the historical installer bytes verbatim.
           grep -Fq 'sha256sum -c archive.sha256' "$gen" \
             || { echo "::error::mandatory sha256 gate missing from generated step"; exit 1; }
           grep -Fq "certificate-identity-regexp='^https://github.com/stablekernel/cascade/'" "$gen" \
@@ -121,8 +123,96 @@ jobs:
             || { echo "::error::cosign oidc issuer missing from generated step"; exit 1; }
           echo "binary-mode generation assertions passed"
 
-      - name: Actionlint the generated workflow
-        run: go run "$ACTIONLINT" -no-color "$RUNNER_TEMP/gen/orchestrate.yaml"
+      - name: Generate custom-source workflow (generation-only)
+        # A nondefault cli_source must re-address every install reference to
+        # the configured distribution: the binary step's env override and the
+        # escaped cosign identity at generation time; the source input, step id
+        # and fail-closed confirmation in action mode. Nothing here executes an
+        # install: acme/cascade does not exist, so a real install would fail.
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/custom-source/.github"
+          mkdir -p "$work"
+          {
+            printf 'ci:\n'
+            printf '  config:\n'
+            printf '    trunk_branch: main\n'
+            printf '    cli_source: acme/cascade\n'
+            # A custom cli_source in action mode pins the reviewed action bytes
+            # (validateCLISourcePinning): the fixture carries the companions
+            # generate requires before it emits anything.
+            printf '    cli_version: v1.2.3\n'
+            printf '    pin_mode: sha\n'
+            printf '    cli_version_sha: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4\n'
+          } > "$work/manifest.yaml"
+          "$RUNNER_TEMP/cascade" generate-workflow \
+            --config "$work/manifest.yaml" \
+            --cli-install=binary \
+            --orchestrate-only \
+            --output "$RUNNER_TEMP/custom-binary.yaml" \
+            --force
+          "$RUNNER_TEMP/cascade" generate-workflow \
+            --config "$work/manifest.yaml" \
+            --orchestrate-only \
+            --output "$RUNNER_TEMP/custom-action.yaml" \
+            --force
+
+      - name: Assert custom-source generation
+        run: |
+          # shellcheck disable=SC2016
+          # The grep -F patterns below must match the literal ${...} text the
+          # generator emits, so single quotes are deliberate, not an expansion bug.
+          set -euo pipefail
+          binary="$RUNNER_TEMP/custom-binary.yaml"
+          action="$RUNNER_TEMP/custom-action.yaml"
+          # Binary mode: the source override reaches the install environment,
+          # and the embedded installer is the strict custom one — host and slug
+          # escaped in the identity, signature mandatory, no sha256-only
+          # fallback.
+          grep -Fq 'CASCADE_CLI_SOURCE: acme/cascade' "$binary" \
+            || { echo "::error::custom source missing from the binary-mode install env"; exit 1; }
+          grep -Fq "cat > \"\$CASCADE_WORK/install-custom.sh\"" "$binary" \
+            || { echo "::error::custom binary mode must embed the strict custom installer"; exit 1; }
+          # The escaped host and slug must both be present: the fixed-string
+          # pieces carry no shell expansion and together pin the escaped
+          # identity form the generator emits.
+          grep -Fq 'SOURCE_IDENTITY="^https://github\\.com/' "$binary" \
+            || { echo "::error::custom binary identity must escape the host"; exit 1; }
+          grep -Fq '//./\\.}' "$binary" \
+            || { echo "::error::custom binary identity must escape the slug"; exit 1; }
+          grep -Fq 'cannot fall back to sha256-only' "$binary" \
+            || { echo "::error::custom binary mode must refuse the sha256-only fallback"; exit 1; }
+          if grep -Fq 'proceeding on sha256 verification only' "$binary"; then
+            echo "::error::custom binary mode must not carry the default fallback warning"
+            exit 1
+          fi
+          # Action mode: the tree-identity preflight precedes the setup action,
+          # the source input is bound, and the fail-closed confirmation follows.
+          grep -Fq 'uses: acme/cascade/.github/actions/setup-cli@' "$action" \
+            || { echo "::error::custom action reference missing"; exit 1; }
+          preflight_line=$(grep -n 'name: Verify setup-cli action identity' "$action" | head -1 | cut -d: -f1)
+          preflight_count=$(grep -c 'name: Verify setup-cli action identity' "$action")
+          uses_line=$(grep -n 'uses: acme/cascade/.github/actions/setup-cli@' "$action" | head -1 | cut -d: -f1)
+          uses_count=$(grep -c 'uses: acme/cascade/.github/actions/setup-cli@' "$action")
+          [ "$preflight_count" -ge 1 ] && [ "$uses_count" -ge 1 ] \
+            || { echo "::error::custom action preflight or reference missing"; exit 1; }
+          # Both line lookups are forced single-valued before the integer
+          # comparison: a multiline variable would make [ -lt ] error out
+          # instead of asserting the ordering.
+          [ "$preflight_line" -lt "$uses_line" ] \
+            || { echo "::error::the tree-identity preflight must precede the setup action"; exit 1; }
+          grep -Fq '          source: acme/cascade' "$action" \
+            || { echo "::error::source input missing from the setup step"; exit 1; }
+          grep -Fq 'name: Confirm CLI source' "$action" \
+            || { echo "::error::source confirmation step missing"; exit 1; }
+          grep -Fq 'EXPECTED_SOURCE: acme/cascade' "$action" \
+            || { echo "::error::confirmation source mismatch guard missing"; exit 1; }
+          # No reference may silently fall back to the upstream distribution.
+          if grep -q 'uses: stablekernel/cascade/.github/actions/setup-cli@' "$action"; then
+            echo "::error::custom source fell back to the upstream action reference"
+            exit 1
+          fi
+          echo "custom-source generation assertions passed"
 
       - name: Ensure yq
         run: |
@@ -131,6 +221,150 @@ jobs:
             go install github.com/mikefarah/yq/v4@v4.44.3
             echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           fi
+
+      - name: Verify the custom identity comes from the configured source
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        # Hermetic execution control: extract the installer the emitted step
+        # wrote (the heredoc body inside the Setup CLI run body) and execute
+        # THAT bytes-exact script against local stubs — a gh serving a fixture
+        # release and a cosign recording its arguments at the COSIGN_BIN seam
+        # the preamble exports — so the identity the installer verifies is
+        # provably derived from CASCADE_CLI_SOURCE: a mismatched or forged
+        # source cannot pass. The fixture archive matches the tested platform
+        # (matrix.platform), so every leg exercises its own shape. The
+        # preamble's pinned-cosign install itself is exercised end to end by
+        # the real release install below. Nothing here touches the network:
+        # acme/cascade does not exist, and both stubs are local.
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/identity-fixture"
+          # The installer writes the verified binary into CASCADE_INSTALL_DIR;
+          # `install` does not create parent directories, so the destination
+          # must exist before the extracted installer runs. This mirrors the
+          # caller's mkdir in the real preamble flow (the run body creates the
+          # install dir before invoking the installer). The negative control
+          # destinations exist too, so a refused source fails on the refusal
+          # and never on a missing directory.
+          mkdir -p "$work/release" "$work/bin" "$work/install" "$work/install-unset" "$work/install-upstream"
+          OS="${PLATFORM%%/*}"
+          ARCH="${PLATFORM##*/}"
+          # The fixture archive must match the real release layout AND the
+          # tested platform: the installer extracts a `cascade` binary from
+          # the glob its caller computed for THIS platform, so a mismatched
+          # archive would exercise the failure path instead of the install
+          # path.
+          archive="cascade_9.9.9_${OS}_${ARCH}.tar.gz"
+          printf '#!/bin/sh\necho cascade version v9.9.9\n' > "$work/cascade"
+          tar -czf "$work/release/$archive" -C "$work" cascade
+          sum=$(shasum -a 256 "$work/release/$archive" | cut -d' ' -f1)
+          printf '%s  %s\n' "$sum" "$archive" > "$work/release/checksums.txt"
+          printf '{}' > "$work/release/checksums.txt.bundle"
+          cat > "$work/bin/gh" <<'GH_STUB_EOF'
+          #!/usr/bin/env bash
+          set -eu
+          pattern=""; dest="."
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              -p) pattern="$2"; shift 2 ;;
+              -D) dest="$2"; shift 2 ;;
+              *) shift ;;
+            esac
+          done
+          found=0
+          for f in "$GH_STUB_RELEASE_DIR"/$pattern; do
+            [ -e "$f" ] || continue
+            cp "$f" "$dest/"; found=1
+          done
+          [ "$found" -eq 1 ] || { echo "release asset not found: $pattern" >&2; exit 1; }
+          # Record the served pattern when a log path is configured; unset is
+          # not an error (some controls only exercise the download outcome).
+          if [ -n "${GH_STUB_LOG:-}" ]; then
+            printf '%s\n' "$pattern" >> "$GH_STUB_LOG"
+          fi
+          GH_STUB_EOF
+          chmod +x "$work/bin/gh"
+          cat > "$work/bin/cosign" <<'COSIGN_STUB_EOF'
+          #!/usr/bin/env bash
+          case "$*" in *--help*) echo "verify-blob usage"; exit 0 ;; esac
+          printf '%s\n' "$*" >> "$COSIGN_STUB_LOG"
+          exit 0
+          COSIGN_STUB_EOF
+          chmod +x "$work/bin/cosign"
+          cosign_log="$RUNNER_TEMP/cosign.log"
+          yq -r '.jobs.setup.steps[] | select(.name == "Setup CLI") | .run' "$RUNNER_TEMP/custom-binary.yaml" > "$work/run-body.sh"
+          [ -s "$work/run-body.sh" ] || { echo "::error::could not extract the custom Setup CLI run body"; exit 1; }
+          # The emitted run body carries the installer as a quoted heredoc;
+          # extract exactly those bytes so the control runs the script the
+          # generator wrote, not a retyped copy. The preamble above it installs
+          # the pinned verifier and exports COSIGN_BIN; this control binds the
+          # recording stub at that same seam.
+          awk '/<<.CASCADE_INSTALL_SH_EOF./{f=1;next} /^CASCADE_INSTALL_SH_EOF$/{f=0} f' "$work/run-body.sh" > "$work/install-custom.sh"
+          [ -s "$work/install-custom.sh" ] || { echo "::error::could not extract the emitted custom installer from the run body"; exit 1; }
+          grep -Fq 'COSIGN_BIN' "$work/install-custom.sh" \
+            || { echo "::error::the emitted installer does not verify through the COSIGN_BIN seam"; exit 1; }
+          set +e
+          PATH="$work/bin:$PATH" GH_STUB_RELEASE_DIR="$work/release" COSIGN_STUB_LOG="$cosign_log" COSIGN_BIN="$work/bin/cosign" \
+            CASCADE_CLI_SOURCE=acme/cascade TAG=v9.9.9 ARCHIVE_PATTERN="cascade_*_${OS}_${ARCH}.tar.gz" CASCADE_INSTALL_DIR="$work/install" \
+            bash "$work/install-custom.sh" > "$work/install.log" 2>&1
+          status=$?
+          set -e
+          [ "$status" -eq 0 ] || { echo "::error::hermetic custom install failed (exit $status)"; cat "$work/install.log"; exit 1; }
+          # The installer's double-quoted SOURCE_IDENTITY collapses \\\\ to a
+          # single backslash, so the logged identity carries one; the fixed-
+          # string pattern must match those bytes exactly.
+          grep -Fq -- '--certificate-identity-regexp=^https://github\.com/acme/cascade/' "$cosign_log" \
+            || { echo "::error::the verified identity must be anchored on the configured source"; cat "$cosign_log"; exit 1; }
+          # A wrong (malformed) source must fail the install: the strict
+          # installer's gates and the release downloads both key on the source.
+          # Slug SHAPE is validated at generation time (validate_shapes rejects a
+          # malformed slug before anything is written), so the installer's own
+          # refusals are: an unset source (the caller's guard) and the
+          # upstream default (the strict installer refuses it — an unconfigured
+          # or default source must never run the custom install path). Both
+          # negatives run on otherwise-valid prerequisites — the destination
+          # directories exist, the release carries the signature bundle, the
+          # recording stubs are in place — so the ONLY thing that can fail
+          # them is the source guard itself, and the per-leg gh log (the stub
+          # records every served pattern) proves a refusal precedes any
+          # download.
+          unset_gh_log="$work/gh-unset.log"
+          upstream_gh_log="$work/gh-upstream.log"
+          : > "$unset_gh_log"
+          : > "$upstream_gh_log"
+          set +e
+          env -u CASCADE_CLI_SOURCE \
+            PATH="$work/bin:$PATH" GH_STUB_RELEASE_DIR="$work/release" COSIGN_STUB_LOG="$cosign_log" COSIGN_BIN="$work/bin/cosign" \
+            GH_STUB_LOG="$unset_gh_log" \
+            TAG=v9.9.9 ARCHIVE_PATTERN="cascade_*_${OS}_${ARCH}.tar.gz" CASCADE_INSTALL_DIR="$work/install-unset" \
+            bash "$work/install-custom.sh" > "$work/install-unset.log" 2>&1
+          unset_status=$?
+          PATH="$work/bin:$PATH" GH_STUB_RELEASE_DIR="$work/release" COSIGN_STUB_LOG="$cosign_log" COSIGN_BIN="$work/bin/cosign" \
+            GH_STUB_LOG="$upstream_gh_log" \
+            CASCADE_CLI_SOURCE=stablekernel/cascade TAG=v9.9.9 ARCHIVE_PATTERN="cascade_*_${OS}_${ARCH}.tar.gz" CASCADE_INSTALL_DIR="$work/install-upstream" \
+            bash "$work/install-custom.sh" > "$work/install-upstream.log" 2>&1
+          upstream_status=$?
+          set -e
+          [ "$unset_status" -ne 0 ] \
+            || { echo "::error::an unset cli_source must not install through the custom path"; cat "$work/install-unset.log"; exit 1; }
+          [ "$upstream_status" -ne 0 ] \
+            || { echo "::error::the upstream distribution must not install through the custom path"; cat "$work/install-upstream.log"; exit 1; }
+          # The failure must BE the source refusal, not some later accident:
+          # assert the refusal reason, and assert the gh log stayed empty (a
+          # refused source must not download anything).
+          grep -Fq 'CASCADE_CLI_SOURCE is required for the custom-source installer' "$work/install-unset.log" \
+            || { echo "::error::the unset-source failure is not the source guard"; cat "$work/install-unset.log"; exit 1; }
+          grep -Fq 'the custom-source installer refuses to install it' "$work/install-upstream.log" \
+            || { echo "::error::the upstream-source failure is not the source guard"; cat "$work/install-upstream.log"; exit 1; }
+          [ ! -s "$unset_gh_log" ] \
+            || { echo "::error::a refused unset source downloaded from the release"; cat "$unset_gh_log"; exit 1; }
+          [ ! -s "$upstream_gh_log" ] \
+            || { echo "::error::a refused upstream source downloaded from the release"; cat "$upstream_gh_log"; exit 1; }
+          echo "hermetic custom-source identity control passed"
+
+      - name: Actionlint the generated workflow
+        run: go run "$ACTIONLINT" -no-color "$RUNNER_TEMP/gen/orchestrate.yaml"
+
 
       - name: Install and verify the release via the emitted step
         env:

@@ -103,3 +103,69 @@ func TestRun_IdempotentSecondPass(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, afterFirst, afterSecond, "a no-op pass must not rewrite the manifest")
 }
+
+// TestRun_ExplicitModeSurvivesUnrelatedGeneratedWorkflow is the regression for
+// reading the install mode out of the tree: a legacy orchestrate variant whose
+// bytes carry an action-mode Setup CLI step used to flip a binary-mode
+// regenerate into action mode (an unrelated generated file is a target, never
+// a source). The mode now reaches the regenerate explicitly, so the sibling
+// file changes nothing.
+func TestRun_ExplicitModeSurvivesUnrelatedGeneratedWorkflow(t *testing.T) {
+	for _, mode := range []string{"binary", "action"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := writeReconcileTestRepo(t)
+
+			// A generated-looking legacy orchestrate variant whose Setup CLI
+			// step references the composite action: under a text scan this
+			// file would decide the mode for the whole tree.
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", "orchestrate-legacy.yaml"),
+				[]byte("name: Legacy\non: workflow_dispatch\njobs:\n  custom:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Setup CLI\n        uses: acme/cascade/.github/actions/setup-cli@a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4\n"), 0o644))
+
+			changed := "dependabot-bump.yaml"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, changed),
+				[]byte("      - uses: actions/checkout@"+testNewCheckoutSHA+" # v6.0.0\n"), 0o644))
+
+			ok, err := Run(Options{Root: dir, ChangedFiles: []string{changed}, CLIInstall: mode})
+			require.NoError(t, err)
+			require.True(t, ok)
+
+			orchestrate, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "orchestrate.yaml"))
+			require.NoError(t, err)
+			if mode == "binary" {
+				require.NotContains(t, string(orchestrate), "setup-cli@",
+					"an unrelated legacy workflow must not flip an explicitly binary regenerate to the composite action")
+			} else {
+				require.Contains(t, string(orchestrate), "setup-cli@",
+					"an explicitly action-mode regenerate must stay action-mode")
+			}
+		})
+	}
+}
+
+// TestRun_InvalidCLIModeFailsBeforeWrite proves the fail-before-write guard: an
+// unrecognized install mode is rejected before the manifest is adopted, so no
+// pin change and no generated file is ever written in a run that cannot
+// regenerate in the requested mode.
+func TestRun_InvalidCLIModeFailsBeforeWrite(t *testing.T) {
+	dir := writeReconcileTestRepo(t)
+
+	changed := "dependabot-bump.yaml"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, changed),
+		[]byte("      - uses: actions/checkout@"+testNewCheckoutSHA+" # v6.0.0\n"), 0o644))
+
+	manifestPath := filepath.Join(dir, ".github", "manifest.yaml")
+	beforeManifest, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+
+	ok, err := Run(Options{Root: dir, ChangedFiles: []string{changed}, CLIInstall: "latest"})
+	require.Error(t, err)
+	require.False(t, ok)
+	require.ErrorContains(t, err, "invalid cli install mode")
+
+	afterManifest, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	require.Equal(t, string(beforeManifest), string(afterManifest),
+		"an invalid install mode must fail before the manifest is adopted")
+	require.NotContains(t, string(afterManifest), testNewCheckoutSHA,
+		"no pin change may survive a rejected regenerate")
+}

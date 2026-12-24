@@ -55,6 +55,11 @@ type ReconcileGenerator struct {
 	config  *config.TrunkConfig
 	baseDir string
 	ownRepo bool
+	// ownRepoPairing renders the downstream companion INERT: the generating
+	// repo is cascade's own (--own-repo), where pin adoption belongs exclusively
+	// to the dedicated pin-reconcile.yaml companion. Mutually exclusive with
+	// ownRepo (which renders the own companion itself).
+	ownRepoPairing bool
 }
 
 // ReconcileOption customizes a ReconcileGenerator. Options are the additive,
@@ -72,6 +77,20 @@ func WithOwnRepo() ReconcileOption {
 	return func(g *ReconcileGenerator) { g.ownRepo = true }
 }
 
+// WithOwnRepoPairing marks the downstream companion as generated for cascade's
+// own repository (--own-repo) while leaving the file itself downstream: the
+// companion keeps its name and its workflow_run listener on the generated
+// "Cascade Reconcile Check" detector, but its write side is inert. On an
+// own-repo tree the plain companion's regenerate would run WITHOUT the
+// own-repo contract and silently rewrite cascade's self-hosted release
+// plumbing and managed pin manifest, so pin adoption is left exclusively to
+// the dedicated own companion (pin-reconcile.yaml). Regenerating without
+// --own-repo while that companion is still present is refused (#749); the
+// reverse switch requires retiring it explicitly first.
+func WithOwnRepoPairing() ReconcileOption {
+	return func(g *ReconcileGenerator) { g.ownRepoPairing = true }
+}
+
 // NewReconcileGenerator creates a new reconcile companion workflow generator.
 // Optional behavior is supplied through the variadic ReconcileOption tail.
 func NewReconcileGenerator(cfg *config.TrunkConfig, baseDir string, opts ...ReconcileOption) *ReconcileGenerator {
@@ -86,6 +105,42 @@ func NewReconcileGenerator(cfg *config.TrunkConfig, baseDir string, opts ...Reco
 func (g *ReconcileGenerator) Enabled() bool {
 	return g.config.Reconcile != nil && g.config.Reconcile.Enabled
 }
+
+// OwnRepoCompanionContent renders cascade's own self-heal companion
+// (.github/workflows/pin-reconcile.yaml) for the resolved configuration,
+// independent of the manifest's reconcile.enabled setting: the companion is
+// cascade's own release plumbing, maintained by the reconcile command and
+// planned by generate-workflow's own-repo mode, so its bytes must be checkable
+// even on a manifest that plans no downstream companion. A custom cli_source
+// renders the strict custom install; the default renders the historical bytes.
+// Callers use this to drift-check the committed companion against the
+// generator's current contract, and must thread the SAME options the on-disk
+// bytes were generated with: the CLI install mode matters here, because a
+// custom-source binary-mode own-repo tree must emit a companion whose
+// reconcile invocation carries --cli-install=binary explicitly, while a
+// default-source render keeps the historical argv in both install modes.
+// Optional ReconcileOptions tail through to the generator.
+func OwnRepoCompanionContent(cfg *config.TrunkConfig, baseDir string, opts ...ReconcileOption) string {
+	g := NewReconcileGenerator(cfg, baseDir, append([]ReconcileOption{WithOwnRepo()}, opts...)...)
+	return g.generateOwnRepoCompanion()
+}
+
+// WithCLIInstall sets the reconcile generator's CLI install mode from its flag
+// spelling ("action", "binary"; empty selects the default action mode). The
+// generate and verify commands validate --cli-install before planning, so an
+// unrecognized spelling here keeps the default action mode rather than failing
+// a second time.
+func WithCLIInstall(cliInstall string) ReconcileOption {
+	return func(g *ReconcileGenerator) {
+		if mode, err := parseCLIInstallMode(cliInstall); err == nil {
+			g.installMode = mode
+		}
+	}
+}
+
+// OwnRepoCompanionPath is the repository-relative path of cascade's own
+// self-heal companion workflow.
+const OwnRepoCompanionPath = ".github/workflows/pin-reconcile.yaml"
 
 // getCLIRef returns the Git ref for the cascade self-action. The default
 // (cli_version unset or "latest") resolves to an immutable release tag, so
@@ -151,6 +206,7 @@ func (g *ReconcileGenerator) writeCheckJob(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 	})
 	sb.WriteString("\n")
@@ -225,6 +281,11 @@ func (g *ReconcileGenerator) getStateTokenRef() string {
 // release binary, runs the real (idempotent) `cascade reconcile` command, and
 // pushes the adoption commit with the trigger-capable state token, guarded
 // against a stale or superseded PR head.
+//
+// With WithOwnRepoPairing, the same file is emitted INERT instead: identical
+// name and detector listener, read-only no-op write side. See
+// WithOwnRepoPairing for why an own-repo tree must never carry an active
+// downstream writer.
 func (g *ReconcileGenerator) GenerateCompanion() (string, error) {
 	if !g.Enabled() {
 		return "", fmt.Errorf("cannot generate reconcile companion workflow: reconcile is not enabled")
@@ -232,6 +293,9 @@ func (g *ReconcileGenerator) GenerateCompanion() (string, error) {
 
 	if g.ownRepo {
 		return g.generateOwnRepoCompanion(), nil
+	}
+	if g.ownRepoPairing {
+		return g.generateInertDownstreamCompanion(), nil
 	}
 
 	var sb strings.Builder
@@ -418,6 +482,7 @@ func (g *ReconcileGenerator) writeCompanionSetupCLIStep(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 		ifExpr:      "steps.resolve.outputs.relevant == 'true'",
 	})
@@ -429,6 +494,34 @@ func (g *ReconcileGenerator) writeCompanionSetupCLIStep(sb *strings.Builder) {
 // the write round-trips through the typed command, never a hand-rolled shell
 // or yq edit of the manifest.
 func (g *ReconcileGenerator) writeCompanionReconcileStep(sb *strings.Builder) {
+	// The install mode is carried explicitly, never re-derived from generated
+	// output: generated files are targets, never sources, and a mode scan over
+	// the tree would let an unrelated generated workflow (a legacy orchestrate
+	// variant) flip the install path behind an unrelated pin bump. The
+	// companion is emitted by the same generator run that produced the tree,
+	// so its install mode IS the tree's mode.
+	//
+	// The flag is custom-source only. A default-source DOWNSTREAM companion
+	// installs the pinned default release (with reconcile enabled and no
+	// explicit version that pin is the historical v0.16.2), whose reconcile
+	// command predates --cli-install and exits 1 on an unknown flag: emitting
+	// the flag there would break the reconcile mid-run. The default-source
+	// OWN companion installs the latest stable release instead, and keeps the
+	// historical argv for the inherited upstream contract below, not for a
+	// pinned-release limitation.
+	// The default-source emission therefore keeps the historical argv in BOTH
+	// install modes — the inherited upstream contract, under which a binary
+	// default tree regenerates as action mode on reconcile adoption. A custom
+	// source is different: its companion installs a distribution the fork
+	// owns, and adopting #679 means sequencing that release to a cascade
+	// version that accepts the flag (the same trusted-local-generator
+	// bootstrap the custom pin contract documents). A custom release that
+	// predates the flag fails the reconcile step loudly at flag parse, before
+	// anything is adopted — the refusal is the release-sequencing signal.
+	reconcile := "cascade reconcile"
+	if g.installMode == cliInstallModeBinary && g.config.GetCLISource() != config.DefaultCLISource {
+		reconcile += " --cli-install=binary"
+	}
 	sb.WriteString("      - name: Reconcile the governed pin change\n")
 	sb.WriteString("        if: steps.resolve.outputs.relevant == 'true'\n")
 	sb.WriteString("        env:\n")
@@ -440,7 +533,7 @@ func (g *ReconcileGenerator) writeCompanionReconcileStep(sb *strings.Builder) {
 	sb.WriteString("          while IFS= read -r f; do\n")
 	sb.WriteString("            [ -n \"$f\" ] && args+=(--changed-file \"$f\")\n")
 	sb.WriteString("          done < changed-files.txt\n")
-	fmt.Fprintf(sb, "          cascade reconcile %s \"${args[@]}\"\n", g.manifestFlags())
+	fmt.Fprintf(sb, "          %s %s \"${args[@]}\"\n", reconcile, g.manifestFlags())
 	sb.WriteString("\n")
 }
 

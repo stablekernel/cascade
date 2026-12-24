@@ -44,9 +44,16 @@ func (g *PRPreviewGenerator) getCLIRef() string {
 }
 
 // getManifestFilePath returns the repo-relative manifest path for use in the
-// generated workflow, matching the sibling generators' resolution.
+// generated workflow, matching the sibling generators' resolution. The
+// checks-only render (#732) re-roots the embedded path at the manifest root.
 func (g *PRPreviewGenerator) getManifestFilePath() string {
-	return relativeManifestPath(g.config, g.baseDir)
+	return g.manifestPathForEmbed(g.config, g.baseDir)
+}
+
+// getManifestFileArg is the shell-argument form of getManifestFilePath for
+// run: script embeds; YAML items and comments keep the plain spelling.
+func (g *PRPreviewGenerator) getManifestFileArg() string {
+	return g.manifestFileArg(g.config, g.baseDir)
 }
 
 // commentEnabled reports whether the preview should also post a PR comment.
@@ -122,6 +129,7 @@ func (g *PRPreviewGenerator) writeJob(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 	})
 	sb.WriteString("\n")
@@ -140,7 +148,7 @@ func (g *PRPreviewGenerator) writeJob(sb *strings.Builder) {
 func (g *PRPreviewGenerator) writeValidateStep(sb *strings.Builder) {
 	sb.WriteString("      - name: Validate manifest\n")
 	sb.WriteString("        run: |\n")
-	fmt.Fprintf(sb, "          cascade lint --config %s\n", g.getManifestFilePath())
+	fmt.Fprintf(sb, "          cascade lint --config %s\n", g.getManifestFileArg())
 	sb.WriteString("\n")
 }
 
@@ -156,7 +164,7 @@ func (g *PRPreviewGenerator) writeDetectStep(sb *strings.Builder) {
 	sb.WriteString("          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n")
 	sb.WriteString("        run: |\n")
 	sb.WriteString("          cascade detect-changes \\\n")
-	fmt.Fprintf(sb, "            --config %s \\\n", g.getManifestFilePath())
+	fmt.Fprintf(sb, "            --config %s \\\n", g.getManifestFileArg())
 	sb.WriteString("            --base-sha \"$BASE_SHA\" \\\n")
 	sb.WriteString("            --head-sha \"$HEAD_SHA\" \\\n")
 	sb.WriteString("            > cascade-changes.json\n")
@@ -184,7 +192,7 @@ func (g *PRPreviewGenerator) writeDeployDryRunStep(sb *strings.Builder) {
 	sb.WriteString("          # READ-ONLY: --dry-run is enforced and never sourced from an input,\n")
 	sb.WriteString("          # so no release is cut, no state is written, and no deploy is triggered.\n")
 	sb.WriteString("          cascade --dry-run orchestrate setup \\\n")
-	fmt.Fprintf(sb, "            --config %s \\\n", g.getManifestFilePath())
+	fmt.Fprintf(sb, "            --config %s \\\n", g.getManifestFileArg())
 	if len(g.config.Environments) > 0 {
 		// Target the first environment so version calculation resolves; the
 		// preview is read-only regardless of which environment it reports on.

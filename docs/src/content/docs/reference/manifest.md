@@ -204,8 +204,33 @@ These fields pin the cascade CLI and third-party actions the generated workflows
 |-------|--------|------|---------|-------------|
 | `cli_version` | emitted | string | latest | cascade CLI version the generated workflows install via setup-cli. Use `latest`, a prerelease channel, or a specific `vX.Y.Z`. |
 | `cli_version_sha` | emitted | string | - | 40-hex commit SHA that `cli_version` resolves to. Under `pin_mode: sha`, the generated setup-cli ref pins to this commit. |
+| `cli_source` | emitted | string | `stablekernel/cascade` | `owner/repo` distribution the generated workflows install the CLI from. See [cli_source](#cli_source). |
 | `pin_mode` | emitted | string | `tag` | Third-party action pin policy: `tag` emits `<action>@<major-tag>`; `sha` emits `<action>@<commit-sha>` with the version as a trailing comment. |
 | `action_pins` | emitted | map | - | Per-action ref overrides keyed by action path (for example `actions/checkout`), applied regardless of `pin_mode`. |
+
+### cli_source
+
+`cli_source` names the repository whose releases supply the cascade CLI: the `setup-cli` composite action reference in action mode, and the release downloads plus the cosign certificate identity in binary mode. Unset, every reference points at `stablekernel/cascade` and the generated output is byte-identical to the historical behavior.
+
+A fork that owns its supply chain sets its own slug:
+
+```yaml
+cli_source: acme/cascade
+cli_version: v0.16.2
+pin_mode: sha
+cli_version_sha: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4
+```
+
+The value must be a literal `owner/repo` slug; a URL, a ref, or an expression is rejected at validation. It is global: components cannot override it, because one repository installs exactly one CLI. A nondefault source rides with these requirements:
+
+- **Action mode requires a reviewed, immutable pin.** A custom cli_source referencing a composite action must set a concrete `cli_version` (never `latest` or `beta`), `pin_mode: sha`, and the matching 40-hex `cli_version_sha`. Generation refuses anything softer, because a movable ref could resolve to a setup-cli action that predates source awareness and silently install the upstream CLI. Until reviewed action bytes exist under the pinned commit, bootstrap the fork with a trusted local generator and `--cli-install=binary`; binary mode references no action, so the pin contract does not apply.
+- **The pinned action bytes are checked before they run.** Action mode emits a `Verify setup-cli action identity` step before the setup action: it reads the pinned commit's Git tree from the configured distribution and requires the `.github/actions/setup-cli` directory to carry exactly the reviewed composite's tree id. A legacy, altered or unreadable composite aborts the job before anything installs. The consumer's token needs read access to the distribution, which it already needs for the release downloads.
+- **Custom installs verify a signature, with no fallback.** A custom source's install (action mode, binary mode, and a fork's own reconcile companion) runs the strict custom installer: the signature bundle must be present, the pinned cosign verifier the preamble installs (handed over by absolute path as `COSIGN_BIN`) must be executable, and keyless verification with that exact file must succeed — an ambient PATH cosign is never trusted. The sha256-only fallback the default installer tolerates is a downgrade a custom install must never take, so a custom release without a verifiable signature aborts the install.
+- **The identity matches the literal repository.** The cosign certificate identity anchors both the host and the slug (dots escaped), so a lookalike repository name or host cannot verify against the release.
+- **A custom install bypasses PATH and cache trust.** The setup-cli action ignores any preinstalled cascade, restores nothing from cache, verifies the freshly installed executable by absolute path, and only then publishes the install directory on PATH. The generated confirmation step re-checks the resolved source before the job continues.
+- **Releases may be private.** A fork's release assets can live behind the fork's own access controls; the `token` input authenticates both the release downloads and the tree read.
+
+`reconcile` on a fork's own repository installs its latest stable release from the same source through the same strict installer (signature mandatory), threaded through own-repo mode so regeneration cannot silently switch the companion to the downstream variant. Fleet-repin's separate `cascade_repo` input and the module/docs identities of other products are unrelated to this field.
 
 ### cli_version values
 
@@ -635,7 +660,7 @@ ci:
 
 | Field | Status | Type | Default | Description |
 |-------|--------|------|---------|-------------|
-| `disabled` | emitted | bool | false | Disable cascade release management for this component: the generated promote workflow emits no release step (changelog, release objects, RC-tag stripping, release-build dispatch, publish callback), promotion advances the real environment ladder with the source version carried through unchanged, and no release record is written. A disabled manifest whose only declared environment is the literal `release` marker has no promotable environment left after the marker is excluded and is refused (`no promotable environments`) rather than planning an empty promotion. Deploys, state, rollback and every non-release surface are unaffected. The disabled promotion runs under the deploy-only handshake: the generated preflight and finalize pass `--require-deploy-only-v1`, and both commands refuse a disabled manifest that omits it — so an old generated workflow running a new binary is refused before any deploy or state write, and a regenerated workflow plus an old binary fails the preflight step on the unknown flag. Upgrade the `cli_version` pin and regenerate the workflows as one unit. |
+| `disabled` | emitted | bool | false | Disable cascade release management for this component: the generated promote workflow emits no release step (changelog, release objects, RC-tag stripping, release-build dispatch, publish callback), promotion advances the real environment ladder with the source version carried through unchanged, and no release record is written. A disabled manifest whose only declared environment is the literal `release` marker has no promotable environment left after the marker is excluded and is refused (`no promotable environments`) rather than planning an empty promotion. Deploys, state recording and rollback still run, but the disabled promotion refuses the shapes its per-hop graph cannot represent — each refusal names the fix: external deploy lanes (remove the `external.deploys` block or re-enable release management; external build callbacks are unaffected), a rollout strategy on a deploy (`fail_fast`/`max_parallel` — remove the `rollout` block or re-enable release management), an operator-wired `environment` or `sha` deploy input (remove the input or re-enable release management), `--force` (re-dispatch without it; the hops run behind barriers a failure blocks), and a first promotion into an environment with no recorded revision while rollback-on-failure is requested (dispatch with `rollback_on_failure: false`, or seed the environment's state with its current revision). A multi-environment manifest with any disabled component must also pin an explicit top-level `cli_version`: the disabled preflight passes `--require-deploy-only-v1`, which the built-in default pin predates, so an unset or `latest` value is refused at validation, before any file is written. An explicit older version is accepted — the pin is a conscious operator choice, not a compatibility check — and an incompatible one fails the preflight closed on the unknown flag. Upgrade order: bump `cli_version` and regenerate the workflows as one unit. The mixed pairs are refused before any deploy or state write — a regenerated workflow plus an old binary fails the preflight step on the unknown flag, and an old workflow plus a new binary is refused at the promote commands. The disabled promotion runs under the deploy-only handshake: the generated preflight and finalize pass `--require-deploy-only-v1`, and both commands refuse a disabled manifest that omits it. |
 | `tag` | emitted | string | - | `callback.output` reference for an external release tool. |
 | `workflow` | emitted | string | - | Release workflow dispatched against a release tag to build and attach binaries. |
 | `version_overrides` | reserved | object | - | Reserved pointer (`dir:`) to maintainer-committed version-intent override files. See [Versioning](/cascade/reference/versioning/). |
@@ -674,6 +699,75 @@ ci:
 
 Leave it unset (the default) to keep the gate on. A manifest that omits the field generates
 byte-identical workflows to before.
+
+## checks_only
+
+| Field | Status | Type | Default | Description |
+|-------|--------|------|---------|-------------|
+| `checks_only` | emitted | bool | false | Install only the enabled read-only check lanes; no orchestration, promotion, release management, state persistence, or write-capable companion. |
+
+`checks_only: true` is an adoption mode for repositories that want to review a manifest,
+preview decisions, and detect generated-file drift before installing any release or
+state-writing workflow. `plan`, `generate-workflow`, and `verify` all agree on the same
+reduced file set: only the enabled check lanes
+([`validate_check`](#validate_check), [`merge_queue`](#merge_queue),
+[`pr_preview`](#pr_preview), and [`drift_check`](#drift_check)) plus nothing else. No
+orchestrate, promote/release, external-update, hotfix, rollback, reconcile, state write,
+or `manage-release` action is planned, generated, or required by `verify`. Declared
+`builds` and `deploys` stay in the manifest but are inert: no workflow references them.
+
+```yaml
+ ci:
+   config:
+     trunk_branch: main
+     checks_only: true
+     # Replace with a cascade release you have verified includes checks_only
+     # support; the generated checks fail closed on an incompatible CLI.
+     cli_version: vX.Y.Z
+     drift_check:
+       enabled: true
+```
+
+The mode has its own contract, enforced by validation before anything is written:
+
+- At least one check lane must be enabled. A checks-only manifest with nothing selected
+  would install zero files.
+- An explicit `cli_version` is required: the generated checks run the pinned CLI, and the
+  checks-only install modes postdate the built-in default pin, so leaving `cli_version`
+  unset (or `latest`) resolves to a CLI that predates the mode. This is a conscious-pinning
+  guard, not a compatibility test: no version string proves support, so verify the pinned
+  release actually includes checks-only support. The generated files fail closed on an
+  incompatible CLI either way. Avoid a moving ref such as `beta`: it tracks a branch, not a
+  verified release.
+- The write-capable companions are refused: `drift_check.comment`, `pr_preview.comment`
+  (both hold `pull-requests: write`), and `reconcile.enabled` (a state writer).
+- A custom `manifest_key` is refused: the generated drift check runs `cascade verify`
+  against the default `ci` key, so a custom key would produce a check that reads the wrong
+  config.
+- The writer-side command flags are refused: `--own-repo`, `--commit`, `--push`,
+  `--orchestrate-only`, `--promote-only`, a custom `--action-folder`, and custom
+  `--output`/`--promote-output` paths all name surfaces the mode does not install.
+- `checks_only` is top-level only; setting it under a `components` entry is a configuration
+  error.
+- Generation roots the checks at the manifest root and refuses to overwrite a file that is
+  not cascade's: a destination that is a symlink, or an existing file without the generation
+  marker (a retained callback at a managed path), stops the run with an actionable error
+  even under `--force`. Rename or remove such files by hand.
+- `--validate-only` runs the compatibility checks and exits before rendering; it never
+  writes, with or without `--force`.
+
+`no-env` is a release topology, not checks-only: an empty `environments` list still plans
+the full writer set unless `checks_only: true` is set explicitly.
+
+Transitioning is deliberate in both directions. Entering checks-only strands the writer
+files a full installation left behind; leaving it strands disabled check workflows. In
+both directions `verify` reports every stranded cascade-marked workflow and every
+cascade-marked `.github/actions/*/action.{yaml,yml}` as an orphan, so a transition can
+never pass as falsely clean. Review and remove reported files by hand; cascade never
+deletes. In checks-only mode a hand-written file without the marker is never
+overwritten (`--force` does not bypass that refusal); a normal installation with
+`--force` still replaces files at managed paths, marker or not. Regenerate normally
+after flipping back.
 
 ## Per-environment settings
 
@@ -1001,7 +1095,7 @@ because they describe the repository or the single writer of shared state rather
 than one component: `schema_version`, `trunk_branch`, `cli_version`,
 `cli_version_sha`, `state_token`, `state_token_app`, `manifest_file`,
 `manifest_key`, `action_folder`, `git`, `drift_check`, `reconcile`, `pin_mode`,
-`action_pins`, `telemetry`, `merge_queue`, and `shared_paths`. Setting any of them
+`action_pins`, `checks_only`, `telemetry`, `merge_queue`, and `shared_paths`. Setting any of them
 under a component is a parse error, as is any unknown field.
 
 ### Shared paths

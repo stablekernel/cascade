@@ -25,14 +25,11 @@ import (
 const DefaultJobTimeoutMinutes = 30
 
 // SetupJobName and FinalizeJobName are the GitHub Actions check-run names of the
-// orchestrate workflow's two cascade-controlled steps jobs. GitHub records a
-// job's check-run context under its name:, so these constants are the exact
-// contexts a branch-protection rule can require with certainty. Both jobs are
-// unconditional (the setup job has no if:, and finalize uses always()), so they
-// always report on every run, which is what makes them safe to require. The
-// branch-protection emitter references these same constants, so a rename here
-// updates both the generated workflow and the emitted protection contexts in
-// lockstep and never lets them drift apart.
+// orchestrate workflow's two cascade-controlled jobs. GitHub records a job's
+// check-run context under its name:, so these constants are the exact context
+// names those jobs report under. They identify the emitted jobs only: naming a
+// context here requires nothing, and which contexts (if any) block a merge on a
+// branch is the repository owner's decision made in GitHub.
 const (
 	SetupJobName    = "Setup"
 	FinalizeJobName = "Finalize"
@@ -315,6 +312,50 @@ func relativeManifestPath(cfg *config.TrunkConfig, baseDir string) string {
 
 	// Fallback: return default relative path
 	return ".github/manifest.yaml"
+}
+
+// relativeManifestPathAtManifestRoot is relativeManifestPath for the
+// checks-only render (#732). The reduced file set is written at the manifest
+// root — the directory the verify this set feeds resolves the manifest from —
+// so a relative --config spelling that resolves outside the generating
+// working directory must be re-expressed relative to baseDir before it is
+// embedded. A relative path that already resolves inside baseDir is returned
+// as given; a path escaping baseDir is left as given so the generated verify
+// fails loudly instead of reading the wrong file; an absolute path and the
+// fallback follow relativeManifestPath.
+func relativeManifestPathAtManifestRoot(cfg *config.TrunkConfig, baseDir string) string {
+	manifestPath := cfg.GetManifestFile()
+	if !filepath.IsAbs(manifestPath) && baseDir != "" {
+		if abs, aerr := filepath.Abs(manifestPath); aerr == nil {
+			if rel, rerr := filepath.Rel(baseDir, abs); rerr == nil && !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(rel)
+			}
+		}
+	}
+	return relativeManifestPath(cfg, baseDir)
+}
+
+// shellSafeManifestArg renders the manifest path for the checks-only embed
+// (#732): script. The default spelling — and any path built from
+// shell-inert characters — is returned unchanged so existing output stays
+// byte-identical; a path the shell would otherwise split (a space or another
+// metacharacter) is emitted single-quoted with embedded quotes escaped, so
+// the manifest at an unusual location still reaches the embedded command as
+// one argument. Only the checks-only reduced render routes through this
+// helper; ordinary generation embeds the historical unquoted spelling.
+func shellSafeManifestArg(path string) string {
+	if path == "" {
+		return path
+	}
+	for _, r := range path {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '/' || r == '.' || r == '_' || r == '-':
+		default:
+			return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+		}
+	}
+	return path
 }
 
 // getManifestFilePath returns the manifest file path for use in generated scripts.
@@ -1238,6 +1279,7 @@ func (g *Generator) writeSetupJob(sb *strings.Builder) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 	})
@@ -2645,6 +2687,7 @@ func (g *Generator) writeFinalizePinnedCLI(sb *strings.Builder, cond string) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 		ifExpr:             cond,

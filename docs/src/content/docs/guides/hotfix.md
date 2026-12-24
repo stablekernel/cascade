@@ -59,7 +59,7 @@ A hotfix allocates its own version segment so it sorts correctly relative to the
 
 ## What to watch
 
-- **plan** surfaces branch-protection suggestions as `::notice::` lines when `env/*` has no required checks configured; cascade never creates protection rules itself.
+- **plan** carries no protection recommendation: the generated workflow plans with `--commits`, whose output omits `protection_suggestions`, so the suggestion step's guard skips and no `::notice::` fires. The single `--commit` plan prints a neutral ownership note only — cascade does not recommend, require or apply protection policy, and never creates protection rules itself.
 - **The resolution pull request** is the audit record even when no human touches it. It merges as the configured `state_token`, not `GITHUB_TOKEN`, because a `GITHUB_TOKEN` merge does not emit the event that triggers build/deploy/finalize.
 - **A diverged environment blocks normal promotion** until the divergence clears. Promotion into it later requires the incoming trunk SHA to contain every recorded patch; dropping one is refused unless explicitly forced.
 - **Prod is a valid target.** The hotfix deploy calls your configured deploy workflow, which runs behind the target environment's protection rules - required reviewers and wait timers, exactly as for a normal promotion - through the `environment:` key your workflow declares on its own job (see [the callback contract](/cascade/reference/callbacks/#environment-protection)). Approval releases that workflow with the contract's `environment`, `sha`, and `dry_run` inputs, each passed only when your workflow declares it.

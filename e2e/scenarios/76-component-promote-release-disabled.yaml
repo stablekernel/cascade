@@ -50,6 +50,12 @@ description: |
 config:
   trunk_branch: main
   environments: [dev, test, prod]
+  # cli_version is a top-level-only field, so the disabled chart's pin rides
+  # the manifest root: the disabled promote preflight passes
+  # --require-deploy-only-v1, which the built-in default cli_version predates,
+  # so a manifest with a disabled component must pin an explicit one (the
+  # harness mocks the install itself).
+  cli_version: vX.Y.Z
   builds:
     - name: app
       workflow: build.yaml

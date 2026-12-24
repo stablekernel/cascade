@@ -478,3 +478,49 @@ func TestRunner_ApplySetup(t *testing.T) {
 	assert.Equal(t, "v0.1.0", release.Tag)
 	assert.False(t, release.Prerelease)
 }
+
+// TestValidateRemoveFixturePath pins the remove_path ownership confinement
+// (#732): a verify step may only delete a fixture the same scenario created
+// via an earlier create_path, and never through traversal, an absolute path,
+// an option-shaped operand, or anything unlisted.
+func TestValidateRemoveFixturePath(t *testing.T) {
+	created := map[string]bool{".github/actions/manage-release/action.yaml": true}
+
+	t.Run("scenario-created fixture is accepted", func(t *testing.T) {
+		got, err := validateRemoveFixturePath(".github/actions/manage-release/action.yaml", created)
+		require.NoError(t, err)
+		assert.Equal(t, ".github/actions/manage-release/action.yaml", got)
+	})
+
+	t.Run("unlisted path is refused", func(t *testing.T) {
+		_, err := validateRemoveFixturePath(".github/workflows/cascade-validate.yaml", created)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not created by an earlier create_path step")
+	})
+
+	t.Run("traversal outside the checkout is refused", func(t *testing.T) {
+		for _, p := range []string{"../synthetic-sibling", "..", "."} {
+			_, err := validateRemoveFixturePath(p, created)
+			require.Error(t, err, p)
+			assert.Contains(t, err.Error(), "inside the mock checkout", p)
+		}
+	})
+
+	t.Run("absolute path is refused", func(t *testing.T) {
+		_, err := validateRemoveFixturePath("/etc/passwd", created)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "checkout-relative")
+	})
+
+	t.Run("option-shaped operand is refused", func(t *testing.T) {
+		_, err := validateRemoveFixturePath("-rf", created)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "checkout-relative")
+	})
+
+	t.Run("cleaned spelling of a created fixture is accepted", func(t *testing.T) {
+		got, err := validateRemoveFixturePath(".github/actions/manage-release/./action.yaml", created)
+		require.NoError(t, err)
+		assert.Equal(t, ".github/actions/manage-release/action.yaml", got)
+	})
+}
