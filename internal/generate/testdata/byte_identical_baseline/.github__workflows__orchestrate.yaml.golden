@@ -221,7 +221,7 @@ jobs:
           action: update
           tag: ${{ needs.setup.outputs.version }}
           create_tag: 'true'
-          environment: ${{ github.event.inputs.environment || 'dev' }}
+          environment: ${{ ((needs.deploy-app.result == 'success' || needs.deploy-sidecar.result == 'success') && !(contains(fromJSON('["failure", "cancelled"]'), needs.deploy-app.result) || contains(fromJSON('["failure", "cancelled"]'), needs.deploy-sidecar.result))) && (github.event.inputs.environment || 'dev') || 'prerelease' }}
           sha: ${{ needs.setup.outputs.head_sha }}
           dry_run: ${{ github.event.inputs.dry_run == 'true' }}
           changelog_file: ${{ runner.temp }}/cascade-changelog.md

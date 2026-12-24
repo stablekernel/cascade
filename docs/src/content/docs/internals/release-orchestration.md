@@ -224,6 +224,23 @@ the idempotency check lets a queued duplicate finish green against an already-pu
 tag instead of driving GoReleaser into a `422 already_exists`. On the machine paths, which
 now fire once, these guards simply never engage.
 
+#### The draft status claims only proven deployments
+
+A downstream `manage-release` draft leads with a status line, `## Status: Deployed to
+<env>`, composed from the environment input the finalize job passes. That job runs after
+successful setup regardless of what the callbacks did — its `needs:` list is
+`always()`-gated so the run's summary, changelog and failure report land even on a red
+run — which meant a failed required build skipped its deploy and the draft still said
+"Deployed to Dev". The finalize job now hands Manage Release an environment input that
+names the dispatch environment only on positive deploy evidence: at least one deploy
+effectively succeeded (a rescued retry counts) and none failed or was cancelled. Every
+other outcome — all deploys skipped (a single skipped deploy beside a successful
+sibling still claims the environment), no deploy callbacks at all, a repo with no
+environments — passes the `prerelease` placeholder instead, which the status formatter
+renders as no status line. The draft itself and the run's failure report are unchanged:
+retaining the draft preserves the release notes for the next attempt, and the
+last-step failure check still turns the run red.
+
 ## The nightly-gated release
 
 Cascade's orchestrate workflow is dispatch-only, set through `release_trigger: dispatch`

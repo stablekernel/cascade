@@ -19,8 +19,16 @@ import (
 // fixture cannot go stale: it is regenerated from the generator on every run.
 func generateScenarioOrchestrate(t *testing.T) (workflow, manifest []byte, files map[string]string) {
 	t.Helper()
+	return generateScenarioOrchestrateFile(t, filepath.Join("errors", "build-retry-history.yaml"))
+}
 
-	scenarioBytes, err := os.ReadFile(filepath.Join("..", "scenarios", "errors", "build-retry-history.yaml"))
+// generateScenarioOrchestrateFile is generateScenarioOrchestrate for any
+// scenario file, so a test can drive the rewrite against another scenario's
+// committed config and callbacks (draft-status.yaml's failing build).
+func generateScenarioOrchestrateFile(t *testing.T, rel string) (workflow, manifest []byte, files map[string]string) {
+	t.Helper()
+
+	scenarioBytes, err := os.ReadFile(filepath.Join("..", "scenarios", rel))
 	if err != nil {
 		t.Fatalf("reading scenario: %v", err)
 	}
@@ -549,5 +557,84 @@ func TestInlineCallbackWorkflow_StepIfAlwaysPasses(t *testing.T) {
 	cond := mappingValueNode(steps.Content[0], "if")
 	if cond == nil || cond.Value != "always()" {
 		t.Errorf("inlined step lost its if condition:\n%s", renderNode(t, steps))
+	}
+}
+
+// TestInlineCallbackWorkflow_DraftStatusFailingCallbackAccepted proves the
+// rewrite accepts the failing build callback committed by
+// e2e/scenarios/orchestrate/draft-status.yaml, whose failed-build step runs
+// the generated workflow through inline_callback: build-app: the callees
+
+// TestInlineCallbackWorkflow_DraftStatusFailingCallbackAccepted proves the
+// rewrite accepts the failing build callback committed by
+// e2e/scenarios/orchestrate/draft-status.yaml, whose failed-build step runs
+// the generated workflow through inline_callback: build-app. The callee's
+// steps ("run: exit 1") read no inputs or secrets context, so the inlining
+// drops nothing and must be accepted: the step's finalize assertions (setup
+// success, finalize failure, the prerelease draft claim) are observable only
+// because finalize runs at all. It also pins the mixed keying the scenario
+// asserts: the inlined build-app job loses its reusable call while the
+// deploy-app job keeps its own.
+func TestInlineCallbackWorkflow_DraftStatusFailingCallbackAccepted(t *testing.T) {
+	workflow, _, _ := generateScenarioOrchestrateFile(t, filepath.Join("orchestrate", "draft-status.yaml"))
+	// The scenario commits build.yaml three times (healthy, failing, healthy
+	// again); the fixture helper keeps the first per path. The failed-build
+	// step (4) runs against step 3's failing version, so select the commit
+	// whose callback body exits non-zero.
+	scenarioBytes, err := os.ReadFile(filepath.Join("..", "scenarios", "orchestrate", "draft-status.yaml"))
+	if err != nil {
+		t.Fatalf("reading scenario: %v", err)
+	}
+	var steps struct {
+		Steps []struct {
+			Commit *struct {
+				Files map[string]string `yaml:"files"`
+			} `yaml:"commit"`
+		} `yaml:"steps"`
+	}
+	if err := yaml.Unmarshal(scenarioBytes, &steps); err != nil {
+		t.Fatalf("parsing scenario: %v", err)
+	}
+	var callees [][]byte
+	for _, step := range steps.Steps {
+		if step.Commit == nil {
+			continue
+		}
+		if body, ok := step.Commit.Files[".github/workflows/build.yaml"]; ok && strings.Contains(body, "exit 1") {
+			callees = append(callees, []byte(body))
+		}
+	}
+	if len(callees) != 1 {
+		t.Fatalf("fixture drift: expected exactly one failing build.yaml commit, found %d", len(callees))
+	}
+	callee := callees[0]
+	got, err := inlineCallbackWorkflow(workflow, "build-app", func(path string) ([]byte, error) {
+		if path != ".github/workflows/build.yaml" {
+			t.Fatalf("rewrite read unexpected callback path %q", path)
+		}
+		return callee, nil
+	})
+	if err != nil {
+		t.Fatalf("the rewrite refused draft-status.yaml's failing build callback: %v", err)
+	}
+
+	// The failing step really is carried: the inlined job's steps contain the
+	// callee's own body.
+	inlined := renderNode(t, jobNode(t, got, "build-app"))
+	if !strings.Contains(inlined, "exit 1") {
+		t.Errorf("inlined build-app job does not carry the failing callback body:\n%s", inlined)
+	}
+	for _, forbidden := range []string{"uses:", "with:", "secrets:"} {
+		if strings.Contains(inlined, forbidden) {
+			t.Errorf("inlined build-app job still contains %q:\n%s", forbidden, inlined)
+		}
+	}
+
+	// The deploy-app job keeps its reusable call: the scenario asserts its
+	// outcome under the inner job id (deploy), which is only how act keys an
+	// un-inlined reusable call.
+	deployJob := renderNode(t, jobNode(t, got, "deploy-app"))
+	if !strings.Contains(deployJob, "uses:") {
+		t.Errorf("deploy-app job lost its reusable call:\n%s", deployJob)
 	}
 }
