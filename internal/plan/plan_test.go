@@ -222,3 +222,41 @@ func TestRun_ManifestAbsent_OperationalError(t *testing.T) {
 	err := Run(o, &out, &errOut)
 	require.Error(t, err, "a missing manifest is an operational failure")
 }
+
+// TestPlan_RefusesLinkedManagedPath pins the read-side ownership boundary: a
+// managed path that is a symlink (the planned file itself, or a directory
+// between the manifest root and it) is outside cascade's managed surface, so
+// the bytes behind the link are not what plan previews against. Following the
+// link would report a false clean (or a false diff) for an install cascade
+// does not actually own, so plan refuses instead of reading through it.
+func TestPlan_RefusesLinkedManagedPath(t *testing.T) {
+	t.Run("linked planned file", func(t *testing.T) {
+		dir := newRepo(t)
+		outside := filepath.Join(t.TempDir(), "orchestrate-outside.yaml")
+		require.NoError(t, os.WriteFile(outside, []byte("name: Outside\n"), 0o644))
+		planned := filepath.Join(dir, ".github", "workflows", "orchestrate.yaml")
+		require.NoError(t, os.Remove(planned))
+		require.NoError(t, os.Symlink(outside, planned))
+
+		var out bytes.Buffer
+		err := Run(Options{ConfigPath: filepath.Join(dir, ".github", "manifest.yaml")}, &out, &bytes.Buffer{})
+		require.Error(t, err, "a linked managed file must be refused, not read through")
+		require.Contains(t, err.Error(), "symlink")
+	})
+
+	t.Run("linked managed ancestor directory", func(t *testing.T) {
+		dir := newRepo(t)
+		// Relocate the whole managed workflows tree outside the install and
+		// link to it: planning must still succeed (the link carries equivalent
+		// bytes), and the read-side refusal must fire on the linked ancestor
+		// before plan compares anything against it.
+		outside := filepath.Join(t.TempDir(), "workflows")
+		require.NoError(t, os.Rename(filepath.Join(dir, ".github", "workflows"), outside))
+		require.NoError(t, os.Symlink(outside, filepath.Join(dir, ".github", "workflows")))
+
+		var out bytes.Buffer
+		err := Run(Options{ConfigPath: filepath.Join(dir, ".github", "manifest.yaml")}, &out, &bytes.Buffer{})
+		require.Error(t, err, "a linked managed directory must be refused, not read through")
+		require.Contains(t, err.Error(), "symlink")
+	})
+}

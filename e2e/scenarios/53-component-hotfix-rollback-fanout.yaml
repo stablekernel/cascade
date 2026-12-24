@@ -90,6 +90,13 @@ steps:
             - "--component web"
             - "state.components.web."
             - "hotfix-finalize-web-"
+            # Ownership boundary: no protection probe, inferred missing-check
+            # warning or PUT recipe in the generated hotfix workflow.
+            - "Check branch protection"
+            - "PROT_PATH"
+            - "required_status_checks"
+            - "-X PUT"
+            - "::warning::Branch"
         - path: ".github/workflows/cascade-hotfix-web.yaml"
           contains:
             - "--component web"

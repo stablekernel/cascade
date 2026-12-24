@@ -19,6 +19,30 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Added
 
+- **generator:** `checks_only: true` installs a reduced, read-only cascade
+  (#732). `plan`, `generate-workflow`, and `verify` all agree on the same
+  file set: only the enabled check lanes (`validate_check`, `merge_queue`,
+  `pr_preview`, `drift_check`) and nothing else — no orchestrate, promote,
+  release, hotfix, rollback, reconcile, state write, or manage-release
+  action — so a repo can adopt cascade for review before installing any
+  writer, with no release or deployment credential. Validation requires at
+  least one enabled lane and refuses the write-capable companions
+  (`drift_check.comment`, `pr_preview.comment`, `reconcile.enabled`), a
+  custom `manifest_key`, an unpinned default `cli_version` (the checks run the
+  pinned CLI, and the mode postdates the built-in pin), and the writer-side
+  generate flags — including a writer output path that merely ends in the
+  default file name under another directory; `checks_only`
+  is top-level only. Generation roots the checks at the manifest root, refuses
+  to overwrite a symlink or an unmarked existing file even under `--force`,
+  and `--validate-only` exits before rendering anything. `verify` now scans
+  cascade-marked
+  `.github/actions/*/action.{yaml,yml}` for orphans too (skipping symlinked
+  actions directories, which are outside the managed surface), so a transition
+  in either direction reports every stranded cascade-owned file instead of
+  passing as falsely clean; hand-written files are never deleted. The binary
+  install mode's drift repair hint now names `--cli-install=binary`.
+  `cascade plan` gained `--cli-install`, matching verify.
+
 - **lint:** `cascade lint --check-callees` fetches every cross-repo callback
   workflow at its ref through the `gh` CLI and fails on any input the
   generated call passes that the callee doesn't declare, or requires that the
@@ -56,6 +80,39 @@ A `Migration` section is added to any release that bumps `schema_version`.
   form there. `run_policy` and `on_failure` remain
   orchestrate-only: promote has no dependency skips to bind `run_policy` to,
   and the `force` dispatch input is promote's continue-past-failure control.
+
+### Changed
+
+- **branch-protection:** BREAKING. `cascade branch-protection` no longer
+  recommends, requires, clears or applies branch-protection rules: which
+  checks block a merge is the repository owner's decision, made and enforced
+  in GitHub. The command now emits an advisory report only — `protection` is
+  always `null` and the companion guidance under `operator_todo` is not part
+  of any API body — and existing protection rules are never touched.
+  `--apply` was removed and exits with an error before any output, file
+  write, token lookup or network call; `--token`, `--repo` and `--api-url`
+  are accepted but ignored so scripts passing them get the clear refusal
+  instead of an unknown-flag error, and no credential is read.
+
+  Migrating from the previous behavior:
+
+  - **Piped the report into a protection PUT**
+    (`cascade branch-protection | jq .protection | gh api -X PUT …`): stop.
+    The report no longer carries a protection body, so nothing it emits is an
+    API body: do not pipe it into a protection PUT. Keep a copy of the
+    current rule set before changing anything in GitHub's settings or API,
+    and read the result back after.
+  - **Used `--apply`** (directly or in a pipeline): remove the flag and the
+    `--token`/`--repo`/`--api-url` inputs, review the emitted report, and
+    apply the protection policy you choose yourself. cascade performs no
+    writes, so no admin token is needed. A run that exits nonzero made no
+    request and wrote no file.
+  - **Relied on the recommended `Setup`/`Finalize` contexts**: those were
+    orchestration jobs, not checks every pull request receives. Which checks
+    block a merge is the repository owner's decision.
+
+  Never pipe this command's output into a protection PUT; the report no
+  longer carries a protection body.
 
 ### Fixed
 

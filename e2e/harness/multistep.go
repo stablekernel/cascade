@@ -376,6 +376,12 @@ type VerifyStep struct {
 	// the manifest does not plan. This drives verify's orphan-detection path.
 	CreatePath string `yaml:"create_path,omitempty"`
 	CreateFrom string `yaml:"create_from,omitempty"`
+	// RemovePath deletes a file the harness previously created (or committed)
+	// before verifying, so a scenario can isolate one orphan case from the
+	// next: generate-workflow never deletes, but a stale-action case followed
+	// by a stale-workflow case would otherwise accumulate, and the second
+	// case would prove the combined report rather than its own detector.
+	RemovePath string `yaml:"remove_path,omitempty"`
 	// AllowOrphans passes --allow-orphans to verify so a scenario can assert the
 	// opt-out suppresses orphan drift.
 	AllowOrphans bool `yaml:"allow_orphans,omitempty"`

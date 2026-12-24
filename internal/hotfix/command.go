@@ -183,9 +183,13 @@ This command:
   4. Reconciles the env/<target> integration branch at the recorded state SHA
   5. Refuses to proceed when a cascade-hotfix PR already targets env/<target>
 
-It computes the env branch, base SHA, hotfix version candidate, and ready-to-run
-branch-protection command suggestions. The cherry-pick, build, deploy, and state
-write happen in the generated workflow; this verb computes and validates only.
+It computes the env branch, base SHA, and hotfix version candidate. On the
+single --commit path it also emits a neutral branch-protection ownership note
+(cascade does not recommend, require or apply protection policy) in the human
+output, the --json field, and the --gha-output protection_suggestions keys.
+The --commits chain path emits no protection note and omits those keys. The
+cherry-pick, build, deploy, and state write happen in the generated workflow;
+this verb computes and validates only.
 
 With --dry-run nothing is mutated (the env branch is planned but not created).`,
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -195,7 +195,16 @@ type TrunkConfig struct {
 	Deployments *DeploymentsConfig `yaml:"deployments,omitempty" json:"deployments,omitempty"`
 	PinMode     string             `yaml:"pin_mode,omitempty" json:"pin_mode,omitempty"` // tag | sha (default tag)
 	ActionPins  map[string]string  `yaml:"action_pins,omitempty" json:"action_pins,omitempty"`
-	Telemetry   *TelemetryConfig   `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
+	// ChecksOnly is the opt-in checks-only adoption mode (#732). When true, plan,
+	// generate-workflow and verify all agree on a reduced, read-only file set: the
+	// enabled check lanes (validate_check, merge_queue, pr_preview, drift_check)
+	// and nothing else. No orchestrate, promote/release, external-update, hotfix,
+	// rollback, reconcile, state write, or manage-release action is planned,
+	// generated, or required by verify, so a repo can adopt cascade for review
+	// before installing any writer. Absent or false keeps the full default set
+	// byte-identical. Global-only: never settable per component.
+	ChecksOnly bool             `yaml:"checks_only,omitempty" json:"checks_only,omitempty"`
+	Telemetry  *TelemetryConfig `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
 	// Components reserves the shape for independently versioned components sharing
 	// one manifest (#176). v1 contract: parse + structural validation only; no
 	// generator, state, or runtime behavior is attached. Absent by default.

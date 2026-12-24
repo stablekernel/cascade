@@ -9,11 +9,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stablekernel/cascade/internal/config"
-	"github.com/stablekernel/cascade/internal/generate"
 )
 
 // fullConfig returns a manifest with validate, two builds, and a deploy so the
-// reusable-caller handling has something to enumerate.
+// report path is exercised against a fully populated manifest.
 func fullConfig() *config.TrunkConfig {
 	return &config.TrunkConfig{
 		Validate: &config.ValidateConfig{
@@ -29,56 +28,35 @@ func fullConfig() *config.TrunkConfig {
 	}
 }
 
-// TestBuild_Contexts_MatchGeneratorSafeChecks asserts the required contexts equal
-// the generator's real safe check names, referenced from the same constants the
-// generator emits so the test cannot drift from the workflow.
-func TestBuild_Contexts_MatchGeneratorSafeChecks(t *testing.T) {
+// TestBuild_ProtectionAlwaysNull asserts the safety contract: cascade never
+// recommends a protection body, for any manifest shape. The protection key is
+// always nil so the emitted JSON carries "protection": null.
+func TestBuild_ProtectionAlwaysNull(t *testing.T) {
+	for name, cfg := range map[string]*config.TrunkConfig{
+		"full":    fullConfig(),
+		"minimal": {},
+	} {
+		p := Build(cfg, "main")
+		assert.Nil(t, p.Protection, "%s: protection must never be populated", name)
+	}
+}
+
+// TestBuild_NoteIsNeutral asserts the operator note describes the boundary and
+// never prescribes protection policy: no API recipe, no required-check names,
+// no recommendation of review counts or admin enforcement.
+func TestBuild_NoteIsNeutral(t *testing.T) {
 	p := Build(fullConfig(), "main")
+	note := p.OperatorTodo.Note
 
-	want := []string{generate.FinalizeJobName, generate.SetupJobName} // sorted
-	assert.Equal(t, want, p.Protection.RequiredStatusChecks.Contexts)
-}
+	assert.Contains(t, note, "main", "the note labels the target branch")
 
-// TestBuild_Safety_NoBareDisplayNameRequired is the safety invariant: a manifest
-// with validate+build+deploy must never put a bare reusable-caller DisplayName
-// into required contexts (it would never match and would block every PR). Only
-// Setup and Finalize may appear, and the DisplayNames are surfaced under
-// operator_todo as "<DisplayName> / <inner-job>" placeholders instead.
-func TestBuild_Safety_NoBareDisplayNameRequired(t *testing.T) {
-	cfg := fullConfig()
-	p := Build(cfg, "main")
-
-	contexts := p.Protection.RequiredStatusChecks.Contexts
-	assert.ElementsMatch(t, []string{generate.SetupJobName, generate.FinalizeJobName}, contexts)
-
-	// Every reusable-caller DisplayName must be absent from required contexts.
-	graph := generate.BuildDependencyGraph(cfg)
-	require.NotEmpty(t, graph.Order)
-	for _, jobID := range graph.Order {
-		display := graph.Nodes[jobID].DisplayName
-		assert.NotContains(t, contexts, display,
-			"bare DisplayName %q must never be a required context", display)
-		// And it must appear as a completion placeholder in operator_todo.
-		assert.Contains(t, p.OperatorTodo.CompleteTheseContexts, display+" / "+innerJobPlaceholder)
+	for _, banned := range []string{
+		"gh api", "PUT", "required_status_checks", "contexts",
+		"Setup", "Finalize",
+		"required_approving_review_count", "enforce_admins",
+	} {
+		assert.NotContains(t, note, banned, "note must not prescribe %q", banned)
 	}
-
-	// Spot-check the concrete DisplayNames the generator produces.
-	for _, bare := range []string{"Validate (validate)", "Build (app)", "Build (services)", "Deploy (services)"} {
-		assert.NotContains(t, contexts, bare)
-	}
-}
-
-// TestBuild_NoCallbacks_EmptyTodoStable confirms complete_these_contexts is an
-// emitted (non-nil) empty array when there are no validate/build/deploy nodes.
-func TestBuild_NoCallbacks_EmptyTodoStable(t *testing.T) {
-	p := Build(&config.TrunkConfig{}, "main")
-
-	assert.NotNil(t, p.OperatorTodo.CompleteTheseContexts)
-	assert.Empty(t, p.OperatorTodo.CompleteTheseContexts)
-
-	out, err := Marshal(p)
-	require.NoError(t, err)
-	assert.Contains(t, string(out), `"complete_these_contexts": []`)
 }
 
 // TestMarshal_Deterministic asserts the same manifest yields byte-identical output.
@@ -93,7 +71,7 @@ func TestMarshal_Deterministic(t *testing.T) {
 }
 
 // TestMarshal_RoundTrips confirms the emitted bytes are valid JSON with the
-// expected wrapper shape.
+// expected wrapper shape and a null protection body.
 func TestMarshal_RoundTrips(t *testing.T) {
 	out, err := Marshal(Build(fullConfig(), "main"))
 	require.NoError(t, err)
@@ -102,36 +80,24 @@ func TestMarshal_RoundTrips(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out, &generic))
 	assert.Contains(t, generic, "protection")
 	assert.Contains(t, generic, "operator_todo")
-
-	// .protection must round-trip back into the typed struct.
-	var prot Protection
-	require.NoError(t, json.Unmarshal(generic["protection"], &prot))
-	assert.ElementsMatch(t, []string{generate.SetupJobName, generate.FinalizeJobName},
-		prot.RequiredStatusChecks.Contexts)
+	assert.Equal(t, "null", string(generic["protection"]),
+		"protection must be present as a literal null, never an object")
 }
 
-// TestBuild_DefaultsWellFormed asserts the protection defaults match the decided
-// contract and the hotfix advisory (enforce_admins true, one approval, strict).
-func TestBuild_DefaultsWellFormed(t *testing.T) {
+// TestBuild_NoPolicyDefaults asserts no protection-policy default survives in the
+// package: there is nothing left to recommend with.
+func TestBuild_NoPolicyDefaults(t *testing.T) {
 	p := Build(fullConfig(), "main")
-	prot := p.Protection
 
-	assert.True(t, prot.EnforceAdmins)
-	assert.True(t, prot.RequiredStatusChecks.Strict)
-	assert.Equal(t, 1, prot.RequiredPullRequestReviews.RequiredApprovingReviewCount)
-	assert.True(t, prot.RequiredPullRequestReviews.DismissStaleReviews)
-	assert.False(t, prot.RequiredPullRequestReviews.RequireCodeOwnerReviews)
-	assert.True(t, prot.RequiredLinearHistory)
-	assert.False(t, prot.AllowForcePushes)
-	assert.False(t, prot.AllowDeletions)
-	assert.True(t, prot.RequiredConversationResolution)
-	assert.Nil(t, prot.Restrictions)
-}
-
-// TestMarshal_RestrictionsNullPresent confirms restrictions is present as null in
-// the emitted JSON (GitHub requires the key; null means no push restriction).
-func TestMarshal_RestrictionsNullPresent(t *testing.T) {
-	out, err := Marshal(Build(fullConfig(), "main"))
+	// Neither the wrapper nor the note may carry policy values.
+	out, err := Marshal(p)
 	require.NoError(t, err)
-	assert.Contains(t, string(out), `"restrictions": null`)
+	for _, policy := range []string{
+		`"enforce_admins"`, `"required_pull_request_reviews"`,
+		`"required_linear_history"`, `"allow_force_pushes"`,
+		`"allow_deletions"`, `"required_conversation_resolution"`,
+		`"restrictions"`,
+	} {
+		assert.NotContains(t, string(out), policy, "no protection policy key may be emitted")
+	}
 }
