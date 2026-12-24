@@ -453,6 +453,18 @@ type StepExpect struct {
 	// the same run result the Jobs assertion reads, so it applies to any step that
 	// ran a workflow (orchestrate, promote).
 	ExpectLog string `yaml:"expect_log,omitempty"`
+	// RequireLogs asserts a set of substrings that must EACH appear in the last
+	// workflow run's logs, unordered — the all-required form of ExpectLog.
+	// Unlike the scalar (which predates receipts and is only checked when a
+	// run result exists), a step with no workflow run of its own FAILS a
+	// require_logs assertion: a receipt list nobody checked is a silent green,
+	// and a non-workflow step reading the PREVIOUS step's run is a stale
+	// receipt. Each entry may name a commit alias (commit1, commit2, ...) anywhere in
+	// its text; the harness expands it to the recorded SHA, so a deploy
+	// receipt can pin the exact revision the callback received. Kept separate
+	// from ExpectLog so existing scenarios keep the scalar's skip-on-no-result
+	// semantics untouched.
+	RequireLogs []string `yaml:"require_logs,omitempty"`
 }
 
 // ManifestExpect asserts substrings against the live manifest read from Gitea.
@@ -607,9 +619,11 @@ func ParseMultiStepScenario(data []byte) (*MultiStepScenario, error) {
 }
 
 // statePseudoEnvs are the state keys that name a release row rather than a
-// declared environment. The runner records them from ci.latest_release, so they
-// are as real a subject for an expectation as any env in the ladder.
-var statePseudoEnvs = []string{"release", "prerelease"}
+// declared environment. The runner records them from ci.latest_release (the
+// top-level pointer) and, per component, from latest_release.components.<name>
+// under the composite env key latest_release, so they are as real a subject for
+// an expectation as any env in the ladder.
+var statePseudoEnvs = []string{"release", "prerelease", "latest_release"}
 
 // scenarioEnvNames returns every environment name a scenario may legitimately
 // assert state on: the top-level ladder, every environment any component

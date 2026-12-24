@@ -767,5 +767,143 @@ func TestDeployOnlyBarrier_PreflightParseFailsClosed(t *testing.T) {
 	}
 }
 
-// TestDeployOnlyGraph_EveryBaseRequiresPromoteSuccess proves the promote plan
-// steps
+// writeStubDeployCallback writes a minimal local deploy callback under dir
+// declaring exactly the given workflow_call inputs (none when the list is
+// empty), so the generator's local parse sees a callee with a controlled
+// input contract.
+func writeStubDeployCallback(t *testing.T, dir, name string, inputs []string) string {
+	t.Helper()
+	decl := "    workflow_call: {}\n"
+	if len(inputs) > 0 {
+		decl = "    workflow_call:\n      inputs:\n"
+		for _, in := range inputs {
+			decl += fmt.Sprintf("        %s:\n          type: string\n", in)
+		}
+	}
+	body := "on:\n" + decl + "jobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n    - run: echo ok\n"
+	path := filepath.Join(dir, ".github/workflows/deploy-"+name+".yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+	return path
+}
+
+// assertNoEmptyWithBlocks fails on any "with:" mapping key whose block is
+// empty: GitHub rejects an empty with: on a reusable-workflow call (the
+// malformed negative control), so a generated workflow must never carry one.
+func assertNoEmptyWithBlocks(t *testing.T, content string) {
+	t.Helper()
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		if line != "    with:" {
+			continue
+		}
+		require.True(t, i+1 < len(lines) && strings.HasPrefix(lines[i+1], "      "),
+			"generated workflow carries an empty with: block at source line %d", i+1)
+	}
+}
+
+// TestDeployOnlyGraph_NoEmptyWithWhenCallbackDeclaresNoInputs proves a
+// disabled deploy whose callback declares no workflow_call inputs emits no
+// empty with: block — on the base job or on any retry shim. GitHub rejects
+// the empty mapping at parse, so a formerly valid deployment must not start
+// producing an unparsable workflow just because its callee takes no inputs.
+func TestDeployOnlyGraph_NoEmptyWithWhenCallbackDeclaresNoInputs(t *testing.T) {
+	dir := t.TempDir()
+	writeStubDeployCallback(t, dir, "appa", nil)
+	cfg := deployOnlyGraphConfig([]string{"dev", "test", "prod"}, 1, 1)
+	content, err := NewPromoteGenerator(cfg, dir).Generate()
+	require.NoError(t, err)
+	assertNoEmptyWithBlocks(t, content)
+	// The positive control: the same shape with a declaring callback still
+	// threads the contract inputs, base and retry shim alike.
+	writeStubDeployCallback(t, dir, "appa", []string{"environment", "sha"})
+	content, err = NewPromoteGenerator(cfg, dir).Generate()
+	require.NoError(t, err)
+	base := extractJobBlock(content, "deploy-appa-to-test")
+	assert.Contains(t, base, "    with:\n      environment: test\n")
+	retry := extractJobBlock(content, "deploy-appa-to-test-retry-1")
+	assert.Contains(t, retry, "    with:\n      environment: test\n")
+
+	// The emitted workflow is lint-clean, and the pre-fix shape (an empty
+	// with: block spliced in) is refused: the negative control pins why the
+	// omission matters.
+	actionlint, err := exec.LookPath("actionlint")
+	if err == nil {
+		path := filepath.Join(dir, "promote-appa.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+		out, lintErr := exec.Command(actionlint, path).CombinedOutput()
+		require.NoError(t, lintErr, "actionlint %s:\n%s", path, out)
+		broken := strings.Replace(content, "    uses: ./.github/workflows/deploy-appa.yaml\n",
+			"    uses: ./.github/workflows/deploy-appa.yaml\n    with:\n", 1)
+		require.NoError(t, os.WriteFile(path, []byte(broken), 0o644))
+		_, lintErr = exec.Command(actionlint, path).CombinedOutput()
+		require.Error(t, lintErr, "the empty with: block must be the malformed negative control actionlint rejects")
+	}
+}
+
+// TestDeployOnlyGraph_EnabledFanOutKeepsBareWithForParity is the enabled
+// parity control: an enabled per-environment fan-out (retries over declared
+// operator inputs) whose callee declares none of the wired inputs keeps the
+// historical bare with: line byte-for-byte. Only the disabled graph changes.
+func TestDeployOnlyGraph_EnabledFanOutKeepsBareWithForParity(t *testing.T) {
+	dir := t.TempDir()
+	writeStubDeployCallback(t, dir, "app", nil)
+	cfg := &config.TrunkConfig{
+		TrunkBranch:  "main",
+		Environments: config.EnvNames("dev", "test", "prod"),
+		Deploys: []config.DeployConfig{
+			{Name: "app", Workflow: ".github/workflows/deploy-app.yaml", Triggers: []string{"src/**"},
+				Retries: 1, Inputs: map[string]interface{}{"replicas": 3}},
+		},
+	}
+	content, err := NewPromoteGenerator(cfg, dir).Generate()
+	require.NoError(t, err)
+	base := extractJobBlock(content, "deploy-app-to-test")
+	require.Contains(t, base, "    uses: ./.github/workflows/deploy-app.yaml\n")
+	assert.Contains(t, base, "    uses: ./.github/workflows/deploy-app.yaml\n    with:\n",
+		"enabled fan-out keeps the historical bare with: line")
+}
+
+// TestDeployOnlyGraph_RefusesRetryBaseJobIdCollision proves the job-id
+// catalogue covers the retry shims: a destination literally named
+// "test-retry-1" produces a base job whose id equals the first retry shim of
+// the plain destination, and GitHub refuses duplicate job keys at parse. The
+// refusal names the colliding id.
+func TestDeployOnlyGraph_RefusesRetryBaseJobIdCollision(t *testing.T) {
+	cfg := deployOnlyGraphConfig([]string{"dev", "test", "test-retry-1"}, 1, 1)
+	_, err := NewPromoteGenerator(cfg, "").Generate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "deploy-appa-to-test-retry-1")
+
+	// A retries=0 manifest of the same shape has no shims, so no collision:
+	// the previously supported noncolliding config stays valid.
+	_, err = NewPromoteGenerator(deployOnlyGraphConfig([]string{"dev", "test", "test-retry-1"}, 1, 0), "").Generate()
+	require.NoError(t, err)
+}
+
+// TestDeployOnlyGraph_RefusesComposedPairKeyCollision proves the pair
+// catalogue refuses two (deploy, destination) pairs whose independently
+// distinct keys compose the same result variable: deploy "api" in "b--c"
+// folds to API__B__C, and so does deploy "api--b" in "c", so the two pairs
+// would share one DEPLOY_RESULT and one rollback key.
+func TestDeployOnlyGraph_RefusesComposedPairKeyCollision(t *testing.T) {
+	cfg := deployOnlyGraphConfig([]string{"dev", "b--c", "c"}, 1, 0)
+	cfg.Deploys[0].Name = "api"
+	cfg.Deploys[0].Workflow = ".github/workflows/deploy-api.yaml"
+	cfg.Deploys = append(cfg.Deploys, config.DeployConfig{
+		Name: "api--b", Workflow: ".github/workflows/deploy-api--b.yaml", Triggers: []string{"src/**"},
+	})
+	_, err := NewPromoteGenerator(cfg, "").Generate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "API__B__C")
+
+	// The noncolliding control: the same two deploys over unambiguous
+	// destinations compose distinct keys and generate cleanly.
+	cfg.Environments = config.EnvNames("dev", "b", "c")
+	_, err = NewPromoteGenerator(cfg, "").Generate()
+	require.NoError(t, err)
+}
+
+// writeStubDeployCallback writes a minimal local deploy callback under dir
+// declaring exactly the given workflow_call inputs (none when the list is
+// empty), so the generators

@@ -42,7 +42,7 @@ func TestMain(m *testing.M) {
 // holding a release-disabled manifest, then runs the finalize command in a
 // child process with --commit-push. origin must exist: pass "" to point the
 // origin remote at a path that does not exist (a deterministic push failure).
-func persistPartialHarness(t *testing.T, origin string, pairResults map[string]string, promotions []EnvPromotion) (func(*testing.T) string, error) {
+func persistPartialHarness(t *testing.T, origin string, pairResults map[string]string, promotions []EnvPromotion) (func(*testing.T) (string, error), error) {
 	t.Helper()
 	configPath := disabledReleaseManifestWithDeploys(t,
 		[]string{"dev", "test", "prod"},
@@ -73,12 +73,17 @@ func persistPartialHarness(t *testing.T, origin string, pairResults map[string]s
 	run(t, workDir, "git init", "init", "-b", "main")
 	run(t, workDir, "git add", "add", "manifest.yaml")
 	run(t, workDir, "git commit", "commit", "-m", "seed", "--no-gpg-sign")
+	// The fixture's own trunk is main: the bare origin is initialized with
+	// -b main and every state push must land on refs/heads/main, whatever
+	// ref the surrounding CI run was triggered on.
+	bare := filepath.Join(filepath.Dir(workDir), "origin.git")
 	if origin != "" {
-		bare := filepath.Join(filepath.Dir(workDir), "origin.git")
 		run(t, t.TempDir(), "git init --bare", "init", "--bare", "-b", "main", bare)
 		run(t, workDir, "git remote", "remote", "add", "origin", bare)
 		// If the caller wants a broken origin, repoint it at a nonexistent
-		// path after seeding: the commit succeeds, the push cannot.
+		// path after seeding: the commit succeeds, the push cannot. The bare
+		// skeleton still exists, so the reader below stays bound to this
+		// fixture's own remote either way.
 		if origin == "broken" {
 			run(t, workDir, "git remote set-url", "remote", "set-url", "origin", filepath.Join(filepath.Dir(workDir), "missing.git"))
 		}
@@ -91,6 +96,19 @@ func persistPartialHarness(t *testing.T, origin string, pairResults map[string]s
 
 	child := exec.Command(os.Args[0]) // the test binary, re-entered in child mode
 	child.Dir = workDir
+	// Pin the child's trunk to the fixture's own: strip any ambient GITHUB_REF
+	// (a hosted pull_request run exports refs/pull/<n>/merge, and the finalize
+	// pushes state to that ref verbatim, which would land the state commit on
+	// a ref this bare origin never advertises) and substitute the fixture's
+	// trunk. Stripping first also keeps the override deterministic when the
+	// ambient value is already set.
+	baseEnv := make([]string, 0, len(os.Environ())+3)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GITHUB_REF=") {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
 	// The child reads its cobra args from a file: environment variables cannot
 	// carry NUL separators and the promotion result must pass through verbatim.
 	argsFile := filepath.Join(t.TempDir(), "child-args.txt")
@@ -103,7 +121,8 @@ func persistPartialHarness(t *testing.T, origin string, pairResults map[string]s
 		"--expected-cli-sha256", cliSHA,
 		"--commit-push",
 	}, "\n")), 0o600))
-	child.Env = append(os.Environ(),
+	child.Env = append(baseEnv,
+		"GITHUB_REF=refs/heads/main",
 		"GITHUB_SERVER_URL=http://localhost:1", // not github.com: forces the git (not API) state write
 		"CASCADE_FINALIZE_CHILD_FILE="+argsFile,
 	)
@@ -119,16 +138,20 @@ func persistPartialHarness(t *testing.T, origin string, pairResults map[string]s
 	}
 	t.Logf("child output:\n%s", out)
 
-	originManifest := func(t *testing.T) string {
+	// Read the state commit back from the bare origin itself, never from the
+	// checkout's remote-tracking ref: a push to a ref other than main leaves
+	// origin/main stale, and a stale tracking ref silently hides where the
+	// push actually landed. The error is returned, not swallowed, so a read
+	// failure can never impersonate "nothing was pushed".
+	originManifest := func(t *testing.T) (string, error) {
 		t.Helper()
-		cmd := exec.Command("git", "show", "origin/main:manifest.yaml")
-		cmd.Dir = workDir
+		cmd := exec.Command("git", "--git-dir", bare, "show", "refs/heads/main:manifest.yaml")
 		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
-		data, err := cmd.Output()
+		data, err := cmd.CombinedOutput()
 		if err != nil {
-			return ""
+			return "", fmt.Errorf("reading the origin's main state commit: %s: %w", strings.TrimSpace(string(data)), err)
 		}
-		return string(data)
+		return string(data), nil
 	}
 	return originManifest, childErr
 }
@@ -138,7 +161,11 @@ func persistPartialHarness(t *testing.T, origin string, pairResults map[string]s
 // partial promotion (one hop proven, one failed), the proven changes reach
 // the origin BEFORE the original nonzero outcome is returned, cleanup is
 // skipped, and the failed environment's pointer is held on the remote.
-func TestFinalizeCommand_PartialFailurePersistsProvenStateToOrigin(t *testing.T) {
+// runPartialFailurePersistsProvenState is the body of
+// TestFinalizeCommand_PartialFailurePersistsProvenStateToOrigin, split out so
+// the ambient-pull-request-ref regression below can replay the exact scenario
+// under a hosted pull_request GITHUB_REF.
+func runPartialFailurePersistsProvenState(t *testing.T) {
 	promotions := []EnvPromotion{
 		{Environment: "test", SourceEnv: "dev", SHA: "1010", Version: "v1.0.0-rc.2", NeedsDeploy: true,
 			ExpectedDeploys: []string{"app"}, RollbackSHA: "1111"},
@@ -155,7 +182,8 @@ func TestFinalizeCommand_PartialFailurePersistsProvenStateToOrigin(t *testing.T)
 	require.Contains(t, strings.ToLower(fmt.Sprint(childErr)), "did not fully succeed",
 		"the original outcome error must survive the persistence detour")
 
-	remote := originManifest(t)
+	remote, readErr := originManifest(t)
+	require.NoError(t, readErr, "the origin's main ref must be readable: a swallowed read error hides where the state push landed")
 	require.NotEmpty(t, remote, "the proven partial state must be pushed to the origin before the outcome error is returned")
 	remotePath := filepath.Join(t.TempDir(), "remote-manifest.yaml")
 	require.NoError(t, os.WriteFile(remotePath, []byte(remote), 0o644))
@@ -165,6 +193,27 @@ func TestFinalizeCommand_PartialFailurePersistsProvenStateToOrigin(t *testing.T)
 	require.Equal(t, "1010", remoteState.State["test"].Deploys["app"].SHA, "the proven deploy row is recorded on the origin")
 	require.Equal(t, "1212", remoteState.State["prod"].SHA, "the failed prod hop holds its pointer on the origin")
 	require.NotContains(t, remoteState.State["prod"].Deploys, "app", "the failed hop records no deploy row on the origin")
+}
+
+// TestFinalizeCommand_PartialFailurePersistsProvenStateToOrigin proves the
+// durable-failure contract of the generated finalize's --commit-push: on a
+// partial promotion (one hop proven, one failed), the proven changes reach
+// the origin BEFORE the original nonzero outcome is returned, cleanup is
+// skipped, and the failed environment's pointer is held on the remote.
+func TestFinalizeCommand_PartialFailurePersistsProvenStateToOrigin(t *testing.T) {
+	runPartialFailurePersistsProvenState(t)
+}
+
+// TestFinalizeCommand_PartialFailurePersistsProvenStateUnderPullRequestRefEnv
+// replays the persistence contract under an ambient hosted pull_request ref:
+// a hosted runner exports GITHUB_REF=refs/pull/<n>/merge, and a fixture that
+// let the child inherit it would push the state commit to that ref — off the
+// bare origin's main — instead of proving the write. The harness pins the
+// fixture's own trunk, so the state lands on main regardless of the
+// surrounding run's ref.
+func TestFinalizeCommand_PartialFailurePersistsProvenStateUnderPullRequestRefEnv(t *testing.T) {
+	t.Setenv("GITHUB_REF", "refs/pull/750/merge")
+	runPartialFailurePersistsProvenState(t)
 }
 
 // TestFinalizeCommand_PartialFailureSurfacesRealPersistenceErrors proves a
@@ -211,5 +260,8 @@ func TestFinalizeCommand_InvalidInputMakesNoWrites(t *testing.T) {
 
 	require.Error(t, childErr)
 	require.Contains(t, fmt.Sprint(childErr), "deploy result missing")
-	require.Empty(t, originManifest(t), "invalid input must not push anything: no origin state commit exists")
+	_, readErr := originManifest(t)
+	require.Error(t, readErr, "invalid input must not push anything: the origin's main ref must not exist")
+	require.Contains(t, readErr.Error(), "invalid object name 'refs/heads/main'",
+		"the refusal is precisely the absence of the origin's main state commit, not a reader failure")
 }

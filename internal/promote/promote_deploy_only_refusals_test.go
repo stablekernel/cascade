@@ -114,6 +114,40 @@ func TestPreflight_DeployOnlyHandshake_RefusesAmbiguousIdentifiers(t *testing.T)
 	require.Contains(t, err.Error(), "is ambiguous")
 }
 
+// TestPreflight_DeployOnlyHandshake_RefusesComposedPairKeyCollision proves
+// the runtime refusal of two (deploy, destination) pairs whose
+// independently distinct keys compose the same result variable: deploy
+// "api" in "b--c" and deploy "api--b" in "c" both fold to API__B__C, so the
+// pairs would share one DEPLOY_RESULT and one rollback key. The refusal
+// fires before any callback is planned; the same pairs over unambiguous
+// destinations plan cleanly.
+func TestPreflight_DeployOnlyHandshake_RefusesComposedPairKeyCollision(t *testing.T) {
+	_, err := deployOnlyRefusalHarness(t, func(c *config.TrunkConfig) {
+		c.Deploys[0].Name = "api"
+		c.Deploys[0].Workflow = ".github/workflows/deploy-api.yaml"
+		c.Deploys = append(c.Deploys, config.DeployConfig{
+			Name: "api--b", Workflow: ".github/workflows/deploy-api--b.yaml", Triggers: []string{"src/**"},
+		})
+		c.Environments = config.EnvNames("dev", "b--c", "c")
+	}, false, true, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "API__B__C")
+
+	_, err = deployOnlyRefusalHarness(t, func(c *config.TrunkConfig) {
+		c.Deploys[0].Name = "api"
+		c.Deploys[0].Workflow = ".github/workflows/deploy-api.yaml"
+		c.Deploys = append(c.Deploys, config.DeployConfig{
+			Name: "api--b", Workflow: ".github/workflows/deploy-api--b.yaml", Triggers: []string{"src/**"},
+		})
+		c.Environments = config.EnvNames("dev", "b", "c")
+	}, false, true, map[string]*config.EnvState{
+		"dev": {SHA: "1010", Version: "v1.0.0-rc.2"},
+		"b":   {SHA: "1111", Version: "v1.0.0-rc.1"},
+		"c":   {SHA: "1212", Version: "v1.0.0-rc.0"},
+	})
+	require.NoError(t, err)
+}
+
 // TestPreflight_DeployOnlyHandshake_RefusesReservedOverrides proves an
 // operator-wired environment or sha input is refused: it would override the
 // per-hop identity the graph binds with one static value on every hop.

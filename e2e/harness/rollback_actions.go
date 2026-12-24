@@ -91,7 +91,7 @@ func (r *Runner) executeRollback(ctx context.Context, rollback *RollbackStep, co
 		return fmt.Errorf("failed to run rollback workflow: %w", err)
 	}
 
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Handle expected failures (mirrors executePromote's ExpectFailure path).
 	if rollback.ExpectFailure {

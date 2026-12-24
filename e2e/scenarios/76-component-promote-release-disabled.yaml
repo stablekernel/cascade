@@ -12,21 +12,30 @@ description: |
   changelog, no release object create/update/prerelease/publish, no publish
   callback), while app's carries the full release flow.
 
-  At runtime, chart's promotion must advance chart's real prod state (its RC
-  version carries through unchanged — stripping an RC suffix is itself a
-  release-management action) without creating any release record:
-  ci.latest_release stays absent after chart's cycle and chart's prod leaf
-  lands on its own chart-0.1.0-rc.0 line. app's cycle then publishes normally
-  (app-0.1.0 on the release record) and chart's prod leaf survives untouched.
+  At runtime, chart's promotion must advance chart's real prod state without
+  creating any release record: ci.latest_release stays absent after chart's
+  cycle and chart's prod leaf lands on its own chart-0.1.0-rc.0 line. app's
+  cycle then publishes normally (app-0.1.0 on the release record) and chart's
+  prod leaf survives untouched — asserted on app's publish step itself, the
+  actual transition, not on a later no-op commit.
+
+  Version note: chart's tags never exist in this scenario, so its version
+  calculation has an empty current and base on every orchestration and the
+  no-tags floor chart-0.1.0-rc.0 is the version on dev, test and prod alike.
+  The hops are therefore NOT distinguished by version: each promotion binds
+  its own per-hop revision (state sha and the deploy leaf's sha, asserted
+  exactly), and the deploy receipts pin the exact revision each callback
+  received. The prod hop's receipt (replicas=1 = test's prior revision,
+  never dev's new one) is the crosswire discriminator: a graph that pointed
+  prod's deploy at another hop's plan output would log replicas=2 while the
+  recorded state could still look per-hop. State assertions alone cannot
+  catch that; the receipt can.
 
   The deploy receipt is the per-hop runtime proof: chart's deploy callback
   probes the promoted revision's chart values over the per-scenario gitea
-  alias and logs the replicas value it actually received, so each hop's
-  assertion pins the revision that hop really deployed. The prod hop's line
-  (replicas=1 = test's prior revision, never dev's new one) is the crosswire
-  discriminator: a graph that pointed prod's deploy at another hop's plan
-  output would log replicas=2 while the recorded state could still look
-  per-hop. State assertions alone cannot catch that; the receipt can.
+  alias and logs the replicas value and the exact deploy SHA it actually
+  received, so each hop's assertion pins the revision that hop really
+  deployed.
 
   Compensation is NOT asserted at runtime here: under act v0.2.99 a failed
   reusable-workflow job skips every later stage of the plan, so a rollback
@@ -126,7 +135,7 @@ steps:
                     git clone --quiet --no-checkout "http://gitea:3000/${GITHUB_REPOSITORY}.git" /tmp/receipt
                     git -C /tmp/receipt fetch --quiet origin "$DEPLOY_SHA"
                     replicas=$(git -C /tmp/receipt show "$DEPLOY_SHA:services/chart/values.yaml" | grep -E '^replicas:' | awk '{print $2}')
-                    echo "chart-deploy-receipt environment=$DEPLOY_ENV replicas=$replicas"
+                    echo "chart-deploy-receipt environment=$DEPLOY_ENV replicas=$replicas sha=$DEPLOY_SHA"
 
   # Confirm the multi-component generate then verify roundtrip is drift-free, so
   # the per-component workflows executed below are the pristine generated output.
@@ -136,13 +145,35 @@ steps:
       regenerate: true
       expect_exit: 0
 
+  # app's orchestration runs immediately after verify, BEFORE the generated-
+  # shape commit below: the orchestrate's own state write is an intervening
+  # trunk commit, and a chart promotion whose release SHA anchors on it must
+  # not count that write as chart history. Cutting app's line first keeps
+  # every later chart hop anchored on genuine chart edits (commit2, commit3).
+  - name: "Orchestrate app to cut its dev prerelease"
+    action: orchestrate
+    orchestrate:
+      component: app
+    expect:
+      state:
+        app-dev:
+          component: app
+          env: dev
+          sha: commit1
+          version: "app-0.1.0-rc.0"
+
+  # A genuine chart edit (a comment retaining replicas: 1): the first chart
+  # promotion must run THIS revision (commit2), not the app state write that
+  # precedes it. The generated-shape assertions below are unchanged.
   - name: "Generated shape: chart promotes without release management, app keeps it"
     action: commit
     commit:
       message: "chore: trigger generation assertions"
       files:
         services/chart/values.yaml: |
+          # generated-shape probe: content-identical to the seed
           replicas: 1
+
     expect:
       workflow_files:
         - path: ".github/workflows/promote-chart.yaml"
@@ -162,16 +193,17 @@ steps:
             - "- name: Publish Release"
             - "- name: Generate Changelog"
 
-  # Cut both components' dev prereleases on their own version lines.
-  - name: "Orchestrate app to cut its dev prerelease"
-    action: orchestrate
-    orchestrate:
-      component: app
-
   - name: "Orchestrate chart to cut its dev prerelease"
     action: orchestrate
     orchestrate:
       component: chart
+    expect:
+      state:
+        chart-dev:
+          component: chart
+          env: dev
+          sha: commit2
+          version: "chart-0.1.0-rc.0"
 
   # Promote chart one default step: dev → test. With release management
   # disabled there is no publish boundary: the version carries through with
@@ -190,29 +222,48 @@ steps:
         chart-test:
           component: chart
           env: test
+          sha: commit2
           version: "chart-0.1.0-rc.0"
+          deploys:
+            chart:
+              sha: commit2
         release:
+          wiped: true
+        # Sibling invariance and release absence on THIS transition: chart's
+        # promotion must not touch app's recorded dev leaf, and a disabled
+        # component grows no release-marker row of its own.
+        app-dev:
+          component: app
+          env: dev
+          unchanged: true
+        chart-release:
+          component: chart
+          env: release
           wiped: true
       manifest:
         not_contains:
           - "latest_release"
+      tags:
+        deleted:
+          - "chart-0.1.0-rc.0"
+          - "chart-0.1.0"
       # The deploy receipt proves the callback received test's own hop
-      # revision (the seeded values.yaml), not a broadcast or aggregate
-      # revision. A graph that crosswired the hop's sha binding would log a
-      # different replicas value here while the recorded state above could
-      # still look right.
-      expect_log: "chart-deploy-receipt environment=test replicas=1"
+      # revision (the seeded values.yaml at commit2), not a broadcast or
+      # aggregate revision. A graph that crosswired the hop's sha binding
+      # would log a different replicas value here while the recorded state
+      # above could still look right.
+      require_logs:
+        - "chart-deploy-receipt environment=test replicas=1 sha=commit2"
 
   # Advance chart's dev revision, then promote again: the second default
   # promotion must bind each hop to its own revision — test receives the NEW
   # dev revision while prod receives test's PRIOR one. A plan that broadcast
-  # dev's revision to every hop would land chart-0.1.1-rc.0 on prod; the
-  # per-hop contract lands chart-0.1.0-rc.0 there. The prod hop's receipt is
-  # the runtime crosswire discriminator: a graph that pointed prod's deploy at
-  # dev's or test's plan output would log replicas=2 here — while the recorded
-  # state below could still look per-hop. Both receipt lines (test replicas=2
-  # and prod replicas=1) land in this one run's logs; the prod line is the one
-  # a crosswired binding gets wrong.
+  # dev's revision to every hop would land commit3 on prod; the per-hop
+  # contract lands commit2 there. Both receipts are required in one run's
+  # logs: test's (replicas=2 at commit3) and prod's (replicas=1 at commit2) —
+  # the prod line is the one a crosswired binding gets wrong. The version
+  # stays at the no-tags floor on every leaf; the hops are distinguished by
+  # the exact per-hop SHAs and these receipts.
   - name: "Advance chart on trunk"
     action: commit
     commit:
@@ -225,6 +276,13 @@ steps:
     action: orchestrate
     orchestrate:
       component: chart
+    expect:
+      state:
+        chart-dev:
+          component: chart
+          env: dev
+          sha: commit3
+          version: "chart-0.1.0-rc.0"
 
   - name: "Promote chart again: each hop deploys its own revision"
     action: promote
@@ -237,18 +295,53 @@ steps:
         chart-test:
           component: chart
           env: test
-          version: "chart-0.1.1-rc.0"
+          sha: commit3
+          version: "chart-0.1.0-rc.0"
+          deploys:
+            chart:
+              sha: commit3
         chart-prod:
           component: chart
           env: prod
+          sha: commit2
           version: "chart-0.1.0-rc.0"
-      expect_log: "chart-deploy-receipt environment=prod replicas=1"
+          deploys:
+            chart:
+              sha: commit2
+        # Sibling invariance and release absence on THIS transition too: the
+        # second chart promotion leaves app's dev leaf untouched and grows no
+        # chart release-marker row.
+        app-dev:
+          component: app
+          env: dev
+          unchanged: true
+        chart-release:
+          component: chart
+          env: release
+          wiped: true
+      manifest:
+        not_contains:
+          - "latest_release"
+      tags:
+        deleted:
+          - "chart-0.1.0-rc.0"
+          - "chart-0.1.0"
+      # Both receipts, both required, any order: the all-required list cannot
+      # be satisfied by one line, so a broadcast (one callback identity for
+      # both hops) or a swapped binding (either hop at the other's revision)
+      # fails here.
+      require_logs:
+        - "chart-deploy-receipt environment=test replicas=2 sha=commit3"
+        - "chart-deploy-receipt environment=prod replicas=1 sha=commit2"
 
   # Promote app from dev to prod with release management enabled: the publish
   # boundary fires, the RC suffix is stripped for the release, and the release
   # record lands under app's own component subtree. rollback_on_failure is
   # explicitly false: app's test and prod destinations have no recorded
-  # pre-operation revision on this first promotion.
+  # pre-operation revision on this first promotion. Chart's leaves are
+  # asserted unchanged ON THIS STEP — the actual app publish transition —
+  # so sibling invariance is proven where the write risk exists, and the
+  # release pointer is app's own (chart keeps no release record at all).
   - name: "Promote app from dev to prod with release management"
     action: promote
     promote:
@@ -261,25 +354,51 @@ steps:
         app-prod:
           component: app
           env: prod
+          sha: commit1
           version: "app-0.1.0"
-      manifest:
-        contains:
-          - "latest_release"
-
-  # Chart's recorded prod state must survive app's promotion untouched.
-  - name: "Assert chart's prod leaf survived app's publish cycle"
-    action: commit
-    commit:
-      message: "chore: assert sibling isolation"
-      files:
-        services/app/feature.go: |
-          package main
-
-          func feature() {}
-    expect:
-      state:
+        # The publish transition's own rows: the test hop it crossed, the
+        # release marker it advanced (RC stripped), and the existing dev leaf
+        # preserved — all scoped to app's own subtree.
+        app-test:
+          component: app
+          env: test
+          sha: commit1
+          version: "app-0.1.0-rc.0"
+        app-release:
+          component: app
+          env: release
+          sha: commit1
+          version: "app-0.1.0"
+        app-dev:
+          component: app
+          env: dev
+          unchanged: true
+        # Pointer ownership: the published release pointer is app's own
+        # (latest_release.components.app at the stripped version), and the
+        # disabled component gains no pointer and no release-marker row — a
+        # publish that moved the pointer to chart fails here instead of
+        # passing on an unowned latest_release substring.
+        app-release-pointer:
+          component: app
+          env: latest_release
+          sha: commit1
+          version: "app-0.1.0"
+        chart-release-pointer:
+          component: chart
+          env: latest_release
+          wiped: true
+        chart-release:
+          component: chart
+          env: release
+          wiped: true
+        chart-test:
+          component: chart
+          env: test
+          unchanged: true
         chart-prod:
           component: chart
           env: prod
-          version: "chart-0.1.0-rc.0"
           unchanged: true
+      manifest:
+        contains:
+          - "latest_release"

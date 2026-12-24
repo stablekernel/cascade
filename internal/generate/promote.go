@@ -1313,12 +1313,36 @@ func (g *PromoteGenerator) buildDeployOnlyGraph() (*deployOnlyGraph, error) {
 		barriers:    make(map[string]string),
 	}
 	seenJobIDs := make(map[string]string)
-	seenKeys := make(map[string]string)
-	takeKey := func(key, owner string) error {
-		if prev, ok := seenKeys[key]; ok {
-			return fmt.Errorf("release_build.disabled promotion: identifier %q is ambiguous: %q and %q fold to the same env var key; rename one so every deploy and environment has a distinct key", key, prev, owner)
+	// newKeySet returns one fold-refusal domain over (key, owner) pairs: the
+	// shared check every identifier namespace reuses. Deploy keys and
+	// environment keys share one domain (they always have); composed pair
+	// keys get their own, because a deploy's bare key and a pair's composed
+	// key live in different variable families and must not over-refuse each
+	// other.
+	newKeySet := func(domain string) func(string, string) error {
+		seen := make(map[string]string)
+		return func(key, owner string) error {
+			if prev, ok := seen[key]; ok {
+				return fmt.Errorf("release_build.disabled promotion: identifier %q is ambiguous: %q and %q fold to the same %s; rename one so every deploy and environment has a distinct key", key, prev, owner, domain)
+			}
+			seen[key] = owner
+			return nil
 		}
-		seenKeys[key] = owner
+	}
+	takeKey := newKeySet("env var key")
+	takePairKey := newKeySet("composed pair key")
+	// claimJob registers one emitted job id. GitHub folds job keys
+	// case-insensitively and refuses duplicate ones at parse, so the fold is
+	// case-insensitive, and the catalogue covers every emitted id — a retry
+	// shim is named after its base (<base>-retry-1), so a destination literally
+	// named "test-retry-1" produces a base id equal to the plain destination's
+	// first shim, and a pair's compensation job is named the same way.
+	claimJob := func(jobID, owner string) error {
+		key := strings.ToLower(jobID)
+		if prev, ok := seenJobIDs[key]; ok {
+			return fmt.Errorf("release_build.disabled promotion: job id %q from %s collides with %s; rename one so every emitted job id is distinct case-insensitively", jobID, owner, prev)
+		}
+		seenJobIDs[key] = owner
 		return nil
 	}
 	for _, d := range g.config.Deploys {
@@ -1331,6 +1355,9 @@ func (g *PromoteGenerator) buildDeployOnlyGraph() (*deployOnlyGraph, error) {
 			return nil, err
 		}
 		graph.barriers[env] = "barrier-" + env
+		if err := claimJob(graph.barriers[env], "the barrier for environment "+env); err != nil {
+			return nil, err
+		}
 		for i := range g.config.Deploys {
 			d := &g.config.Deploys[i]
 			pair := deployOnlyPair{
@@ -1341,10 +1368,26 @@ func (g *PromoteGenerator) buildDeployOnlyGraph() (*deployOnlyGraph, error) {
 				jobID:     fmt.Sprintf("deploy-%s-to-%s", d.Name, env),
 			}
 			pair.barrierID = graph.barriers[env]
-			if prev, ok := seenJobIDs[pair.jobID]; ok {
-				return nil, fmt.Errorf("release_build.disabled promotion: job id %q from deploy %q in %q collides with %s; rename one so every (deploy, environment) pair has a distinct job id", pair.jobID, d.Name, env, prev)
+			// The full composed pair key: the finalize reads one
+			// DEPLOY_RESULT_<DEPLOY>__<ENV> variable per pair, so two pairs
+			// whose distinct halves join identically (deploy "api" in "b--c"
+			// and deploy "api--b" in "c") would share one result variable and
+			// one rollback key. The composed collision is refused alongside the
+			// per-half ones, and the same check rides the runtime handshake.
+			if err := takePairKey(pair.deployKey+"__"+pair.envKey, "deploy "+d.Name+" in "+env); err != nil {
+				return nil, err
 			}
-			seenJobIDs[pair.jobID] = "deploy " + d.Name + " in " + env
+			if err := claimJob(pair.jobID, "deploy "+d.Name+" in "+env); err != nil {
+				return nil, err
+			}
+			for _, shim := range retryShimJobIDs(pair.jobID, d.Retries) {
+				if err := claimJob(shim, "a retry of deploy "+d.Name+" in "+env); err != nil {
+					return nil, err
+				}
+			}
+			if err := claimJob("rollback-"+d.Name+"-to-"+env, "the compensation for deploy "+d.Name+" in "+env); err != nil {
+				return nil, err
+			}
 			graph.pairsByDest[env] = append(graph.pairsByDest[env], pair)
 			graph.pairList = append(graph.pairList, pair)
 		}
@@ -1398,7 +1441,8 @@ func validateDeployOnlyConfig(cfg *config.TrunkConfig) error {
 // (matrix-only fail-fast/max-parallel semantics), an operator-wired reserved
 // input (which would override the per-hop identity the graph binds), and
 // ambiguous identifier mappings (two deploys or environments folding to the
-// same env var key, or two pairs producing the same job id). Called with the
+// same env var key, two pairs composing the same DEPLOY_RESULT key, or two
+// emitted job ids colliding case-insensitively). Called with the
 // graph construction, so a single-environment disabled manifest that keeps
 // the shared matrix shape is not refused for shapes that shape can
 // represent.
@@ -1972,7 +2016,12 @@ func (g *PromoteGenerator) writePerEnvDeployJobs(sb *strings.Builder, d *config.
 // preflight emitted instead of a matrix context.
 func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.DeployConfig, outputName, env, envKey string) {
 	declared := g.declaredDeployInputs(d.Workflow, d.Inputs, d.SupportsDryRun)
-	sb.WriteString("    with:\n")
+	// The block is buffered and emitted only when at least one input lands:
+	// GitHub rejects an empty with: mapping on a reusable-workflow call, so a
+	// callee declaring no inputs must get no with: block at all. The enabled
+	// fan-out keeps the historical bare with: line byte-for-byte; the
+	// omission is a disabled-graph repair only.
+	var withLines []string
 	// The job stands for exactly this environment, which the gate already
 	// proved is in the promotion, so the environment input is the literal -
 	// but only for a callee that declares it, so the with: block never passes
@@ -1980,10 +2029,10 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	// wires environment explicitly so the block never emits a duplicate
 	// mapping key (the input loop below covers it).
 	if _, ok := d.Inputs["environment"]; !ok && declared["environment"] {
-		fmt.Fprintf(sb, "      environment: %s\n", env)
+		withLines = append(withLines, fmt.Sprintf("      environment: %s", env))
 	}
 	if _, ok := d.Inputs["sha"]; !ok && declared["sha"] {
-		fmt.Fprintf(sb, "      sha: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).sha }}\n", outputName, envKey)
+		withLines = append(withLines, fmt.Sprintf("      sha: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).sha }}", outputName, envKey))
 	}
 	// When the callback declares the dry_run input, forward the dispatch
 	// input so it can emulate internally (#705's declared-inputs rule, the
@@ -1992,7 +2041,7 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	// mapping key (the input loop below threads it from the per-environment
 	// JSON, the fan-out's counterpart of the matrix entry).
 	if _, ok := d.Inputs["dry_run"]; !ok && declared["dry_run"] {
-		sb.WriteString("      dry_run: ${{ github.event.inputs.dry_run == 'true' }}\n")
+		withLines = append(withLines, "      dry_run: ${{ github.event.inputs.dry_run == 'true' }}")
 	}
 	// Passthrough-expression inputs (e.g. ${{ vars.X }}) survive verbatim, as
 	// on the matrix path - and, like every operator-wired input on both paths,
@@ -2006,7 +2055,7 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 		if !declared[name] {
 			continue
 		}
-		fmt.Fprintf(sb, "      %s: %s\n", name, passthroughInputValue(d, name))
+		withLines = append(withLines, fmt.Sprintf("      %s: %s", name, passthroughInputValue(d, name)))
 	}
 	// Remaining inputs (literals, resolved state.* refs, and the values the
 	// matrix path keyed on matrix.*) read from the per-environment JSON,
@@ -2023,8 +2072,18 @@ func (g *PromoteGenerator) writePerEnvWithInputs(sb *strings.Builder, d *config.
 	}
 	sort.Strings(inputNames)
 	for _, inputName := range inputNames {
-		fmt.Fprintf(sb, "      %s: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).%s }}\n",
-			inputName, outputName, envKey, inputName)
+		withLines = append(withLines, fmt.Sprintf("      %s: ${{ fromJSON(needs.preflight.outputs.deploy_%s_inputs_%s).%s }}",
+			inputName, outputName, envKey, inputName))
+	}
+	if len(withLines) == 0 {
+		if !g.releaseDisabled() {
+			sb.WriteString("    with:\n")
+		}
+		return
+	}
+	sb.WriteString("    with:\n")
+	for _, line := range withLines {
+		sb.WriteString(line + "\n")
 	}
 }
 

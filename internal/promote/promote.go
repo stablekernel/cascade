@@ -355,12 +355,12 @@ func (p *Promoter) defaultPromotion() (*PromotionResult, error) {
 	// in the chain but isn't necessarily in the env list.
 	preState := make(map[string]*config.EnvState)
 	for _, env := range envs {
-		if state, ok := p.cicdFile.State[env]; ok {
+		if state, ok := p.cicdFile.State[env]; ok && state != nil {
 			stateCopy := *state
 			preState[env] = &stateCopy
 		}
 	}
-	if state, ok := p.cicdFile.State["release"]; ok {
+	if state, ok := p.cicdFile.State["release"]; ok && state != nil {
 		stateCopy := *state
 		preState["release"] = &stateCopy
 	}
@@ -703,6 +703,34 @@ func validateDeployOnlyRuntimeShape(cfg *config.TrunkConfig, promoResult *Promot
 			errs = append(errs, fmt.Sprintf("environment identifier %q is ambiguous: %q and %q fold to the same env var key; rename one", key, prev, name))
 		}
 		envKeys[key] = name
+	}
+	// Full composed pair keys: the graph reads one
+	// DEPLOY_RESULT_<DEPLOY>__<ENV> variable per (deploy, destination) pair,
+	// and two pairs whose distinct halves join identically — deploy "api" in
+	// "b--c" and deploy "api--b" in "c" — compose the same variable, so the
+	// finalize could not tell their results apart. Refused before any
+	// callback is dispatched or state recorded, mirroring the generation-time
+	// catalogue check over the same destination set (the ladder after its
+	// first entry).
+	pairKeys := make(map[string]string)
+	dests := cfg.PromotionLadderNames()
+	if len(dests) > 1 {
+		dests = dests[1:]
+	} else {
+		dests = nil
+	}
+	for i := range cfg.Deploys {
+		d := &cfg.Deploys[i]
+		deployKey := strings.ToUpper(strings.ReplaceAll(d.Name, "-", "_"))
+		for _, env := range dests {
+			envKey := strings.ToUpper(strings.ReplaceAll(env, "-", "_"))
+			composed := deployKey + "__" + envKey
+			owner := d.Name + " in " + env
+			if prev, ok := pairKeys[composed]; ok {
+				errs = append(errs, fmt.Sprintf("pair identifier %q is ambiguous: %q and %q compose the same result key; rename one so every (deploy, environment) pair has a distinct composed key", composed, prev, owner))
+			}
+			pairKeys[composed] = owner
+		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("release_build.disabled promotion refusers:\n  - %s", strings.Join(errs, "\n  - "))

@@ -422,8 +422,12 @@ func (p *Preflighter) checkDowngrade(promotions []EnvPromotion, result *Prefligh
 // skipped, so a manifest that never diverges never invokes the ancestry checker.
 func (p *Preflighter) checkPatchContainment(promotions []EnvPromotion, result *PreflightResult) error {
 	for _, promo := range promotions {
+		// An unrecorded destination (a component ladder env the parser's
+		// root-only seeding never recorded, or an explicit null row) carries no
+		// divergence fields: there is nothing to contain, so the guard is
+		// neutral there instead of dereferencing the missing row.
 		target := p.cicdFile.State[promo.Environment]
-		if !target.IsDiverged() {
+		if target == nil || !target.IsDiverged() {
 			continue
 		}
 
@@ -761,9 +765,19 @@ func (p *Preflighter) applyDeployOnlyHandshake(promoResult *PromotionResult, res
 				result.PairRollbackSHAs[name] = make(map[string]string)
 			}
 			result.PairRollbackSHAs[name][promo.Environment] = prior.deploySHAs[name]
+			// Missing prior state means no prior identity: a destination the
+			// promotion never reached (a component ladder declaring an env the
+			// parser's root-only seeding never recorded) has no row to read a
+			// prior version from. Leave the prior version empty instead of
+			// dereferencing the absent row — the empty rollback identity above
+			// and the finalize's absence checks treat that statelessness as
+			// first-promotion behavior, and a rollback-required request over
+			// it is refused below.
 			priorVersion := ""
-			if row := p.cicdFile.State[promo.Environment].Deploys[name]; row != nil {
-				priorVersion = row.Version
+			if envState := p.cicdFile.State[promo.Environment]; envState != nil {
+				if row := envState.Deploys[name]; row != nil {
+					priorVersion = row.Version
+				}
 			}
 			pairs = append(pairs, DeployPairPlan{
 				Environment:  promo.Environment,
