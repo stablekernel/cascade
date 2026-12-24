@@ -494,6 +494,22 @@ func Validate(cfg *TrunkConfig) []string {
 		errors = append(errors, validateChecksOnly(cfg)...)
 	}
 
+	// Release-disabled promotion pin contract (#750): a deploy-only promote
+	// workflow's preflight passes --require-deploy-only-v1, and the built-in
+	// default pin predates that flag, so an unpinned manifest would generate a
+	// workflow whose every promotion fails preflight before any deploy.
+	// Validated here so plan, generate-workflow, verify and --validate-only
+	// all enforce the same contract before any file is written, sharing the
+	// checks-only pin guard's conscious-pinning rule. Refused only where a
+	// promote workflow is really generated: checks-only installs no promote
+	// lane, a single-environment manifest keeps the release workflow, and
+	// with components: the root emits no repo-wide promote file, so each
+	// resolved component is judged on its own disabling below.
+	if !cfg.ChecksOnly && !cfg.HasComponents() && !cfg.IsSingleEnvironment() &&
+		!cfg.ReleaseEnabled() && cfg.CLIVersionUnpinned() {
+		errors = append(errors, deployOnlyPinRefusal())
+	}
+
 	// Component-scope closure: every rule above runs against the top-level
 	// manifest, but the generator consumes each component's RESOLVED
 	// (shared-defaults-plus-overrides) configuration, so a per-component
@@ -518,10 +534,29 @@ func Validate(cfg *TrunkConfig) []string {
 				}
 				errors = append(errors, fmt.Sprintf("components.%s: %s", name, e))
 			}
+			// A multi-environment manifest emits a promote-<name>.yaml for EVERY
+			// component regardless of the component's own resolved environment
+			// count, and a disabled resolved config's preflight carries
+			// --require-deploy-only-v1. The recursive pass above exempts a
+			// single-environment resolved config (a single-environment ROOT keeps
+			// the release workflow), so the contract is re-judged here on the
+			// root's promote-surface decision.
+			if !cfg.ChecksOnly && !cfg.IsSingleEnvironment() &&
+				resolved.Config.IsSingleEnvironment() &&
+				!resolved.Config.ReleaseEnabled() && resolved.Config.CLIVersionUnpinned() {
+				errors = append(errors, fmt.Sprintf("components.%s: %s", name, deployOnlyPinRefusal()))
+			}
 		}
 	}
 
 	return errors
+}
+
+// deployOnlyPinRefusal is the shared error for the release-disabled
+// promotion pin contract (#750). It names what to set: an explicit cli_version
+// carrying deploy-only promotion support, or re-enabling release management.
+func deployOnlyPinRefusal() string {
+	return fmt.Sprintf("release_build.disabled promotion requires an explicit cli_version pinned to a cascade release that includes deploy-only promotion support; leaving it unset resolves to the built-in default %s, which predates this mode, so the generated preflight would pass --require-deploy-only-v1 to a CLI that rejects the flag and every promotion would fail before any deploy. Set cli_version to a cascade release that ships deploy-only promotion, or re-enable release management", DefaultCLIVersion)
 }
 
 // validateChecksOnly enforces the checks-only contract (#732): at least one
@@ -585,7 +620,7 @@ func validateChecksOnly(cfg *TrunkConfig) []string {
 	// accepting the previous default pinned verbatim. The operator owns
 	// verifying the pinned release actually includes checks-only support, and
 	// the generated files fail closed on an incompatible CLI either way.
-	if cfg.CLIVersion == "" || cfg.CLIVersion == "latest" {
+	if cfg.CLIVersionUnpinned() {
 		errs = append(errs, fmt.Sprintf("checks_only requires an explicit cli_version pinned to a cascade release that includes checks-only support; leaving it unset resolves to the built-in default %s, which predates this mode", DefaultCLIVersion))
 	}
 

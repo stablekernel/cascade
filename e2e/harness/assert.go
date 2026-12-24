@@ -20,6 +20,24 @@ type WorkflowRunResult struct {
 	Preflight *PreflightResult
 }
 
+// matchRequireLogs returns every wanted substring absent from logs, in the
+// order given. All entries are required and their order is irrelevant: a
+// receipt list proves a set of runtime markers, not a sequence. Each entry's
+// commit aliases are expanded to the SHAs they recorded before matching, so
+// a receipt can pin the exact revision a callback received.
+func matchRequireLogs(logs string, want []string, ctx *ExecutionContext) []string {
+	var missing []string
+	for _, entry := range want {
+		if ctx != nil {
+			entry = ctx.ExpandRefs(entry)
+		}
+		if !strings.Contains(logs, entry) {
+			missing = append(missing, entry)
+		}
+	}
+	return missing
+}
+
 // PreflightResult mirrors the promote preflight output for assertion
 type PreflightResult struct {
 	HasBreaking bool

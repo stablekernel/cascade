@@ -2,6 +2,8 @@ package harness
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -119,6 +121,31 @@ func (c *ExecutionContext) ResolveSHA(ref string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.commits[ref]
+}
+
+// ExpandRefs replaces every known commit alias (commit1, commit2, ...) in s
+// with the SHA it recorded, longest alias first so commit10 never truncates
+// to commit1's expansion. An alias with no recorded SHA is left verbatim, so
+// an entry written before the aliased commit exists fails on its literal
+// text instead of silently matching an empty expansion. Receipt assertions
+// use this to pin the exact revision a callback received without the
+// scenario knowing the SHA up front.
+func (c *ExecutionContext) ExpandRefs(s string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	aliases := make([]string, 0, len(c.commits))
+	for ref := range c.commits {
+		aliases = append(aliases, ref)
+	}
+	sort.Slice(aliases, func(i, j int) bool { return len(aliases[i]) > len(aliases[j]) })
+	for _, ref := range aliases {
+		sha := c.commits[ref]
+		if sha == "" {
+			continue
+		}
+		s = strings.ReplaceAll(s, ref, sha)
+	}
+	return s
 }
 
 // GetCommitCount returns the number of commits tracked, counting every SHA

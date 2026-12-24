@@ -10,6 +10,90 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// finalizeHandshakeManifest writes a manifest whose release management is
+// disabled (release_build.disabled: true) with a populated three-env ladder,
+// so a finalize has a real plan to refuse once the handshake is not
+// acknowledged.
+func finalizeHandshakeManifest(t *testing.T) string {
+	t.Helper()
+	configPath := filepath.Join(t.TempDir(), "manifest.yaml")
+	manifestContent := `ci:
+  config:
+    trunk_branch: main
+    environments:
+      - dev
+      - test
+      - prod
+    cli_version: v1.2.3
+    release_build:
+      disabled: true
+    builds:
+      - name: app
+        workflow: .github/workflows/build-app.yaml
+        triggers:
+          - src/**
+    deploys:
+      - name: app
+        workflow: .github/workflows/deploy-app.yaml
+        triggers:
+          - src/**
+  state:
+    dev:
+      sha: "1010"
+      version: v1.0.0-rc.2
+    test:
+      sha: "1111"
+      version: v1.0.0-rc.1
+    prod:
+      sha: "1212"
+      version: v1.0.0-rc.0
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(manifestContent), 0644))
+	return configPath
+}
+
+// TestFinalizeCommand_DisabledManifestRequiresDeployOnlyHandshake proves the
+// other half of the upgrade matrix: an old generated workflow running a new
+// binary invokes finalize without the handshake, and that finalization is
+// refused at the command boundary before any state work — the deploy-only
+// per-hop plan cannot be applied by a caller that never acknowledged it. With
+// the flag the refusal is gone (the handshake's own binding checks take over
+// and demand the plan digest next).
+func TestFinalizeCommand_DisabledManifestRequiresDeployOnlyHandshake(t *testing.T) {
+	run := func(extra ...string) (string, error) {
+		configPath := finalizeHandshakeManifest(t)
+		result := `{"success":true,"mode":"default","final_env":"test","promotions":[{"environment":"test","source_env":"dev","sha":"1010","version":"v1.0.0-rc.2","needs_deploy":true,"expected_deploys":["app"],"rollback_sha":"1111"}]}`
+		cmd := NewCommand()
+		args := append([]string{
+			"finalize",
+			"--config", configPath,
+			"--promotion-result", result,
+		}, extra...)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		after, readErr := os.ReadFile(configPath)
+		require.NoError(t, readErr)
+		return string(after), err
+	}
+
+	before, _ := run()
+	_, err := run()
+	require.Error(t, err, "a disabled manifest must not finalize without the handshake")
+	require.Contains(t, err.Error(), "--require-deploy-only-v1")
+	require.Contains(t, err.Error(), "release_build.disabled")
+
+	// The refusal ran before any state work: the manifest is byte-identical.
+	after, _ := run()
+	require.Equal(t, before, after, "a refused finalization must not touch the manifest")
+
+	// With the flag the gate passes; the handshake's own checks demand the
+	// plan digest next (a different refusal, proving ordering).
+	_, err = run("--require-deploy-only-v1")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--plan-digest")
+	require.NotContains(t, err.Error(), "release_build.disabled preflight")
+}
+
 func TestReadDeployResultsFromEnv(t *testing.T) {
 	// readDeployResultsFromEnv reads DEPLOY_RESULT_<NAME> env vars; deploy
 	// names with hyphens are converted to underscores in the env key.
