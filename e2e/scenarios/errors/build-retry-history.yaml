@@ -65,6 +65,13 @@ steps:
   - name: "First orchestrate: build fails, state still records the attempt"
     action: orchestrate
     expect_failure: true
+    # act stops at a failed reusable callback (GitHub does not), so this step
+    # runs the generated workflow from a temporary copy in which the build-app
+    # call is replaced by the callee's own body: finalize then runs, records
+    # the attempt, and fails the final gate, which is what the assertions
+    # below observe. The passing-build steps keep the real reusable callback.
+    orchestrate:
+      inline_callback: build-app
     # The Update Manifest step commits state even on this failed run; opt in to
     # the post-failure re-sync so the assertion below reads the PERSISTED
     # manifest from Gitea, not the previous step's stale context.
@@ -82,6 +89,10 @@ steps:
   - name: "Re-dispatch after the failed run's state commit: the build must RE-RUN"
     action: orchestrate
     expect_failure: true
+    # Same inline form as the first orchestrate, for the same act limitation:
+    # this step asserts the re-dispatch's job outcome after finalize ran.
+    orchestrate:
+      inline_callback: build-app
     # Same re-sync: this step's assertion is about the re-dispatch's job
     # outcome, but the sync keeps the context truthful for the steps below.
     sync_state_on_failure: true

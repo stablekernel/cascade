@@ -210,28 +210,12 @@ func (g *GiteaContainer) Terminate(ctx context.Context) error {
 }
 
 // CreateRepo creates a new repository in Gitea
-// CreateRepo creates a new repository in Gitea, auto-initialized with an
-// independent root commit on main.
 func (g *GiteaContainer) CreateRepo(ctx context.Context, name string) (*Repo, error) {
-	return g.createRepo(ctx, name, true)
-}
-
-// CreateRepoEmpty creates a new repository in Gitea with no initial commit.
-// An empty origin accepts an ordinary push as its first fast-forward, so a
-// caller seeding an exact existing history needs no force push, no reset and
-// never collides with an auto-initialized independent root.
-func (g *GiteaContainer) CreateRepoEmpty(ctx context.Context, name string) (*Repo, error) {
-	return g.createRepo(ctx, name, false)
-}
-
-func (g *GiteaContainer) createRepo(ctx context.Context, name string, autoInit bool) (*Repo, error) {
 	payload := map[string]interface{}{
-		"name":      name,
-		"private":   false,
-		"auto_init": autoInit,
-	}
-	if autoInit {
-		payload["default_branch"] = "main"
+		"name":           name,
+		"private":        false,
+		"auto_init":      true,
+		"default_branch": "main",
 	}
 
 	body, err := json.Marshal(payload)
@@ -411,10 +395,8 @@ func (g *GiteaContainer) GetBranchSHA(ctx context.Context, repo *Repo, branch st
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		// Fixed category only: the response body can carry arbitrary text
-		// (error pages, proxy banners), which must never flow into error
-		// strings that tests and diagnostics print.
-		return "", fmt.Errorf("failed to get branch info: %s", resp.Status)
+		respBody, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("failed to get branch info: %s - %s", resp.Status, string(respBody))
 	}
 
 	var result struct {

@@ -735,3 +735,54 @@ func TestAssertState_UnchangedComparesRecords(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildMismatches_SuccessfulSHA pins the successful_sha comparison inside
+// buildMismatches, on both assertion paths' shared helper: a proven build's
+// marker must match the persisted hash — resolved through a commit alias
+// exactly like the sha comparison — and a stale or missing marker must fail.
+// Disabling the comparison turns every subtest red.
+func TestBuildMismatches_SuccessfulSHA(t *testing.T) {
+	t.Run("matching marker resolved through a commit alias passes", func(t *testing.T) {
+		ctx := NewExecutionContext()
+		ctx.RecordCommit("commit2", "deadbeef00000000000000000000000000000000")
+		got := buildMismatches(ctx, "prerelease",
+			map[string]*BuildExpect{
+				"app": {SHA: "commit2", SuccessfulSHA: "commit2"},
+			},
+			map[string]*BuildState{
+				"app": {SHA: "deadbeef00000000000000000000000000000000", SuccessfulSHA: "deadbeef00000000000000000000000000000000"},
+			})
+		assert.Empty(t, got, "a proven build whose marker matches its persisted hash must not mismatch")
+	})
+
+	t.Run("stale marker fails", func(t *testing.T) {
+		ctx := NewExecutionContext()
+		ctx.RecordCommit("commit2", "deadbeef00000000000000000000000000000000")
+		got := buildMismatches(ctx, "prerelease",
+			map[string]*BuildExpect{
+				"app": {SuccessfulSHA: "commit2"},
+			},
+			map[string]*BuildState{
+				"app": {SHA: "deadbeef00000000000000000000000000000000", SuccessfulSHA: "stale000000000000000000000000000000000"},
+			})
+		require.Len(t, got, 1, "a stale successful_sha marker must fail the comparison")
+		assert.Contains(t, got[0], "successful_sha")
+		assert.Contains(t, got[0], "deadbeef00000000000000000000000000000000")
+		assert.Contains(t, got[0], "stale000000000000000000000000000000000")
+	})
+
+	t.Run("missing marker fails", func(t *testing.T) {
+		ctx := NewExecutionContext()
+		ctx.RecordCommit("commit2", "deadbeef00000000000000000000000000000000")
+		got := buildMismatches(ctx, "prerelease",
+			map[string]*BuildExpect{
+				"app": {SuccessfulSHA: "commit2"},
+			},
+			map[string]*BuildState{
+				"app": {SHA: "deadbeef00000000000000000000000000000000"},
+			})
+		require.Len(t, got, 1, "a build record without any successful_sha marker must fail the comparison")
+		assert.Contains(t, got[0], "successful_sha")
+		assert.Contains(t, got[0], `got ""`)
+	})
+}

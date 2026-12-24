@@ -1687,7 +1687,9 @@ func (g *HotfixGenerator) writeFinalizeJob(sb *strings.Builder) {
 	// (#707). The artifact flag is passed only for a build whose callback
 	// declares an artifact_id output, as orchestrate's state write does: the
 	// build job has no such output otherwise, and GitHub rejects the
-	// expression. An empty value at runtime is ignored by finalize. For a
+	// expression. An empty value at runtime clears the previously recorded
+	// artifact id, so a successful rebuild without an id never leaves the
+	// state pointing at the image from before the hotfix (#707). For a
 	// matrix build, GitHub keeps one leg's output, so the recorded artifact
 	// is that leg's, the same limit orchestrate's state write has.
 	for i := range g.config.Builds {

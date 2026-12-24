@@ -15,15 +15,11 @@ import (
 
 // MultiStepScenario represents a full lifecycle E2E test with multiple steps
 type MultiStepScenario struct {
-	Name        string `yaml:"name"`
-	Description string `yaml:"description"`
-	// SourcePath is the discovery-relative path the scenario was parsed from.
-	// It is set by DiscoverMultiStepScenarios, never read from YAML, and keys
-	// the fixture-scoped paired inline-callback registry (inline_pair.go).
-	SourcePath string      `yaml:"-"`
-	Config     Config      `yaml:"config"`
-	Setup      *SetupState `yaml:"setup,omitempty"` // Optional initial state
-	Steps      []Step      `yaml:"steps"`
+	Name        string      `yaml:"name"`
+	Description string      `yaml:"description"`
+	Config      Config      `yaml:"config"`
+	Setup       *SetupState `yaml:"setup,omitempty"` // Optional initial state
+	Steps       []Step      `yaml:"steps"`
 	// OwnRepo runs generation in cascade's own-repo mode (`cascade generate-workflow
 	// --own-repo`), the variant cascade's own manifest uses for its rc-cut release
 	// plumbing (tag-only manage-release + the non-triggering GITHUB_TOKEN
@@ -272,6 +268,21 @@ type OrchestrateStep struct {
 	// A bare source grep for the absent "push:" string cannot distinguish a
 	// suppressed trigger from a malformed on: block that would still fire.
 	ExpectNoRun bool `yaml:"expect_no_run,omitempty"`
+	// InlineCallback names one job in the generated orchestrate workflow whose
+	// reusable `uses:` call is replaced, in a temporary copy of the workflow
+	// staged outside the tracked tree, by the callee's own runs-on and steps.
+	// act stops at a failed reusable callback (the finalize job never starts),
+	// GitHub does not, so this lets a failing-build scenario reach finalize and
+	// assert the state write and the final failure gate. The copy runs in the
+	// same repository, at the same commit, under the same event and SHA as the
+	// ordinary run; every other job is untouched. The step fails with a clear
+	// error, never a silent fallback, when the job is missing or is not a local
+	// ./.github/workflows/ callback; when the callee carries a top-level key
+	// other than name, on and jobs, has more than one job, or declares outputs;
+	// or when the callee's runs-on or steps read the inputs or secrets context
+	// in any case or form. Ordinary text that merely contains the words is not
+	// a context use and is not refused.
+	InlineCallback string `yaml:"inline_callback,omitempty"`
 }
 
 // RunWorkflowStep defines a "run_workflow" action: a generic act run of a chosen
@@ -764,7 +775,6 @@ func DiscoverMultiStepScenarios(dir string) ([]*MultiStepScenario, error) {
 
 		// Store relative path for test naming
 		relPath, _ := filepath.Rel(dir, path)
-		scenario.SourcePath = relPath
 		if scenario.Description != "" {
 			scenario.Description = relPath + ": " + scenario.Description
 		} else {
