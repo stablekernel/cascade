@@ -1,0 +1,219 @@
+name: "Draft status claims only proven deployments"
+description: |
+  The finalize job runs after successful setup even when a required build
+  failed, so its Manage Release step always executes. The draft status line
+  ("## Status: Deployed to Dev") is composed from the step's environment
+  input, so an unconditional environment handed a run whose only deployment
+  was skipped (its required build failed) would draft a claim that nothing
+  deployed. This scenario proves both sides of the #730 contract on real runs:
+  a successful deploy claims the environment, a run whose deploy was skipped
+  drafts with no claim (and still retains the draft and its failure reporting),
+  and a later healthy run claims the environment again.
+
+config:
+  trunk_branch: main
+  environments: [dev, prod]
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+  deploys:
+    - name: app
+      workflow: deploy.yaml
+      triggers: ["src/**"]
+      depends_on: [app]
+
+steps:
+  # Step 1: the build callback's inner job (id: build) exits zero, and the
+  # deploy callback depends on the build, so a src change runs both.
+  - name: "Commit source plus healthy build and deploy callbacks"
+    action: commit
+    commit:
+      message: "feat: add source, build and deploy callbacks"
+      files:
+        src/app.go: |
+          package main
+          func main() {}
+        # Inner job id "build" so act reports the deploy-able outcome under the
+        # name the generated needs: list expects.
+        .github/workflows/build.yaml: |
+          name: build
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                # The caller was generated while the harness stub declared
+                # dry_run, so it forwards github.event.inputs.dry_run to this
+                # reusable workflow. Declaring it optional keeps the committed
+                # pair valid (GitHub rejects undeclared reusable-workflow
+                # inputs at startup); act v0.2.99's local behavior differs, so
+                # the contract check runs on hosted CI.
+                dry_run:
+                  required: false
+                  type: boolean
+          jobs:
+            build:
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo "build ok"
+        .github/workflows/deploy.yaml: |
+          name: deploy
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                # Same generated-caller contract as build.yaml above.
+                dry_run:
+                  required: false
+                  type: boolean
+          jobs:
+            deploy:
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo "deploy ok"
+
+  # Step 2: positive case. The deploy ran, so the draft may claim the
+  # environment. The mock manage-release routes the resolved environment input
+  # into the log line through an environment variable (not the script text),
+  # so expect_log observes what the caller actually passed: the script echo
+  # carries only the variable name, so only the step's real stdout can contain
+  # the whole assertion string.
+  - name: "Orchestrate with a healthy deploy claims the environment"
+    action: orchestrate
+    expect:
+      # act keys jobs by the reusable workflow's inner job id (build/deploy),
+      # not the caller's build-app/deploy-app names — see the shared-inner-job
+      # note in promote/promote-rollback-runtime.yaml.
+      jobs:
+        build: success
+        deploy: success
+      releases:
+        - tag: "v0.1.0-rc.0"
+          prerelease: true
+          draft: true
+      tags:
+        exist: ["v0.1.0-rc.0"]
+      expect_log: "mock-manage-release environment=dev"
+
+  # Step 3: the build callback now exits non-zero on purpose. The commit also
+  # changes the watched source (src/**): a commit that touched only the
+  # workflow file would leave the trigger unmatched and the build skipped as
+  # unchanged, never exercising the failure path at all. The deploy depends
+  # on the build, so the deploy is skipped and the run concludes in
+  # failure (the finalize job's last failure check is intentional and stays).
+  - name: "Break the build callback"
+    action: commit
+    commit:
+      message: "feat: second change with a failing build"
+      files:
+        src/app.go: |
+          package main
+          func main() { panic("broken build") }
+        .github/workflows/build.yaml: |
+          name: build
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                # Same generated-caller contract as step 1's build.yaml.
+                dry_run:
+                  required: false
+                  type: boolean
+          jobs:
+            build:
+              runs-on: ubuntu-latest
+              steps:
+                - run: exit 1
+
+  # Step 4: the regression case. The deploy was skipped because its required
+  # build failed, so nothing deployed; the draft must carry the prerelease
+  # placeholder (no status line) instead of claiming dev.
+  #
+  # act stops a run when a reusable callback fails (GitHub does not), so
+  # without help this step would die inside the build call and finalize — the
+  # behavior under test — would never start. The inline form runs the
+  # generated workflow from a temporary copy in which the build-app call is
+  # replaced by the callee's own body (the same rewrite
+  # errors/build-retry-history.yaml uses): finalize runs, drafts with the
+  # prerelease placeholder, and its failure check concludes the run. It is
+  # added to THIS step only: the healthy steps keep the real reusable
+  # callbacks, so they also prove the un-inlined path still drafts correctly.
+  - name: "Orchestrate with a skipped deploy drafts without a claim"
+    action: orchestrate
+    expect_failure: true
+    orchestrate:
+      inline_callback: build-app
+    expect:
+      # Mixed keying under the inline form: build-app is now an ordinary job
+      # (keyed by the caller's job id, as in build-retry-history.yaml), while
+      # deploy-app still calls a reusable workflow (keyed by its inner job id,
+      # deploy). setup must have succeeded — finalize's own gate is
+      # always() && needs.setup.result == 'success' — and finalize must have
+      # FAILED: its generated Check for Failures step exits 1 on a failed
+      # build, so a run whose finalize shows success or is absent is its own
+      # diagnostic, not a pass.
+      jobs:
+        setup: success
+        build-app: failure
+        deploy: skipped
+        finalize: failure
+      # The caller really passed environment=prerelease to the mock: only the
+      # step's real stdout carries the resolved variable, never the echoed
+      # script text.
+      expect_log: "mock-manage-release environment=prerelease"
+
+  # Step 5: heal the build callback. The watched source changes again, so the
+  # build runs and must claim the environment once more, proving the gate is
+  # per-run evidence and not a one-way latch left by the earlier failure.
+  - name: "Restore a healthy build callback"
+    action: commit
+    commit:
+      message: "fix: restore a passing build"
+      files:
+        src/app.go: |
+          package main
+          func main() { println("healthy again") }
+        .github/workflows/build.yaml: |
+          name: build
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                # Same generated-caller contract as step 1's build.yaml.
+                dry_run:
+                  required: false
+                  type: boolean
+          jobs:
+            build:
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo "build ok again"
+
+  - name: "Orchestrate after recovery claims the environment again"
+    action: orchestrate
+    expect:
+      # Inner job ids again (build/deploy), per the act keying note above.
+      jobs:
+        build: success
+        deploy: success
+      expect_log: "mock-manage-release environment=dev"

@@ -197,6 +197,19 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **release:** a draft no longer claims "Deployed to <env>" when nothing
+  deployed. The generated finalize job runs after successful setup even when
+  a required build failed, so its Manage Release step always executed and the
+  environment input named the dispatch environment unconditionally — drafting
+  "## Status: Deployed to Dev" for a candidate whose only deployment was
+  skipped. The environment input is now claimed only on positive deploy
+  evidence: at least one deploy ladder effectively succeeded (a rescued retry
+  counts) and no deploy failed or was cancelled. A skipped deploy is neither
+  evidence nor a veto, so an unrelated deploy whose triggers did not match
+  does not block a sibling's claim. Manifests with no deploy callbacks, no
+  environments, or no proven deployment keep the `prerelease` placeholder,
+  which renders no status line. Retaining the draft and reporting the failure
+  are unchanged. (#730)
 - **state:** A failed build no longer leaves its attempted SHA behind as a
   successful baseline (#729). The no-environment finalizer advances
   `state.prerelease.sha` on every run — including a run whose build failed —
