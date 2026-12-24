@@ -20,6 +20,24 @@ type WorkflowRunResult struct {
 	Preflight *PreflightResult
 }
 
+// matchRequireLogs returns every wanted substring absent from logs, in the
+// order given. All entries are required and their order is irrelevant: a
+// receipt list proves a set of runtime markers, not a sequence. Each entry's
+// commit aliases are expanded to the SHAs they recorded before matching, so
+// a receipt can pin the exact revision a callback received.
+func matchRequireLogs(logs string, want []string, ctx *ExecutionContext) []string {
+	var missing []string
+	for _, entry := range want {
+		if ctx != nil {
+			entry = ctx.ExpandRefs(entry)
+		}
+		if !strings.Contains(logs, entry) {
+			missing = append(missing, entry)
+		}
+	}
+	return missing
+}
+
 // PreflightResult mirrors the promote preflight output for assertion
 type PreflightResult struct {
 	HasBreaking bool
@@ -40,6 +58,14 @@ func AssertStateMatches(t testingT, ctx *ExecutionContext, expected map[string]*
 // assertState validates a single environment state against expectations
 func assertState(t testingT, ctx *ExecutionContext, env string, expect *StateExpect) {
 	t.Helper()
+	// A failed authoritative read left the context with no trustworthy rows:
+	// evaluating the expectation now could only credit whatever a later
+	// non-authoritative write happens to record. Fail the expectation instead
+	// of letting absence or stale content satisfy it.
+	if ctx.StateUnreadable() {
+		t.Errorf("state[%s] not asserted: state read failed and no fresh state is available", env)
+		return
+	}
 	actual := ctx.GetState(env)
 
 	// Check if state should be wiped
@@ -246,6 +272,27 @@ func AssertState(ctx *ExecutionContext, preState *ExecutionContext, env string, 
 	// shape of a check. Reject it rather than let it report green.
 	if !expect.assertsSomething() {
 		return []error{fmt.Errorf("state[%s] expectation asserts nothing: set at least one of sha, version, wiped, unchanged, deploys, builds, ref, base_sha, patches, patches_contain, previous_version, previous_contains, cleared (component and env only select which state to read)", env)}
+	}
+
+	// A failed authoritative read of the CURRENT state left the context with
+	// no trustworthy rows: the cached content was dropped, so evaluating the
+	// expectation now could only pass or fail by accident. Fail the
+	// expectation instead — missing or unreadable data never satisfies a
+	// state assertion. Every expectation reads the current context, so this
+	// guard applies to all of them.
+	if ctx.StateUnreadable() {
+		return []error{fmt.Errorf("state[%s] not asserted: state read failed and no fresh state is available", env)}
+	}
+
+	// The pre-step snapshot is read only by the Unchanged comparison below,
+	// so an unreadable PREVIOUS read vetoes exactly that comparison. The
+	// runner clones one before every step, including steps whose assertions
+	// never compare it: after an unreadable sync followed by a fresh
+	// successful sync, the stale clone stays poisoned while the live context
+	// holds fresh truth, and current-only expectations (wiped, version, ...)
+	// must not be vetoed by data they never read.
+	if expect.Unchanged && preState != nil && preState.StateUnreadable() {
+		return []error{fmt.Errorf("state[%s] not asserted: previous state read failed and no pre-step snapshot is available", env)}
 	}
 
 	actual := ctx.GetState(env)
@@ -468,6 +515,18 @@ func buildMismatches(ctx *ExecutionContext, env string, expected map[string]*Bui
 		}
 		if want.ArtifactID != "" && got.ArtifactID != want.ArtifactID {
 			out = append(out, fmt.Sprintf("state[%s].builds[%s].artifact_id expected %q, got %q", env, name, want.ArtifactID, got.ArtifactID))
+		}
+		if want.SuccessfulSHA != "" {
+			// Resolve commit aliases exactly like the sha comparison above, so an
+			// expectation written as commit2 matches the persisted hash while a
+			// stale or mismatched marker still fails the comparison.
+			wantSuccessful := ctx.ResolveSHA(want.SuccessfulSHA)
+			if wantSuccessful == "" {
+				wantSuccessful = want.SuccessfulSHA
+			}
+			if got.SuccessfulSHA != wantSuccessful {
+				out = append(out, fmt.Sprintf("state[%s].builds[%s].successful_sha expected %q, got %q", env, name, wantSuccessful, got.SuccessfulSHA))
+			}
 		}
 	}
 	return out

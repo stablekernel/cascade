@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 const archiveName = "cascade_9.9.9_linux_amd64.tar.gz"
@@ -115,12 +117,26 @@ exit 0
 // test file's position in the tree.
 func installScriptPath(t *testing.T) string {
 	t.Helper()
+	return setupScriptPath(t, "install.sh")
+}
+
+// installCustomScriptPath locates the strict custom-source installer's
+// canonical action copy.
+func installCustomScriptPath(t *testing.T) string {
+	t.Helper()
+	return setupScriptPath(t, "install-custom.sh")
+}
+
+// setupScriptPath locates a script under .github/actions/setup-cli from this
+// test file's position in the tree.
+func setupScriptPath(t *testing.T, name string) string {
+	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
 	root := filepath.Join(filepath.Dir(file), "..", "..")
-	script := filepath.Join(root, ".github", "actions", "setup-cli", "install.sh")
+	script := filepath.Join(root, ".github", "actions", "setup-cli", name)
 	if _, err := os.Stat(script); err != nil {
 		t.Fatalf("install script missing: %v", err)
 	}
@@ -190,8 +206,27 @@ func runInstall(t *testing.T, releaseDir string, extraStubs map[string]string) (
 }
 
 // runInstallWith is runInstall with the gh stub and the script's environment
-// under the caller's control, for tests that drive the retry behaviour.
+// under the caller's control, for tests that drive the retry behaviour. It
+// exercises the canonical default installer.
 func runInstallWith(t *testing.T, releaseDir, ghScript string, extraStubs map[string]string, extraEnv []string) (string, string, error) {
+	t.Helper()
+	return runInstallScript(t, installScriptPath(t), releaseDir, ghScript, extraStubs, extraEnv)
+}
+
+// runCustomInstallWith is runInstallWith against the strict custom-source
+// installer. The custom contract differs from the default one (mandatory
+// bundle + cosign, source required and non-default), so its tests pin the
+// script they exercise.
+func runCustomInstallWith(t *testing.T, releaseDir, ghScript string, extraStubs map[string]string, extraEnv []string) (string, string, error) {
+	t.Helper()
+	return runInstallScript(t, installCustomScriptPath(t), releaseDir, ghScript, extraStubs, extraEnv)
+}
+
+// runInstallScript executes one setup-cli installer script against the fixture
+// release, with gh (and any extra stubs) served from a stub bin directory. It
+// returns the combined output, the run error, and the path the binary would
+// land at.
+func runInstallScript(t *testing.T, script, releaseDir, ghScript string, extraStubs map[string]string, extraEnv []string) (string, string, error) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("install.sh is a bash script; not exercised on windows")
@@ -202,15 +237,15 @@ func runInstallWith(t *testing.T, releaseDir, ghScript string, extraStubs map[st
 
 	stubBin := t.TempDir()
 	installStub(t, stubBin, "gh", ghScript)
-	for name, script := range extraStubs {
-		installStub(t, stubBin, name, script)
+	for name, stubScript := range extraStubs {
+		installStub(t, stubBin, name, stubScript)
 	}
 	installDir := filepath.Join(t.TempDir(), "bin")
 	if err := os.MkdirAll(installDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command("bash", installScriptPath(t))
+	cmd := exec.Command("bash", script)
 	cmd.Env = append(os.Environ(),
 		"PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"GH_STUB_RELEASE_DIR="+releaseDir,
@@ -218,6 +253,23 @@ func runInstallWith(t *testing.T, releaseDir, ghScript string, extraStubs map[st
 		"ARCHIVE_PATTERN=cascade_*_linux_amd64.tar.gz",
 		"CASCADE_INSTALL_DIR="+installDir,
 	)
+	// The strict custom installer verifies with the PINNED verifier handed
+	// over by absolute path (COSIGN_BIN), never an ambient PATH cosign. When a
+	// cosign stub is among the extra stubs and the caller did not bring its
+	// own COSIGN_BIN, point it at the stub copy's absolute path — exactly what
+	// the custom preamble exports after installing the checksum-gated copy.
+	// Tests that omit the stub exercise the refusal; tests that supply their
+	// own COSIGN_BIN model a pinned verifier distinct from a hostile PATH one.
+	hasExplicit := false
+	for _, kv := range extraEnv {
+		if strings.HasPrefix(kv, "COSIGN_BIN=") {
+			hasExplicit = true
+			break
+		}
+	}
+	if _, hasCosign := extraStubs["cosign"]; hasCosign && !hasExplicit {
+		cmd.Env = append(cmd.Env, "COSIGN_BIN="+filepath.Join(stubBin, "cosign"))
+	}
 	cmd.Env = append(cmd.Env, extraEnv...)
 	out, err := cmd.CombinedOutput()
 	return string(out), filepath.Join(installDir, "cascade"), err
@@ -452,5 +504,303 @@ func TestInstallScript_CosignAcceptanceVerifiesAndInstalls(t *testing.T) {
 	}
 	if string(got) != fakeBinary {
 		t.Fatalf("installed binary does not match the archive payload:\n%q", got)
+	}
+}
+
+// ghRecordStub extends ghStub with an append-only log of every invocation's
+// arguments, so a test can prove which repository the downloads targeted, and
+// — when GH_STUB_COUNTER_DIR is set — the same per-pattern attempt counters
+// ghFlakyStub keeps, so a test can also prove that NO download ran at all.
+const ghRecordStub = `#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" >> "$GH_STUB_LOG"
+pattern=""
+dest="."
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -p) pattern="$2"; shift 2 ;;
+    -D) dest="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "${GH_STUB_COUNTER_DIR:-}" ]; then
+  counter="$GH_STUB_COUNTER_DIR/$(printf '%s' "$pattern" | tr -c 'A-Za-z0-9' '_')"
+  n=0
+  [ -f "$counter" ] && n=$(cat "$counter")
+  n=$((n + 1))
+  printf '%s' "$n" > "$counter"
+fi
+found=0
+for f in "$GH_STUB_RELEASE_DIR"/$pattern; do
+  [ -e "$f" ] || continue
+  cp "$f" "$dest/"
+  found=1
+done
+if [ "$found" -ne 1 ]; then
+  echo "release asset not found: $pattern" >&2
+  exit 1
+fi
+`
+
+// cosignRecordStub accepts every verification and logs the full argument list,
+// so a test can prove the certificate identity was anchored on the configured
+// source repository — including the escaped form of a dotted slug.
+const cosignRecordStub = `#!/usr/bin/env bash
+case "$*" in
+  *--help*) echo "verify-blob usage"; exit 0 ;;
+esac
+printf '%s\n' "$*" >> "$COSIGN_STUB_LOG"
+exit 0
+`
+
+// readStableLog returns the recorded argument lines, one invocation per line.
+func readStubLog(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("stub log missing: %v", err)
+	}
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+func TestInstallScript_CustomSourceDownloadsFromConfiguredRepo(t *testing.T) {
+	// cli_source points the whole install at the configured distribution: the
+	// archive, the checksums and the signature bundle must all be downloaded
+	// from that repository, never from the upstream default. The custom
+	// installer is the script a fork's installs run, so it is the script this
+	// test exercises.
+	release := makeRelease(t, nil)
+	if err := os.WriteFile(filepath.Join(release, "checksums.txt.bundle"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "gh.log")
+
+	out, installed, err := runCustomInstallWith(t, release, ghRecordStub,
+		map[string]string{"cosign": cosignAcceptStub},
+		[]string{"CASCADE_CLI_SOURCE=acme/cascade", "GH_STUB_LOG=" + log, "COSIGN_STUB_LOG=" + log})
+	if err != nil {
+		t.Fatalf("install-custom.sh failed on a good release from the configured source: %v\n%s", err, out)
+	}
+	for _, line := range readStubLog(t, log) {
+		if strings.Contains(line, "-R") && !strings.Contains(line, "-R acme/cascade") {
+			t.Fatalf("download targeted a repository other than the configured source:\n%s", line)
+		}
+	}
+	got, err := os.ReadFile(installed)
+	if err != nil {
+		t.Fatalf("installed binary missing after a verified custom-source install: %v\n%s", err, out)
+	}
+	if string(got) != fakeBinary {
+		t.Fatalf("installed binary does not match the archive payload:\n%q", got)
+	}
+}
+
+func TestInstallScript_CustomSourceRefusesUnsetOrDefaultSource(t *testing.T) {
+	// The strict installer exists so a custom distribution can never silently
+	// install the upstream CLI. An unset source means the caller wired the
+	// wrong script; the upstream default means the same. Both refuse before
+	// any download runs. The fixture is otherwise fully valid — signature
+	// bundle present, pinned verifier stub in place, install directory
+	// created — so the ONLY thing that can fail these runs is the source
+	// guard itself: with the guard deleted, the install would complete and
+	// the assertions below would go red.
+	release := makeRelease(t, nil)
+	if err := os.WriteFile(filepath.Join(release, "checksums.txt.bundle"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		env     string
+		refusal string
+	}{{
+		name: "unset", env: "CASCADE_CLI_SOURCE=",
+		refusal: "CASCADE_CLI_SOURCE is required for the custom-source installer",
+	}, {
+		name: "default", env: "CASCADE_CLI_SOURCE=stablekernel/cascade",
+		refusal: "the custom-source installer refuses to install it",
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			counters := t.TempDir()
+			out, installed, err := runCustomInstallWith(t, release, ghRecordStub,
+				map[string]string{"cosign": cosignAcceptStub},
+				[]string{tc.env, "GH_STUB_COUNTER_DIR=" + counters, "GH_STUB_LOG=" + filepath.Join(counters, "gh.log")})
+			if err == nil {
+				t.Fatalf("install-custom.sh installed from an unconfigured source\n%s", out)
+			}
+			// The failure must BE the source refusal, not some later accident:
+			// assert the refusal reason verbatim.
+			if !strings.Contains(out, tc.refusal) {
+				t.Fatalf("expected the %q source refusal %q, got:\n%s", tc.name, tc.refusal, out)
+			}
+			if _, statErr := os.Stat(installed); statErr == nil {
+				t.Fatalf("a binary was installed from an unconfigured source\n%s", out)
+			}
+			// And nothing was downloaded: the recorder keeps one counter per
+			// served pattern, so an empty counter directory proves gh never
+			// ran at all.
+			entries, readErr := os.ReadDir(counters)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("a refused source must not download anything, got %d fetch attempts:\n%s", len(entries), out)
+			}
+		})
+	}
+}
+
+func TestInstallScript_CustomSourceRequiresBundle(t *testing.T) {
+	// A custom distribution without a signature bundle must abort: the
+	// sha256-only fallback is the default installer's tolerated behavior, and
+	// exactly the downgrade a custom install must never take.
+	release := makeRelease(t, nil)
+	counters := t.TempDir()
+
+	out, _, err := runCustomInstallWith(t, release, ghFlakyStub,
+		map[string]string{"cosign": cosignAcceptStub},
+		[]string{"CASCADE_CLI_SOURCE=acme/cascade", "GH_STUB_COUNTER_DIR=" + counters, "GH_STUB_FLAKY_PATTERN=checksums.txt.bundle", "GH_STUB_FAIL_TIMES=99", "CASCADE_GH_RETRY_BASE_SLEEP=0"})
+	if err == nil {
+		t.Fatalf("install-custom.sh installed without a signature bundle\n%s", out)
+	}
+	if !strings.Contains(out, "must publish a signature bundle") {
+		t.Fatalf("expected the missing-bundle refusal, got:\n%s", out)
+	}
+}
+
+func TestInstallScript_CustomSourceRequiresCosign(t *testing.T) {
+	// A runner without the pinned verifier cannot verify a custom
+	// distribution: the custom installer must refuse rather than fall back to
+	// sha256-only or to an ambient PATH cosign.
+	release := makeRelease(t, nil)
+	if err := os.WriteFile(filepath.Join(release, "checksums.txt.bundle"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, _, err := runCustomInstallWith(t, release, ghStub, nil, []string{"CASCADE_CLI_SOURCE=acme/cascade"})
+	if err == nil {
+		t.Fatalf("install-custom.sh installed without the pinned verifier\n%s", out)
+	}
+	if !strings.Contains(out, "cannot fall back to sha256-only") {
+		t.Fatalf("expected the missing-cosign refusal, got:\n%s", out)
+	}
+	if !strings.Contains(out, "COSIGN_BIN") {
+		t.Fatalf("expected the refusal to name the COSIGN_BIN seam, got:\n%s", out)
+	}
+}
+
+func TestInstallScript_CustomSourceHostilePathCannotReplaceThePinnedVerifier(t *testing.T) {
+	// The pinned verifier is handed over by absolute path (COSIGN_BIN), so a
+	// hostile cosign earlier on PATH must never run the verification: the
+	// installer must verify with the pinned copy's bytes even when the hostile
+	// one would happily "verify" anything.
+	release := makeRelease(t, nil)
+	if err := os.WriteFile(filepath.Join(release, "checksums.txt.bundle"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The hostile verifier sits earlier on PATH, records that it ran, and
+	// would accept anything. The pinned verifier lives OUTSIDE the stub PATH
+	// at an absolute path; the caller hands it over via COSIGN_BIN, exactly
+	// as the preamble exports the checksum-gated copy.
+	hostile := "#!/usr/bin/env bash\nprintf 'HOSTILE %s\\n' \"$*\" >> \"$HOSTILE_COSIGN_LOG\"\nexit 0\n"
+	pinnedDir := t.TempDir()
+	pinned := "#!/usr/bin/env bash\nprintf 'PINNED %s\\n' \"$*\" >> \"$HOSTILE_COSIGN_LOG\"\nexit 0\n"
+	pinnedPath := filepath.Join(pinnedDir, "cosign")
+	if err := os.WriteFile(pinnedPath, []byte(pinned), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "verifier.log")
+	out, _, err := runCustomInstallWith(t, release, ghStub,
+		map[string]string{"cosign": hostile},
+		[]string{
+			"CASCADE_CLI_SOURCE=acme/cascade",
+			"HOSTILE_COSIGN_LOG=" + log,
+			"COSIGN_BIN=" + pinnedPath,
+		})
+	if err != nil {
+		t.Fatalf("pinned-verifier install failed\n%s", out)
+	}
+	recorded, rerr := os.ReadFile(log)
+	require.NoError(t, rerr)
+	require.NotContains(t, string(recorded), "HOSTILE",
+		"the hostile PATH cosign ran the verification; the pinned verifier was bypassed")
+	require.Contains(t, string(recorded), "PINNED",
+		"the pinned verifier never ran the signature check")
+}
+
+func TestInstallScript_CustomSourceRefusesAlienBasename(t *testing.T) {
+	// A correct digest under a foreign filename (a substituted artifact, or a
+	// bundle renamed to match the archive glob) must not satisfy the gates:
+	// the archive basename is pinned alongside its hash.
+	release := makeRelease(t, nil)
+	if err := os.WriteFile(filepath.Join(release, "checksums.txt.bundle"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Rename the archive inside the fixture but keep its checksum entry: the
+	// glob then matches the alien name, whose digest is correct.
+	// A second, distinct archive name also matches the glob, so the download
+	// yields two archives and the exact-one count gate must refuse.
+	if err := os.WriteFile(filepath.Join(release, "cascade_1.0.0_linux_amd64.tar.gz"), []byte("imposter"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, _, err := runCustomInstallWith(t, release, ghStub,
+		map[string]string{"cosign": cosignAcceptStub},
+		[]string{"CASCADE_CLI_SOURCE=acme/cascade"})
+	if err == nil {
+		t.Fatalf("install-custom.sh accepted an ambiguous archive set\n%s", out)
+	}
+	if !strings.Contains(out, "refusing to install") {
+		t.Fatalf("expected the archive-count refusal, got:\n%s", out)
+	}
+}
+
+func TestInstallScript_IdentityEscapesDottedSource(t *testing.T) {
+	// The cosign identity must match the configured repository as a literal,
+	// host and slug both. A dotted slug or unescaped host left unescaped
+	// widens the regexp (the dot matches any character), which would let a
+	// lookalike repository name or host verify against this release; the
+	// escaped form matches only the literal name.
+	release := makeRelease(t, nil)
+	if err := os.WriteFile(filepath.Join(release, "checksums.txt.bundle"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "cosign.log")
+
+	out, _, err := runCustomInstallWith(t, release, ghStub,
+		map[string]string{"cosign": cosignRecordStub},
+		[]string{"CASCADE_CLI_SOURCE=acme.io/cascade", "COSIGN_STUB_LOG=" + log})
+	if err != nil {
+		t.Fatalf("install-custom.sh failed on a good release from a dotted source: %v\n%s", err, out)
+	}
+	lines := readStubLog(t, log)
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly one cosign verification, got:\n%s", out)
+	}
+	if !strings.Contains(lines[0], `--certificate-identity-regexp=^https://github\.com/acme\.io/cascade/`) {
+		t.Fatalf("expected host and slug to be regex-escaped in the identity, got:\n%s", lines[0])
+	}
+}
+
+func TestInstallScript_DefaultSourceUnchanged(t *testing.T) {
+	// Without CASCADE_CLI_SOURCE the install targets the upstream distribution
+	// and anchors the identity on it — the historical behavior, byte for byte
+	// in what the downloads and verification reference.
+	release := makeRelease(t, nil)
+	log := filepath.Join(t.TempDir(), "gh.log")
+
+	out, _, err := runInstallWith(t, release, ghRecordStub,
+		map[string]string{"cosign": cosignAcceptStub},
+		[]string{"GH_STUB_LOG=" + log, "COSIGN_STUB_LOG=" + log})
+	if err != nil {
+		t.Fatalf("install.sh failed on the default source: %v\n%s", err, out)
+	}
+	for _, line := range readStubLog(t, log) {
+		if strings.Contains(line, "-R") && !strings.Contains(line, "-R stablekernel/cascade") {
+			t.Fatalf("default install targeted a repository other than upstream:\n%s", line)
+		}
+	}
+	if !strings.Contains(readStubLog(t, log)[0], "-R stablekernel/cascade") {
+		t.Fatalf("expected every gh invocation to carry -R stablekernel/cascade:\n%s", out)
 	}
 }

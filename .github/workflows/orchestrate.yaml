@@ -178,6 +178,7 @@ jobs:
           HEAD_SHA: ${{ needs.setup.outputs.head_sha }}
           VERSION: ${{ needs.setup.outputs.version }}
           DRY_RUN: ${{ github.event.inputs.dry_run == 'true' }}
+          BUILD_RESULT_CLI: ${{ needs.build-cli.result }}
         run: |
           MANIFEST_FILE=".github/manifest.yaml"
           MANIFEST_KEY="ci"
@@ -197,6 +198,11 @@ jobs:
             yq eval -i ".$MANIFEST_KEY.state.prerelease.version = \"$VERSION\"" "$MANIFEST_FILE"
             yq eval -i ".$MANIFEST_KEY.state.prerelease.committed_at = \"$TIMESTAMP\"" "$MANIFEST_FILE"
             yq eval -i ".$MANIFEST_KEY.state.prerelease.committed_by = \"${{ github.actor }}\"" "$MANIFEST_FILE"
+            if [[ "$BUILD_RESULT_CLI" == "success" ]]; then
+              yq eval -i ".$MANIFEST_KEY.state.prerelease.builds.cli.sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i ".$MANIFEST_KEY.state.prerelease.builds.cli.successful_sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i "del(.$MANIFEST_KEY.state.prerelease.builds.cli.artifact_id)" "$MANIFEST_FILE"
+            fi
           }
           
           if [[ "$DRY_RUN" == "true" ]]; then

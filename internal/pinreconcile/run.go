@@ -23,6 +23,16 @@ type Options struct {
 	ManifestPath string
 	ManifestKey  string
 	ChangedFiles []string
+
+	// CLIInstall is the explicit CLI install mode ("action" or "binary") the
+	// regenerate must produce. It is carried by the generated reconcile
+	// companion (which knows the mode its own generator used) via the
+	// --cli-install flag; empty selects the default action mode. The mode is
+	// never inferred from generated output: generated files are targets,
+	// never sources, so scanning a tree's workflows for the mode would make
+	// an unrelated generated file (a legacy orchestrate variant) flip the
+	// install path behind an unrelated pin bump.
+	CLIInstall string
 }
 
 // Run adopts a governed pin bump observed in opts.ChangedFiles into the user
@@ -31,7 +41,32 @@ type Options struct {
 // anything actually changed; a converged tree is a safe no-op, which is the
 // loop-termination guarantee a reconcile companion relies on.
 func Run(opts Options) (bool, error) {
+	if err := validateCLIInstallMode(opts.CLIInstall); err != nil {
+		return false, err
+	}
+
+	// Reverse-transition guard (#749): a plain reconcile in a tree that still
+	// carries the managed own companion (pin-reconcile.yaml from a previous
+	// --own-repo generation) would adopt pins and then regenerate every
+	// workflow WITHOUT the own-repo contract — restoring the active adopting
+	// downstream companion beside the still-active own writer and rewriting
+	// cascade's self-hosted release plumbing. Refuse before anything is read
+	// for adoption or written, with the explicit retirement step named. The
+	// read-only --check mode never reaches Run, and --own-repo resolves to
+	// RunOwnRepo, so both stay unaffected.
+	//
+	// The guard resolves the companion against the manifest's base directory,
+	// not the scan root: the manifest write and the regenerate below anchor
+	// at that base directory (generate.ResolveBaseDir), never at the scan
+	// root, so the scan root is not gated. Reconciling ANOTHER repository
+	// from inside a cascade checkout — whose own tree carries the companion —
+	// must succeed, and guarding the scan root would refuse exactly that
+	// while guarding nothing the run could actually overwrite.
 	manifestPath := resolveManifestPath(opts.Root, opts.ManifestPath)
+	manifestBase := generate.ResolveBaseDir(manifestPath)
+	if err := generate.RefuseLingeringOwnRepoCompanion(manifestBase); err != nil {
+		return false, err
+	}
 	manifestKey := opts.ManifestKey
 	if manifestKey == "" {
 		manifestKey = config.DefaultManifestKey
@@ -60,6 +95,18 @@ func Run(opts Options) (bool, error) {
 		return false, fmt.Errorf("parsing manifest: %w", err)
 	}
 
+	// A checks-only manifest installs no writer set, so there is nothing for
+	// the regenerate step to update: adopting a pin here would rewrite the
+	// manifest and then regenerate through the raw write path, bypassing the
+	// checks-only ownership preflight and clobbering a retained callback that
+	// generate-workflow itself refuses to touch. Refuse before the manifest is
+	// mutated; the operator updates action_pins and regenerates manually, or
+	// leaves checks_only. The read-only --check detector is unaffected (it is
+	// handled before Run and writes only its data-only artifact).
+	if cfg.ChecksOnly {
+		return false, fmt.Errorf("reconcile cannot adopt pin changes into a checks_only manifest: the mode installs no writer set to regenerate; update action_pins and run generate-workflow manually, or leave checks_only")
+	}
+
 	changed := false
 	for action, ref := range adopts.Pins {
 		if cfg.ActionPins[action] != ref {
@@ -86,7 +133,7 @@ func Run(opts Options) (bool, error) {
 		return false, fmt.Errorf("writing manifest: %w", err)
 	}
 
-	if err := regenerate(manifestPath, manifestKey, ""); err != nil {
+	if err := regenerate(manifestPath, manifestKey, "", false, opts.CLIInstall); err != nil {
 		return false, err
 	}
 
@@ -159,11 +206,30 @@ func governedActions() (map[string]bool, error) {
 // non-empty, the on-disk pin table there overlays cfg.ActionPins first (the
 // own-repo mode seam, see RunOwnRepo), so the regenerate reflects a pin change
 // a stale compiled-in binary would otherwise miss.
-func regenerate(manifestPath, manifestKey, pinOverridesPath string) error {
+//
+// ownRepo threads generate.Plan's own-repo variant: RunOwnRepo regenerates
+// cascade's own tree, whose reconcile lane emits the downstream detector and
+// its downstream companion (the companion stays a workflow_run listener on
+// the generated "Cascade Reconcile Check" detector) alongside the dedicated
+// self-hosted own companion pin-reconcile.yaml — the only writer carrying the
+// self-hosted self-install, which a mode-less or wrong-pairing render would
+// silently re-address to the upstream distribution.
+//
+// cliInstall is the explicit CLI install mode threaded from the caller (the
+// generated companion's --cli-install flag; see Options.CLIInstall). It is
+// never inferred from generated output: generated files are targets, never
+// sources, and a mode scan over the tree would let an unrelated generated
+// file (a legacy orchestrate variant) flip the install path behind an
+// unrelated pin bump. generate.Plan re-validates the value before planning,
+// but callers validate before any write so an invalid mode can never adopt
+// pins and only then fail the regenerate.
+func regenerate(manifestPath, manifestKey, pinOverridesPath string, ownRepo bool, cliInstall string) error {
 	planned, err := generate.Plan(generate.PlanOptions{
 		ConfigPath:       manifestPath,
 		ManifestKey:      manifestKey,
 		PinOverridesPath: pinOverridesPath,
+		OwnRepo:          ownRepo,
+		CLIInstall:       cliInstall,
 	})
 	if err != nil {
 		return fmt.Errorf("planning regenerate: %w", err)
@@ -183,4 +249,17 @@ func regenerate(manifestPath, manifestKey, pinOverridesPath string) error {
 		}
 	}
 	return nil
+}
+
+// validateCLIInstallMode rejects an unrecognized CLI install mode before any
+// write happens. The empty string selects the default action mode, matching
+// generate's own --cli-install flag; the accepted set must stay in lockstep
+// with generate.parseCLIInstallMode, which re-validates during planning.
+func validateCLIInstallMode(mode string) error {
+	switch mode {
+	case "", "action", "binary":
+		return nil
+	default:
+		return fmt.Errorf("invalid cli install mode %q: expected \"action\" or \"binary\"", mode)
+	}
 }

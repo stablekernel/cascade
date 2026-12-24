@@ -72,7 +72,7 @@ Two supported paths, both configured under `changelog:` in the [manifest referen
 cascade has no dedicated "release callback" that receives `build_name`/`old_version`/`new_version`. Releasing is either cascade's own job or your external tool, configured under `release_build:`:
 
 - **External release tool.** Keep your goreleaser step as a normal build or deploy callback that emits a tag output, then set `release_build.tag` to that `callback.output` reference. cascade defers the tag to your tool's output.
-- **Disable and keep goreleaser standalone.** Set `release_build.disabled: true` to turn off cascade's release management and run goreleaser on its own trigger.
+- **Disable and keep goreleaser standalone.** Set `release_build.disabled: true` to turn off cascade's release management and run goreleaser on its own trigger. Promotion is unaffected: the component still promotes through its normal environment ladder, advancing state and running deploys exactly as before, but the generated promote workflow emits no release step — no changelog, no release object create/update/prerelease/publish, no release-build dispatch, no publish callback — and no version is stripped or release record written. Per-component overrides are honored: disabling one component leaves its siblings' release flows intact. The disabled promotion runs under the deploy-only handshake: the generated preflight and finalize pass `--require-deploy-only-v1`, and both commands refuse a disabled manifest that omits it. The disabled promotion also refuses the shapes its per-hop graph cannot represent — external deploy lanes, a deploy `rollout` strategy, an operator-wired `environment` or `sha` deploy input, `--force`, and a first promotion into an unrecorded environment while rollback-on-failure is requested; the manifest reference's [`release_build.disabled`](/cascade/reference/manifest/) row lists each refusal with the fix. A multi-environment manifest with any disabled component must pin an explicit top-level `cli_version` (the handshake flag postdates the built-in default pin). Upgrade the `cli_version` pin and regenerate the workflows as one unit — an old workflow plus old binary can still publish release records for the disabled component, a regenerated workflow plus an old binary fails preflight on the unknown flag, and an old workflow plus a new binary is refused before any deploy or state write.
 
 Omitting `release_build:` entirely uses cascade's defaults: it creates releases with conventional-commit changelogs.
 
@@ -113,6 +113,40 @@ without recorded state, setup anchors on the last commit, so a build whose
 sources changed earlier can be skipped on the first run. The opt-in makes that
 first dispatch select every configured build instead — trigger matching is not
 evaluated against an empty base.
+
+## Adopt read-only first with checks_only
+
+A repository can adopt cascade for review before installing any writer. Set
+[`checks_only: true`](/cascade/reference/manifest/#checks_only) alongside at least one
+check lane, and `plan`, `generate-workflow`, and `verify` all agree on a reduced,
+read-only file set: the enabled checks and nothing else. No orchestrate, promote,
+release, state write, or manage-release action is installed, so no release or deployment
+credential is needed:
+
+```yaml
+ ci:
+   config:
+     trunk_branch: main
+     checks_only: true
+     # checks-only needs a CLI that supports the mode: pin a cascade release
+     # you have verified includes it (the built-in default pin predates
+     # checks_only, and a moving ref like beta tracks a branch, not a
+     # verified release). The generated checks fail closed on an
+     # incompatible CLI either way.
+     cli_version: vX.Y.Z
+     drift_check:
+       enabled: true
+```
+
+The mode has its own contract: write-capable companions (`drift_check.comment`,
+`pr_preview.comment`, `reconcile.enabled`), a custom `manifest_key`, an unpinned default
+`cli_version`, and the writer-side generate flags are all refused, and `verify` reports
+every stranded cascade-marked file if you transition in either direction. Generation roots
+the checks at the manifest root and refuses to overwrite a symlink or an unmarked file
+(even under `--force`), so a retained callback at a managed path stops the run instead of
+being clobbered. Review and remove reported files by hand; cascade never deletes, and
+hand-written files are never touched. When the review period ends, unset `checks_only` and
+regenerate to install the full pipeline.
 
 ---
 

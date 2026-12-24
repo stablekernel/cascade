@@ -138,6 +138,18 @@ type Step struct {
 	// the error. Mirrors PromoteStep.ExpectFailure so orchestrate and promote
 	// share one operator-facing knob.
 	ExpectFailure bool `yaml:"expect_failure,omitempty"`
+	// SyncStateOnFailure re-reads state from Gitea after an ExpectFailure
+	// ORCHESTRATE step, so the step's expect.state assertions describe what the
+	// Update Manifest step actually wrote on the failed run. The orchestrate
+	// finalize step runs unconditionally — the no-environment aggregate is an
+	// attempt record by design (#729) — so the state commit lands even when a
+	// build failed; without this the expected-failure path returns before the
+	// success-path sync and the assertions would read the previous step's
+	// stale context. Opt-in and only consulted alongside ExpectFailure, so
+	// every existing expect_failure scenario parses and runs unchanged. The
+	// promote action's equivalent lives on PromoteStep (its own
+	// sync_state_on_failure), mirroring that knob's semantics.
+	SyncStateOnFailure bool `yaml:"sync_state_on_failure,omitempty"`
 }
 
 // HotfixPlanStep defines a hotfix_plan action: a workflow_dispatch of the hotfix
@@ -256,6 +268,21 @@ type OrchestrateStep struct {
 	// A bare source grep for the absent "push:" string cannot distinguish a
 	// suppressed trigger from a malformed on: block that would still fire.
 	ExpectNoRun bool `yaml:"expect_no_run,omitempty"`
+	// InlineCallback names one job in the generated orchestrate workflow whose
+	// reusable `uses:` call is replaced, in a temporary copy of the workflow
+	// staged outside the tracked tree, by the callee's own runs-on and steps.
+	// act stops at a failed reusable callback (the finalize job never starts),
+	// GitHub does not, so this lets a failing-build scenario reach finalize and
+	// assert the state write and the final failure gate. The copy runs in the
+	// same repository, at the same commit, under the same event and SHA as the
+	// ordinary run; every other job is untouched. The step fails with a clear
+	// error, never a silent fallback, when the job is missing or is not a local
+	// ./.github/workflows/ callback; when the callee carries a top-level key
+	// other than name, on and jobs, has more than one job, or declares outputs;
+	// or when the callee's runs-on or steps read the inputs or secrets context
+	// in any case or form. Ordinary text that merely contains the words is not
+	// a context use and is not refused.
+	InlineCallback string `yaml:"inline_callback,omitempty"`
 }
 
 // RunWorkflowStep defines a "run_workflow" action: a generic act run of a chosen
@@ -297,11 +324,15 @@ type PromoteStep struct {
 	// bypassing the no-op promotion guard. Only meaningful for multi-env
 	// (default mode) promotions; single-env Release promotions ignore it.
 	Force bool `yaml:"force,omitempty"`
-	// RollbackOnFailure sets the promote workflow's "rollback_on_failure"
-	// dispatch input to "true", enabling the atomic rollback path: when a deploy
-	// fails, every deploy that already succeeded is rolled back to the SHA
-	// previously deployed in the target env (preflight's rollback_sha).
-	RollbackOnFailure bool `yaml:"rollback_on_failure,omitempty"`
+	// RollbackOnFailure explicitly sets the promote workflow's
+	// "rollback_on_failure" dispatch input. Nil sends nothing, so the
+	// workflow input's own default (true) applies — every scenario written
+	// before explicit false was needed keeps its exact behavior. An explicit
+	// false opts a promotion over virgin destinations out of the
+	// rollback-required refusal: a first deployment has no recorded
+	// pre-operation revision to restore, so the scenario must ask for
+	// rollback-off rather than have preflight refuse it.
+	RollbackOnFailure *bool `yaml:"rollback_on_failure,omitempty"`
 	// SyncStateOnFailure re-reads state from Gitea after an ExpectFailure promote
 	// so a step can assert what finalize actually wrote on a failed run. The
 	// finalize job runs under always(), so it commits state even when a deploy
@@ -360,6 +391,12 @@ type VerifyStep struct {
 	// the manifest does not plan. This drives verify's orphan-detection path.
 	CreatePath string `yaml:"create_path,omitempty"`
 	CreateFrom string `yaml:"create_from,omitempty"`
+	// RemovePath deletes a file the harness previously created (or committed)
+	// before verifying, so a scenario can isolate one orphan case from the
+	// next: generate-workflow never deletes, but a stale-action case followed
+	// by a stale-workflow case would otherwise accumulate, and the second
+	// case would prove the combined report rather than its own detector.
+	RemovePath string `yaml:"remove_path,omitempty"`
 	// AllowOrphans passes --allow-orphans to verify so a scenario can assert the
 	// opt-out suppresses orphan drift.
 	AllowOrphans bool `yaml:"allow_orphans,omitempty"`
@@ -449,6 +486,18 @@ type StepExpect struct {
 	// the same run result the Jobs assertion reads, so it applies to any step that
 	// ran a workflow (orchestrate, promote).
 	ExpectLog string `yaml:"expect_log,omitempty"`
+	// RequireLogs asserts a set of substrings that must EACH appear in the last
+	// workflow run's logs, unordered — the all-required form of ExpectLog.
+	// Unlike the scalar (which predates receipts and is only checked when a
+	// run result exists), a step with no workflow run of its own FAILS a
+	// require_logs assertion: a receipt list nobody checked is a silent green,
+	// and a non-workflow step reading the PREVIOUS step's run is a stale
+	// receipt. Each entry may name a commit alias (commit1, commit2, ...) anywhere in
+	// its text; the harness expands it to the recorded SHA, so a deploy
+	// receipt can pin the exact revision the callback received. Kept separate
+	// from ExpectLog so existing scenarios keep the scalar's skip-on-no-result
+	// semantics untouched.
+	RequireLogs []string `yaml:"require_logs,omitempty"`
 }
 
 // ManifestExpect asserts substrings against the live manifest read from Gitea.
@@ -551,10 +600,13 @@ type DeployExpect struct {
 }
 
 // BuildExpect defines expected per-build state. SHA resolves commit
-// references the way DeployExpect's does; ArtifactID is matched exactly.
+// references the way DeployExpect's does; SuccessfulSHA resolves the same
+// way (so a scenario can write the alias — commit2 — for the marker), and
+// ArtifactID is matched exactly (the id is data, never a reference).
 type BuildExpect struct {
-	SHA        string `yaml:"sha,omitempty"`
-	ArtifactID string `yaml:"artifact_id,omitempty"`
+	SHA           string `yaml:"sha,omitempty"`
+	SuccessfulSHA string `yaml:"successful_sha,omitempty"`
+	ArtifactID    string `yaml:"artifact_id,omitempty"`
 }
 
 // ReleaseExpectStep defines expected release state
@@ -603,9 +655,11 @@ func ParseMultiStepScenario(data []byte) (*MultiStepScenario, error) {
 }
 
 // statePseudoEnvs are the state keys that name a release row rather than a
-// declared environment. The runner records them from ci.latest_release, so they
-// are as real a subject for an expectation as any env in the ladder.
-var statePseudoEnvs = []string{"release", "prerelease"}
+// declared environment. The runner records them from ci.latest_release (the
+// top-level pointer) and, per component, from latest_release.components.<name>
+// under the composite env key latest_release, so they are as real a subject for
+// an expectation as any env in the ladder.
+var statePseudoEnvs = []string{"release", "prerelease", "latest_release"}
 
 // scenarioEnvNames returns every environment name a scenario may legitimately
 // assert state on: the top-level ladder, every environment any component

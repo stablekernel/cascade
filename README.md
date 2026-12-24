@@ -53,7 +53,7 @@ If your repository's first dispatch trails several commits, see [`initial_build_
 go install github.com/stablekernel/cascade/cmd/cascade@latest
 ```
 
-See [Getting started](https://stablekernel.github.io/cascade/start/getting-started/) for the pinned-version install and the `setup-cli` action, both of which most teams should use instead of a bare `@latest` install. If your organization restricts Actions to an allowlist, generate with `--cli-install=binary` so the generated workflows install the CLI inline with no third-party action (same signed-release verification); see the [`--cli-install` flag](https://stablekernel.github.io/cascade/reference/cli/#installing-the-cli-in-generated-workflows).
+See [Getting started](https://stablekernel.github.io/cascade/start/getting-started/) for the pinned-version install and the `setup-cli` action, both of which most teams should use instead of a bare `@latest` install. If your organization restricts Actions to an allowlist, generate with `--cli-install=binary` so the generated workflows install the CLI inline with no third-party action (same signed-release verification); see the [`--cli-install` flag](https://stablekernel.github.io/cascade/reference/cli/#installing-the-cli-in-generated-workflows). A fork that owns its supply chain can point every generated install at its own distribution with the [`cli_source` manifest field](https://stablekernel.github.io/cascade/reference/manifest/#cli_source).
 
 Write a manifest, write your build and deploy callbacks, then generate. Callbacks must exist first: the generator reads their `workflow_call` outputs to wire the rest.
 
@@ -96,6 +96,7 @@ A single `generate-workflow` run compiles the manifest into the orchestrate, pro
 - **Security by construction.** Every caller job carries a per-callback least-privilege `permissions:` block, including OIDC `id-token: write`. See [Callback contract](https://stablekernel.github.io/cascade/reference/callbacks/).
 - **Self-healing supply chain.** Third-party action pins live in one source of truth, and a reconcile companion adopts external pin bumps back into the manifest. See [Action pins](https://stablekernel.github.io/cascade/guides/action-pins/).
 - **Hotfix and rollback, race-safe.** Patch or revert a single environment with correct, race-safe concurrency. A hotfix cherry-picks, builds, deploys, tags, and releases the fix through your configured deploy workflow, and a failed deploy auto-rolls the environment back to its pre-hotfix SHA. See [Run a hotfix](https://stablekernel.github.io/cascade/guides/hotfix/) and [Roll back an environment](https://stablekernel.github.io/cascade/guides/rollback/).
+- **Adopt read-only first.** `checks_only: true` installs just the review checks you enable — drift detection, manifest validation, PR preview, merge-queue gate — with no orchestration, promotion, release, or state writer, so a repo can evaluate cascade before installing any pipeline. See [Adopt cascade](https://stablekernel.github.io/cascade/guides/adopt/).
 
 Preview a pipeline before you merge: [`simulate`](https://stablekernel.github.io/cascade/guides/simulate-and-verify/) traces what a change would build and deploy, and [`graph`](https://stablekernel.github.io/cascade/guides/visualize/) renders the environment chain.
 

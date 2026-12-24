@@ -53,6 +53,13 @@ steps:
       state:
         prerelease:
           sha: commit2
+          # The success proof marker the #729 ladder skips on: the leaf's
+          # successful_sha equals its sha, both at the dispatch tip. The
+          # no-change skip in the next step only holds because of it.
+          builds:
+            app:
+              sha: commit2
+              successful_sha: commit2
       jobs:
         build-app: success
       tags:
@@ -82,5 +89,9 @@ steps:
       state:
         prerelease:
           sha: commit3
+          builds:
+            app:
+              sha: commit3
+              successful_sha: commit3
       jobs:
         build-app: success

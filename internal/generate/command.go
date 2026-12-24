@@ -65,6 +65,7 @@ the "ci" key by default. Use --manifest-key to change the key name.`,
 				promoteOnly:       promoteOnly,
 				ownRepo:           ownRepo,
 				cliInstallMode:    installMode,
+				cliInstall:        cliInstall,
 			}
 			return runGenerateWorkflow(opts)
 		},
@@ -104,6 +105,7 @@ type generateOptions struct {
 	promoteOnly        bool
 	ownRepo            bool
 	cliInstallMode     cliInstallMode
+	cliInstall         string
 }
 
 func runGenerateWorkflow(opts generateOptions) error {
@@ -142,6 +144,13 @@ func runGenerateWorkflow(opts generateOptions) error {
 		return fmt.Errorf("config validation failed")
 	}
 
+	// Enforce the custom-distribution pin contract before anything is written:
+	// a custom cli_source in action mode must pin the reviewed action bytes.
+	if err := validateCLISourcePinning(cfg, opts.cliInstallMode); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+		return err
+	}
+
 	// Get base directory for workflow file resolution
 	// Workflow paths are relative to repo root
 	configDir := filepath.Dir(configPath)
@@ -153,6 +162,45 @@ func runGenerateWorkflow(opts generateOptions) error {
 	baseDir := configDir
 	if filepath.Base(configDir) == ".github" {
 		baseDir = filepath.Dir(configDir)
+	}
+
+	// Checks-only mode (#732): generate exactly the reduced read-only set and
+	// nothing else. Writer-side flags are rejected before anything renders or
+	// writes, so a checks-only invocation can never stage an orchestrate,
+	// promote, release, or manage-release artifact by accident.
+	if cfg.ChecksOnly {
+		return generateChecksOnly(cfg, opts, baseDir)
+	}
+
+	// Reverse-transition guard (#749): a plain generation beside the managed
+	// own companion would write the ACTIVE adopting downstream companion under
+	// the still-active own writer — two writers for one pin event. Refuse
+	// before anything is written, --force included, with the explicit
+	// retirement step named. checks-only generation writes no writer and is
+	// never gated; own-repo generation plans the companion itself and is
+	// skipped with the same condition Plan applies.
+	if !opts.ownRepo && NewReconcileGenerator(cfg, baseDir).Enabled() {
+		if err := RefuseLingeringOwnRepoCompanion(baseDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+			return err
+		}
+		// The write step below anchors its workflow paths at the process
+		// working directory, not baseDir: with -c config/cascade.yaml the
+		// guard just followed config/ while the output landed in
+		// .github/workflows/ under the cwd, so a companion at the ACTUAL
+		// write destination was adopted over without refusal. Guard the
+		// destination the plain write really targets as well. The read-only
+		// modes skip this current-directory check: --dry-run prints and
+		// --validate-only returns without writing anything, so aiming them
+		// at another repository from inside a cascade checkout (whose own
+		// tree carries the companion) must succeed. Any real write still
+		// refuses, because its output lands in the current directory.
+		if !opts.dryRun && !opts.validateOnly {
+			if err := RefuseLingeringOwnRepoCompanion("."); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+				return err
+			}
+		}
 	}
 
 	// Determine which workflows to generate
@@ -444,7 +492,29 @@ func runGenerateWorkflow(opts generateOptions) error {
 	// Generate the opt-in emitted pin-reconcile lane (reconcile.enabled):
 	// the pull_request detector plus its workflow_run companion. Absent or
 	// disabled reconcile emits nothing, so existing manifests are unaffected.
-	reconcileGen := NewReconcileGenerator(cfg, baseDir)
+	// Own-repo mode threads WithOwnRepoPairing (never WithOwnRepo): the
+	// downstream companion keeps its name and its workflow_run listener on the
+	// generated "Cascade Reconcile Check" detector, but its write side is
+	// inert. The plain companion's regenerate would run WITHOUT the own-repo
+	// contract and silently rewrite cascade's self-hosted release plumbing and
+	// managed pin manifest, so pin adoption belongs exclusively to the
+	// dedicated own companion written below — one writer per event. Threading
+	// WithOwnRepo instead would render the self-hosted pin-reconcile bytes into
+	// cascade-reconcile-companion.yaml — byte-identical to the dedicated own
+	// companion — producing two writers both listening to "PR Validation" and
+	// both able to push, and leaving nothing listening to the detector. The
+	// inert bytes replace whatever the path carried (an adopting companion from
+	// a plain-mode regen cannot linger active: the next own-repo regen
+	// overwrites it and verify reports it as drift until then); regenerating
+	// without --own-repo while the own companion is still present is REFUSED
+	// (#749) — the plain output would restore the active adopting writer
+	// beside it — so the reverse switch requires the explicit retirement
+	// first, enforced by the guard above and mirrored in Plan.
+	var reconcileOpts []ReconcileOption
+	if opts.ownRepo {
+		reconcileOpts = append(reconcileOpts, WithOwnRepoPairing())
+	}
+	reconcileGen := NewReconcileGenerator(cfg, baseDir, reconcileOpts...)
 	reconcileGen.setInstallMode(opts.cliInstallMode)
 	if reconcileGen.Enabled() {
 		content, err := reconcileGen.Generate()
@@ -477,6 +547,35 @@ func runGenerateWorkflow(opts generateOptions) error {
 			}
 			generatedFiles = append(generatedFiles, companionOutPath)
 			fmt.Printf("Generated workflow: %s\n", companionOutPath)
+		}
+	}
+
+	// Own-repo mode also regenerates cascade's own self-heal companion
+	// (.github/workflows/pin-reconcile.yaml), independent of the manifest's
+	// reconcile.enabled: the companion is cascade's own release plumbing, and
+	// a custom cli_source must re-address its install step instead of leaving
+	// upstream downloads behind after reconcile adopted a fork pin. The
+	// default source renders the historical bytes, so a clean own-repo tree
+	// regenerates byte-identically and reports up-to-date rather than
+	// churning the file. The downstream companions above stay gated on
+	// reconcile.enabled — this block never emits them for a manifest that
+	// plans no reconcile lane.
+	if opts.ownRepo {
+		// The companion's reconcile invocation must carry the mode explicitly in
+		// binary mode (the regenerate inside it is never allowed to infer the
+		// mode from generated output), so the same --cli-install value that
+		// shaped every other generated file shapes this one too.
+		companion := OwnRepoCompanionContent(cfg, baseDir, WithCLIInstall(opts.cliInstall))
+		if opts.dryRun {
+			fmt.Println("\n=== pin-reconcile.yaml (own-repo companion) ===")
+			fmt.Print(companion)
+		} else if existing, readErr := os.ReadFile(OwnRepoCompanionPath); readErr == nil && string(existing) == companion { //nolint:gosec // fixed repository-relative companion path.
+			fmt.Printf("Up to date: %s\n", OwnRepoCompanionPath)
+		} else if err := writeWorkflow(OwnRepoCompanionPath, companion, opts.force); err != nil {
+			return fmt.Errorf("writing own-repo pin-reconcile companion: %w", err)
+		} else {
+			generatedFiles = append(generatedFiles, OwnRepoCompanionPath)
+			fmt.Printf("Generated workflow: %s\n", OwnRepoCompanionPath)
 		}
 	}
 

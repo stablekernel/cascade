@@ -75,11 +75,12 @@ type EnvStateSnapshot struct {
 
 // BuildState tracks the state of a single build within an environment
 type BuildState struct {
-	SHA        string            `yaml:"sha,omitempty" json:"sha,omitempty"`
-	BuiltAt    string            `yaml:"built_at,omitempty" json:"built_at,omitempty"`
-	BuiltBy    string            `yaml:"built_by,omitempty" json:"built_by,omitempty"`
-	ArtifactID string            `yaml:"artifact_id,omitempty" json:"artifact_id,omitempty"` // Immutable artifact identifier from build output (e.g., Docker image digest)
-	Tags       map[string]string `yaml:"tags,omitempty" json:"tags,omitempty"`               // state_tags values
+	SHA           string            `yaml:"sha,omitempty" json:"sha,omitempty"`
+	SuccessfulSHA string            `yaml:"successful_sha,omitempty" json:"successful_sha,omitempty"` // Trunk revision whose build provably succeeded; empty means success is unproven (legacy or failed record)
+	BuiltAt       string            `yaml:"built_at,omitempty" json:"built_at,omitempty"`
+	BuiltBy       string            `yaml:"built_by,omitempty" json:"built_by,omitempty"`
+	ArtifactID    string            `yaml:"artifact_id,omitempty" json:"artifact_id,omitempty"` // Immutable artifact identifier from build output (e.g., Docker image digest)
+	Tags          map[string]string `yaml:"tags,omitempty" json:"tags,omitempty"`               // state_tags values
 }
 
 // DeployState tracks the state of a single deployable within an environment
@@ -152,6 +153,14 @@ type TrunkConfig struct {
 	// map). Empty = no-environment setup (library/CLI projects).
 	Environments []EnvironmentEntry `yaml:"environments,omitempty" json:"environments,omitempty"`
 	CLIVersion   string             `yaml:"cli_version,omitempty" json:"cli_version,omitempty"` // cascade CLI version (e.g., v1.0.0)
+	// CLISource is the owner/repo slug of the cascade distribution the generated
+	// workflows install the CLI from: the setup-cli composite action reference in
+	// action mode, and every release download plus the cosign certificate identity
+	// in binary mode. Empty or the default keeps every generated file byte-identical to
+	// the upstream behavior. A fork that owns its supply chain sets its own slug so
+	// generated pipelines never run upstream binaries. Global-only: components
+	// cannot override it, because one repository installs exactly one CLI.
+	CLISource string `yaml:"cli_source,omitempty" json:"cli_source,omitempty"`
 	// CLIVersionSHA is the 40-hex commit SHA that cli_version resolves to. When
 	// set and pin_mode is sha, generated setup-cli self-action refs are pinned to
 	// this commit with cli_version carried as a trailing comment; otherwise the
@@ -209,7 +218,16 @@ type TrunkConfig struct {
 	Deployments *DeploymentsConfig `yaml:"deployments,omitempty" json:"deployments,omitempty"`
 	PinMode     string             `yaml:"pin_mode,omitempty" json:"pin_mode,omitempty"` // tag | sha (default tag)
 	ActionPins  map[string]string  `yaml:"action_pins,omitempty" json:"action_pins,omitempty"`
-	Telemetry   *TelemetryConfig   `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
+	// ChecksOnly is the opt-in checks-only adoption mode (#732). When true, plan,
+	// generate-workflow and verify all agree on a reduced, read-only file set: the
+	// enabled check lanes (validate_check, merge_queue, pr_preview, drift_check)
+	// and nothing else. No orchestrate, promote/release, external-update, hotfix,
+	// rollback, reconcile, state write, or manage-release action is planned,
+	// generated, or required by verify, so a repo can adopt cascade for review
+	// before installing any writer. Absent or false keeps the full default set
+	// byte-identical. Global-only: never settable per component.
+	ChecksOnly bool             `yaml:"checks_only,omitempty" json:"checks_only,omitempty"`
+	Telemetry  *TelemetryConfig `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
 	// Components reserves the shape for independently versioned components sharing
 	// one manifest (#176). v1 contract: parse + structural validation only; no
 	// generator, state, or runtime behavior is attached. Absent by default.
@@ -392,6 +410,22 @@ func (c *TrunkConfig) ValidateSchemaVersion() (warnings []string, fatalErr error
 // and keep the doc examples in sync (TestDefaultCLIVersion_MatchesDocsExamples).
 const DefaultCLIVersion = "v0.16.2"
 
+// DefaultCLISource is the cascade distribution the generated workflows install
+// the CLI from when cli_source is unset: the upstream repository. Its releases
+// carry the signed archives the setup action and binary mode verify.
+const DefaultCLISource = "stablekernel/cascade"
+
+// GetCLISource returns the configured CLI distribution source, defaulting to
+// the upstream repository when unset. The value is a validated owner/repo slug
+// (validateEmittedScalars), spliced into the setup action reference, the binary
+// install's release downloads and the cosign certificate identity.
+func (c *TrunkConfig) GetCLISource() string {
+	if c.CLISource == "" {
+		return DefaultCLISource
+	}
+	return c.CLISource
+}
+
 // GetCLIVersion returns the configured CLI version, resolving mutable refs to the
 // immutable pinned default for supply-chain integrity.
 // Supported values:
@@ -405,6 +439,17 @@ func (c *TrunkConfig) GetCLIVersion() string {
 	default:
 		return c.CLIVersion
 	}
+}
+
+// CLIVersionUnpinned reports whether cli_version is unset or the mutable
+// "latest", both of which resolve to the built-in DefaultCLIVersion. Install
+// modes that postdate that pin (checks-only, release-disabled promotion)
+// require an explicit version; the contracts that enforce it are
+// conscious-pinning guards, not compatibility tests, so they never compare
+// against DefaultCLIVersion — a bump would then reject a compatible explicit
+// pin while accepting the previous default pinned verbatim.
+func (c *TrunkConfig) CLIVersionUnpinned() bool {
+	return c.CLIVersion == "" || c.CLIVersion == "latest"
 }
 
 // GetTagPrefix returns the configured tag prefix, or "v" when none is set. The
@@ -1064,6 +1109,32 @@ func (c *TrunkConfig) EnvironmentNames() []string {
 	return names
 }
 
+// PromotionLadderNames returns the environment ladder a promotion plans and
+// executes over. With release management enabled (the default) it is
+// EnvironmentNames verbatim. With release_build.disabled it excludes a literal
+// "release" entry: the marker is release-management bookkeeping a disabled
+// manifest never maintains, so it is neither a promotion source, a promotion
+// target, nor a mode choice, and walking over it would report deployments
+// "up to date" across the gap between the neighbors it separates. Environments
+// with a declared role: are preserved — a role moves the prerelease/release
+// markers onto a named environment, it does not create the marker, so a
+// disabled manifest's role: release entry keeps being promoted into like any
+// other environment.
+func (c *TrunkConfig) PromotionLadderNames() []string {
+	names := c.EnvironmentNames()
+	if c.ReleaseEnabled() {
+		return names
+	}
+	filtered := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "release" {
+			continue
+		}
+		filtered = append(filtered, name)
+	}
+	return filtered
+}
+
 // EnvConfig returns the inline per-environment settings for the named
 // environment and whether that environment is declared. It replaces the former
 // environment_config map lookup now that settings live on each environments
@@ -1164,6 +1235,43 @@ func (c *TrunkConfig) GetAllDirectPromotionOptions() []PromotionOption {
 // These are the direct promotion options (e.g., dev-to-test, dev-to-prod)
 func (c *TrunkConfig) GetCascadeTargets() []PromotionOption {
 	return c.GetAllDirectPromotionOptions()
+}
+
+// PromotionLadderOptions returns the cascade targets a release-disabled
+// promotion may request: every ordered pair over PromotionLadderNames. With
+// release_build.disabled the literal "release" marker is not a promotion
+// endpoint, so it is neither offered nor accepted. Roles are release-
+// management semantics; a disabled manifest's targets are purely positional
+// over the filtered ladder.
+func (c *TrunkConfig) PromotionLadderOptions() []PromotionOption {
+	envs := c.PromotionLadderNames()
+	if len(envs) < 2 {
+		return nil
+	}
+	prodEnv := envs[len(envs)-1]
+	prereleaseEnv := envs[len(envs)-2]
+
+	var options []PromotionOption
+	for i := 0; i < len(envs)-1; i++ {
+		fromEnv := envs[i]
+		for j := i + 1; j < len(envs); j++ {
+			toEnv := envs[j]
+			envsToUpdate := make([]string, 0, j-i)
+			for k := i + 1; k <= j; k++ {
+				envsToUpdate = append(envsToUpdate, envs[k])
+			}
+			options = append(options, PromotionOption{
+				Name:         fromEnv + "-to-" + toEnv,
+				FromEnv:      fromEnv,
+				ToEnv:        toEnv,
+				EnvsToUpdate: envsToUpdate,
+				IsRelease:    toEnv == prodEnv,
+				IncludesProd: toEnv == prodEnv,
+				IsPrerelease: toEnv == prereleaseEnv,
+			})
+		}
+	}
+	return options
 }
 
 // IsSingleEnvironment returns true if only one environment is configured

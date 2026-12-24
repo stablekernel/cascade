@@ -165,13 +165,16 @@ steps:
             - "if: ${{ !cancelled() && needs.deploy-web.result == 'failure' }}"
             - "if: ${{ !cancelled() && needs.deploy-web-retry-1.result == 'failure' }}"
             # A job result is immutable, so needs.deploy-web.result stays
-            # 'failure' for the whole run even after a shim redeploys the
-            # environment successfully. Both the finalize failure gate and the
-            # manifest-update gate must therefore judge the ladder's effective
-            # result ("did any attempt succeed?") rather than the base job's
-            # frozen one. The runtime half of this cannot be exercised here (see
-            # the note below), so the expressions are pinned as emitted text.
-            - "WEB_RESULT: ${{ (needs.deploy-web.result == 'success' || needs.deploy-web-retry-1.result == 'success' || needs.deploy-web-retry-2.result == 'success') && 'success' || 'failure' }}"
+            # "failure" even when a retry shim rescues the run — which is
+            # exactly why the manifest-update gate must judge the ladder's
+            # effective result ("did any attempt succeed?") rather than the
+            # base job's frozen one. The runtime half of this cannot be
+            # exercised here (see the note below), so the expressions are
+            # pinned as emitted text.
+            # DEPLOY_RESULT_WEB is the deploy family's env key (#729 renamed the
+            # shared <NAME>_RESULT suffix into disjoint DEPLOY_RESULT_/BUILD_RESULT_
+            # families so build and deploy names cannot collide).
+            - "DEPLOY_RESULT_WEB: ${{ (needs.deploy-web.result == 'success' || needs.deploy-web-retry-1.result == 'success' || needs.deploy-web-retry-2.result == 'success') && 'success' || 'failure' }}"
             - "!(needs.deploy-web-retry-1.result == 'success' || needs.deploy-web-retry-2.result == 'success')"
             # notify (deploys[].depends_on: web) must list every one of web's
             # retry shims in its own needs:, not only the base job, so the shims
@@ -187,7 +190,7 @@ steps:
             - "deploy-web-retry-3:"
             # The manifest gate must never bind to the immutable base result: that
             # is what denied a retry-rescued deploy in recorded state.
-            - "WEB_RESULT: ${{ needs.deploy-web.result }}"
+            - "DEPLOY_RESULT_WEB: ${{ needs.deploy-web.result }}"
             # Lock the fix: the shim gate must never regress to the bare boolean
             # form (no status function), which real GitHub skips when the base
             # failed. The wrapped ${{ !cancelled() && ... }} form is asserted

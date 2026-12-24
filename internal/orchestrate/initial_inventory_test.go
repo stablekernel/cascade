@@ -181,9 +181,10 @@ func TestInitialBuildInventory_RecordedSuccessStillSkips(t *testing.T) {
 		nil)
 
 	// Record proof the way the finalize CLI does: a per-build leaf written on
-	// success (orchestrator.go updateState), not an aggregate SHA. The row also
-	// carries the aggregate version/SHA a real finalize writes; either alone
-	// makes the row non-virgin.
+	// success (orchestrator.go updateState), carrying the successful_sha marker
+	// equal to its sha — the only build proof the #729 ladder accepts. The row
+	// also carries the aggregate version/SHA a real finalize writes; either
+	// alone makes the row non-virgin.
 	manifest := `ci:
   config:
     trunk_branch: main
@@ -201,6 +202,7 @@ func TestInitialBuildInventory_RecordedSuccessStillSkips(t *testing.T) {
       builds:
         app:
           sha: ` + head + `
+          successful_sha: ` + head + `
 `
 	require.NoError(t, os.WriteFile(manifestPath, []byte(manifest), 0o644))
 
@@ -315,6 +317,7 @@ func TestInitialBuildInventory_ComponentVirginRuns(t *testing.T) {
           builds:
             web:
               sha: ` + head + `
+              successful_sha: ` + head + `
 `
 	require.NoError(t, os.WriteFile(manifestPath, []byte(componentManifest), 0o644))
 
@@ -376,10 +379,13 @@ func TestInitialBuildInventory_EnvironmentRowVirginRuns(t *testing.T) {
 // first-run selection. An aggregate version written by an earlier finalizer
 // (orchestrator.go updateState writes SHA/version on every run, successful or
 // not), a populated build map whose leaf carries no SHA, and a previous-state
-// snapshot each make the row non-virgin; the historical HEAD~1 fallback
-// applies exactly as without the opt-in. Metadata-only bookkeeping
-// (committed_by, committed_at, base_sha) is outside the predicate: such a row
-// still counts as virgin, so the opt-in still applies.
+// snapshot each make the row non-virgin; the opt-in has no effect there. What
+// applies instead is the #729 ladder: the row carries no provably successful
+// build, so the build is reselected once under the rebuild-once policy on an
+// explicit empty base — never the HEAD~1 fallback, which could BE the failed
+// attempt. Metadata-only bookkeeping (committed_by, committed_at, base_sha)
+// is outside the predicate and stays virgin; that case is pinned by
+// TestInitialBuildInventory_MetadataOnlyRowIsStillVirgin.
 func TestInitialBuildInventory_RequiresTrulyVirginRow(t *testing.T) {
 	repoDir, head := delayedDispatchRepo(t)
 	t.Chdir(repoDir) // git.GetCommits reads the process CWD; match the CLI runtime.
@@ -422,12 +428,13 @@ func TestInitialBuildInventory_RequiresTrulyVirginRow(t *testing.T) {
 			res, err := orch.Setup(head)
 			require.NoError(t, err)
 
-			// HEAD~1 is the docs commit; the src/** diff is empty, so the
-			// historical fallback skips — the opt-in must not override it.
-			assert.False(t, res.RunBuilds["app"],
-				"recorded state of any shape is history: the fallback must keep the skip")
-			assert.NotEmpty(t, res.BaseSHAs["build_app"],
-				"the fallback base must stay the recorded HEAD~1 anchor, not an explicit empty base")
+			// The row is history, so the opt-in is out of the picture and the
+			// #729 ladder applies: no provably successful build means baseline
+			// unknown — an explicit empty base re-runs the build once.
+			assert.True(t, res.RunBuilds["app"],
+				"recorded state of any shape is history: the unproven build re-runs under the rebuild-once policy")
+			assert.Empty(t, res.BaseSHAs["build_app"],
+				"an unproven build on a recorded row gets an explicit empty base, not the HEAD~1 fallback")
 		})
 	}
 }
@@ -501,13 +508,15 @@ func TestInitialBuildInventory_MetadataOnlyRowIsStillVirgin(t *testing.T) {
 	}
 }
 
-// TestInitialBuildInventory_MixedHistoryKeepsFallback pins the boundary: the
-// opt-in applies only while the environment has NO recorded history. A row
-// that already proves one build (but carries no environment-level SHA) keeps
-// the historical fallback for every build — and with the opt-in on, the
-// decisions must be identical to the opt-in off, so enabling the option never
-// changes a partially-recorded environment's behavior.
-func TestInitialBuildInventory_MixedHistoryKeepsFallback(t *testing.T) {
+// TestInitialBuildInventory_MixedHistoryProvenSkipsUnprovenRebuilds pins the
+// boundary: the opt-in applies only while the environment has NO recorded
+// history. A row that already proves one build (but carries no environment-
+// level SHA) keeps the #729 ladder for every build: the proven build keeps its
+// anchor and skips, an unproven sibling rebuilds once on an explicit empty
+// base — and with the opt-in on, the decisions must be identical to the
+// opt-in off, so enabling the option never changes a partially-recorded
+// environment's behavior.
+func TestInitialBuildInventory_MixedHistoryProvenSkipsUnprovenRebuilds(t *testing.T) {
 	repoDir, head := delayedDispatchRepo(t)
 	t.Chdir(repoDir) // git.GetCommits reads the process CWD; match the CLI runtime.
 	manifestPath := initialInventoryManifest(t, repoDir, "",
@@ -518,8 +527,8 @@ func TestInitialBuildInventory_MixedHistoryKeepsFallback(t *testing.T) {
 		},
 		nil)
 
-	// Record proof for app only (its own build leaf, no env-level SHA), leaving
-	// tool with no row at all.
+	// Record proof for app only (its own build leaf with the successful_sha
+	// marker, no env-level SHA), leaving tool with no row at all.
 	manifest := `ci:
   config:
     trunk_branch: main
@@ -538,6 +547,7 @@ func TestInitialBuildInventory_MixedHistoryKeepsFallback(t *testing.T) {
       builds:
         app:
           sha: ` + head + `
+          successful_sha: ` + head + `
 `
 	require.NoError(t, os.WriteFile(manifestPath, []byte(manifest), 0o644))
 
@@ -572,7 +582,10 @@ func TestInitialBuildInventory_MixedHistoryKeepsFallback(t *testing.T) {
 
 	assert.False(t, res.RunBuilds["app"], "the proven build keeps its recorded anchor and skips")
 	assert.Equal(t, head, res.BaseSHAs["build_app"])
-	assert.NotEmpty(t, res.BaseSHAs["build_tool"])
+	assert.True(t, res.RunBuilds["tool"],
+		"the unproven sibling has no successful_sha proof: the #729 ladder rebuilds it once")
+	assert.Empty(t, res.BaseSHAs["build_tool"],
+		"the unproven sibling's base is explicitly empty, not the HEAD~1 fallback")
 }
 
 // TestInitialBuildInventory_MalformedTypeIsRejected pins strict typing: a

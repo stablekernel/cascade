@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -12,13 +13,14 @@ import (
 )
 
 var (
-	promotionMode     string
-	promotionForce    bool
-	allowBreaking     bool
-	deploysFilter     string
-	rollbackOnFailure bool
-	allowDowngrade    bool
-	deployCheckFlags  map[string]bool
+	promotionMode       string
+	promotionForce      bool
+	allowBreaking       bool
+	deploysFilter       string
+	rollbackOnFailure   bool
+	allowDowngrade      bool
+	deployCheckFlags    map[string]bool
+	requireDeployOnlyV1 bool
 )
 
 // newPreflightCommand creates the 'promote preflight' subcommand.
@@ -49,6 +51,7 @@ With --gha-output, writes directly to $GITHUB_OUTPUT for use in workflows.`,
 	cmd.Flags().StringVar(&deploysFilter, "deploys", "all", "Deploys to promote (comma-separated names or 'all')")
 	cmd.Flags().BoolVar(&rollbackOnFailure, "rollback-on-failure", true, "Revert successful deploys if any fails")
 	cmd.Flags().BoolVar(&allowDowngrade, "allow-downgrade", false, "Permit promoting an older version onto an env (downgrade); prod always requires this even if a lower env allowed it")
+	cmd.Flags().BoolVar(&requireDeployOnlyV1, "require-deploy-only-v1", false, "Require the deploy-only handshake (release_build.disabled manifests): verifies release management is disabled, annotates the plan per hop, and binds it to the finalize via plan digest and binary identity")
 
 	return cmd
 }
@@ -76,6 +79,18 @@ func runPreflight(cmd *cobra.Command, args []string) error {
 	// preflight.
 	if err := applyResolvedComponentConfig(cicdFile, componentName); err != nil {
 		return err
+	}
+
+	// Upgrade-matrix gate: a manifest whose RESOLVED config disables release
+	// management runs its promotion under the deploy-only handshake, so the
+	// plan is bound to a digest and a verified binary before any deploy runs.
+	// A caller that does not acknowledge the handshake is an old generated
+	// workflow (or a manual dispatch that skipped it): refusing here fails the
+	// preflight step before any deploy callback runs, instead of letting an
+	// unbound plan drive the promotion. Generated workflows always pass the
+	// flag; a manual diagnostic on a disabled manifest passes it too.
+	if !cicdFile.Config.ReleaseEnabled() && !requireDeployOnlyV1 {
+		return fmt.Errorf("release_build.disabled preflight requires --require-deploy-only-v1: the deploy-only handshake binds the plan to a digest and a verified binary before any deploy runs; re-run from a regenerated workflow set, or acknowledge the handshake explicitly on a manual dispatch")
 	}
 
 	// Parse and validate mode
@@ -115,14 +130,15 @@ func runPreflight(cmd *cobra.Command, args []string) error {
 
 	// Run preflight
 	pf := NewPreflighter(PreflighterOptions{
-		Config:            cicdFile,
-		Mode:              mode,
-		Target:            cascadeTarget,
-		Force:             promotionForce,
-		BaseDir:           "",
-		DeploysFilter:     deploysFilterList,
-		RollbackOnFailure: rollbackOnFailure,
-		AllowDowngrade:    allowDowngrade,
+		Config:              cicdFile,
+		Mode:                mode,
+		Target:              cascadeTarget,
+		Force:               promotionForce,
+		BaseDir:             "",
+		DeploysFilter:       deploysFilterList,
+		RollbackOnFailure:   rollbackOnFailure,
+		AllowDowngrade:      allowDowngrade,
+		RequireDeployOnlyV1: requireDeployOnlyV1,
 	})
 	for name, include := range deployCheckFlags {
 		pf.SetDeployCheck(name, include)
@@ -167,6 +183,11 @@ func runPreflight(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// writePreflightGHAOutput emits the preflight outputs the generated promote
+// workflow consumes. The deploy-only handshake outputs ride last: they exist
+// only when the caller passed --require-deploy-only-v1 and the handshake
+// completed, so a workflow can gate its deploy jobs on deploy_only_v1 == 'ok'
+// and a finalize can require the plan digest and binary identity.
 func writePreflightGHAOutput(result *PreflightResult) error {
 	w := ghaoutput.New()
 
@@ -226,6 +247,28 @@ func writePreflightGHAOutput(result *PreflightResult) error {
 	// Full promotion result as JSON
 	if err := w.SetJSON("promotion_result", result.PromotionResult); err != nil {
 		return err
+	}
+
+	// Deploy-only handshake outputs. Emitted only on a completed handshake,
+	// so an enabled-mode preflight (or one run without the flag) emits none
+	// of these keys and a generated gate reading them fails closed.
+	if result.DeployOnlyV1 {
+		w.Set("deploy_only_v1", "ok")
+		w.Set("plan_digest", result.PlanDigest)
+		w.Set("cli_sha256", result.CLIsha256)
+		// Per-deploy rollback revisions, deploy name → environment → the
+		// pre-promotion SHA a rollback of that pair must restore.
+		names := make([]string, 0, len(result.PairRollbackSHAs))
+		for name := range result.PairRollbackSHAs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			key := "deploy_rollback_shas_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+			if err := w.SetJSON(key, result.PairRollbackSHAs[name]); err != nil {
+				return err
+			}
+		}
 	}
 
 	return w.Flush()

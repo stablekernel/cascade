@@ -237,6 +237,272 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  callback-compatibility:
+    # Read-only cross-repo callback compatibility (the modeled slice of #718).
+    # Runs ONLY on ready pull requests and merge groups — the two events where
+    # a merge decision is actually being made — and independently of shard
+    # selection: a docs-only change skips the heavy suite but must still keep
+    # the generated cross-repo caller consistent with the pinned callee
+    # contract. Deliberately NOT on push or workflow_dispatch: a manual
+    # dispatch may check out an arbitrary `inputs.ref` while this job always
+    # tests the trigger SHA, so a receipt there could pair a compatibility
+    # verdict with a different revision than the shards ran; and trunk pushes
+    # would make this read-only job depend on the callee's external
+    # availability. The job is unit-level and read-only: it proves the emitted
+    # call against an independently pinned snapshot of the callee
+    # (TestCrossRepoCall_*) and refuses when the callee file on the callee's
+    # live ref no longer matches that snapshot's blob. It never executes the
+    # callee and cannot observe GitHub-side startup validation of the called
+    # workflow; docs/src/content/docs/internals/testing.md documents that
+    # boundary. The Integration Gate requires this job's success plus a
+    # receipt proving it tested exactly the revision under test (and the
+    # observed blob matching the pin) on those events, so no pass branch is
+    # reachable on a stale or mismatched run.
+    name: Callback Compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group' }}
+    permissions:
+      contents: read
+    outputs:
+      tested_sha: ${{ steps.contract.outputs.tested_sha }}
+      callee_blob: ${{ steps.pin.outputs.callee_blob }}
+      callee_target: ${{ steps.pin.outputs.callee_target }}
+      observed_found: ${{ steps.contract.outputs.observed_found }}
+      observed_uses: ${{ steps.contract.outputs.observed_uses }}
+      observed_job: ${{ steps.contract.outputs.observed_job }}
+      observed_inputs: ${{ steps.contract.outputs.observed_inputs }}
+      generated_sha256: ${{ steps.contract.outputs.generated_sha256 }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          # The default checkout resolves to github.sha on every trigger this
+          # workflow runs on. The receipt below reads the checked-out commit
+          # back rather than trusting the trigger, so the gate can verify the
+          # tested revision itself.
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          # One short unit-level run; module downloads come straight from the
+          # proxy and a populated cache is not worth carrying for a job this
+          # small.
+          cache: false
+
+      - name: Verify pinned callee snapshot
+        id: pin
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // Read-only metadata fetch of the cross-repo callee (#718). The
+            // pinned snapshot is the independently reviewed revision of this
+            // file; the live ref must still resolve to the same blob or the
+            // pin is stale. Missing, unreadable and stale results refuse the
+            // job instead of qualifying on absent evidence, and this step
+            // never executes any callee content.
+            const owner = 'stablekernel';
+            const repo = 'cascade-example-artifact-a';
+            const ref = 'main';
+            const path = '.github/workflows/build-shared.yaml';
+            const pinned = 'b832ff254d631b3c095f4be31436f0a1494eb93b';
+            let res;
+            try {
+              res = await github.rest.repos.getContent({ owner, repo, path, ref });
+            } catch (err) {
+              core.setFailed(`callback compatibility: cannot read ${owner}/${repo}@${ref}:${path} (status ${err.status || 'unknown'}); refusing to qualify on a missing or unreadable snapshot`);
+              return;
+            }
+            if (Array.isArray(res.data) || res.data.type !== 'file') {
+              core.setFailed(`callback compatibility: ${path}@${ref} is not a file; refusing to qualify on an unreadable snapshot`);
+              return;
+            }
+            const observed = res.data.sha;
+            if (observed !== pinned) {
+              core.setFailed(`callback compatibility: pinned callee moved (observed blob ${observed}, pinned ${pinned}); re-derive the fixture and pin from the new snapshot instead of trusting a stale pin`);
+              return;
+            }
+            core.setOutput('callee_blob', observed);
+            core.setOutput('callee_target', `${owner}/${repo}/${path}@${ref}`);
+            core.info(`callback compatibility: ${owner}/${repo}@${ref}:${path} matches the pinned snapshot blob ${pinned}`);
+
+      - name: Run cross-repo contract tests
+        id: contract
+        run: |
+          set -euo pipefail
+          json="$RUNNER_TEMP/crossrepo-contract.json"
+          receipt="$RUNNER_TEMP/crossrepo-receipt.json"
+          rm -f "$receipt"
+          # The receipt must be set DURING the run: the test binary writes the
+          # call it actually extracted from the generated content, so the
+          # summary reports observed evidence rather than boilerplate.
+          export CROSSREPO_RECEIPT="$receipt"
+          # Exit status is preserved: a failing run fails this step and the
+          # gate, and the JSON log is still written for the summary evidence.
+          set +e
+          go test -count=1 -json ./internal/generate -run '^TestCrossRepoCall_' > "$json"
+          status=$?
+          set -euo pipefail
+          if [ "$status" -ne 0 ]; then
+            jq -r 'select(.Action == "output") | select(.Output | test("^(-{3} (FAIL|SKIP)|FAIL|ok )")) | .Output' "$json" | head -40 >&2
+            echo "::error::callback compatibility: contract tests failed (exit $status)" >&2
+            exit "$status"
+          fi
+          # Every level of the run must have ended in pass or fail — a skip
+          # at any level is absent evidence, and an empty filter match proves
+          # nothing. Both named top-level parents AND all four
+          # MismatchControls subtests must pass: Go reports a parent as pass
+          # when its subtests skip, so a top-level-only check would let a
+          # skipped mismatch control qualify the run.
+          results="$RUNNER_TEMP/crossrepo-top.tsv"
+          jq -r 'select(.Test != null) | "\(.Action)\t\(.Test)"' "$json" | sort -u > "$results"
+          if [ ! -s "$results" ]; then
+            echo "::error::callback compatibility: the test filter matched no tests; refusing to qualify on an empty selection" >&2
+            exit 1
+          fi
+          bad=0
+          while IFS=$'\t' read -r action name; do
+            case "$action" in
+              fail|skip)
+                echo "::error::callback compatibility: test $name reported $action; refusing to qualify on absent evidence" >&2
+                bad=1
+                ;;
+            esac
+          done < "$results"
+          for name in \
+            TestCrossRepoCall_MatchesPinnedCalleeContract \
+            TestCrossRepoCall_MismatchControls \
+            TestCrossRepoCall_MismatchControls/undeclared_input_the_call_passes \
+            TestCrossRepoCall_MismatchControls/required_input_the_call_does_not_pass \
+            TestCrossRepoCall_MismatchControls/expected_caller_job_missing \
+            TestCrossRepoCall_MismatchControls/unexpected_target; do
+            if ! awk -F'\t' -v t="$name" '$1 == "pass" && $2 == t { found = 1 } END { exit found ? 0 : 1 }' "$results"; then
+              echo "::error::callback compatibility: expected test $name to pass" >&2
+              bad=1
+            fi
+          done
+          if [ "$bad" -ne 0 ]; then
+            exit 1
+          fi
+          # A passing run must have actually observed the generated caller.
+          # The receipt is written by the test binary during the run; a
+          # missing, empty or found=false receipt means the observation never
+          # happened (a short-circuited helper, a stale binary or a rewired
+          # fixture), which is absent evidence — fail the step instead of
+          # emitting a tested revision nothing observed.
+          if [ ! -s "$receipt" ]; then
+            echo "::error::callback compatibility: the passing test run recorded no caller receipt; refusing to qualify on an unobserved run" >&2
+            exit 1
+          fi
+          observed_found=$(jq -r '.found' "$receipt")
+          observed_uses=$(jq -r '.uses // ""' "$receipt")
+          observed_job=$(jq -r '.job // ""' "$receipt")
+          observed_inputs=$(jq -r '(.inputs // []) | join(",")' "$receipt")
+          generated_sha256=$(jq -r '.generated_sha256 // ""' "$receipt")
+          if [ "$observed_found" != "true" ] || [ -z "$observed_uses" ] || [ -z "$generated_sha256" ]; then
+            echo "::error::callback compatibility: the recorded observation is incomplete (found=$observed_found, uses='${observed_uses:-<empty>}', digest='${generated_sha256:-<empty>}'); refusing to qualify" >&2
+            exit 1
+          fi
+          {
+            echo "tested_sha=$(git rev-parse HEAD)"
+            echo "observed_found=$observed_found"
+            echo "observed_uses=$observed_uses"
+            echo "observed_job=$observed_job"
+            echo "observed_inputs=$observed_inputs"
+            echo "generated_sha256=$generated_sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write compatibility summary
+        if: always()
+        env:
+          PIN_OUTCOME: ${{ steps.pin.outcome }}
+          TEST_OUTCOME: ${{ steps.contract.outcome }}
+          OBSERVED_BLOB: ${{ steps.pin.outputs.callee_blob }}
+          RECEIPT_SHA: ${{ steps.contract.outputs.tested_sha }}
+          TRIGGER_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          SOURCE_SNAPSHOT: ce9d8b383eb6a7bc275d4f73bc157d41053d8916
+          PINNED_BLOB: b832ff254d631b3c095f4be31436f0a1494eb93b
+          PINNED_USES: ${{ steps.pin.outputs.callee_target }}
+          OBSERVED_FOUND: ${{ steps.contract.outputs.observed_found }}
+          OBSERVED_USES: ${{ steps.contract.outputs.observed_uses }}
+          OBSERVED_JOB: ${{ steps.contract.outputs.observed_job }}
+          OBSERVED_INPUTS: ${{ steps.contract.outputs.observed_inputs }}
+          GENERATED_SHA256: ${{ steps.contract.outputs.generated_sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The verdict must agree with what the gate will decide: step
+          # outcomes alone are not enough. A successful pin and test run with
+          # a receipt for a different revision, an observed blob that is
+          # not the pinned one, or a receipt that observed a different
+          # caller (rewired target, wrong job, absent call, missing
+          # generated-content digest) is a refused verdict, not a pass.
+          verdict=refused
+          if [ "$PIN_OUTCOME" = "success" ] && [ "$TEST_OUTCOME" = "success" ] \
+             && [ -n "$RECEIPT_SHA" ] && [ "$RECEIPT_SHA" = "$TRIGGER_SHA" ] \
+             && [ -n "$OBSERVED_BLOB" ] && [ "$OBSERVED_BLOB" = "$PINNED_BLOB" ] \
+             && [ "$OBSERVED_FOUND" = "true" ] && [ "$OBSERVED_USES" = "$PINNED_USES" ] \
+             && [ "$OBSERVED_JOB" = "build-sharedlib" ] && [ "$OBSERVED_INPUTS" = "environment,sha" ] \
+             && [ -n "$GENERATED_SHA256" ]; then
+            verdict=pass
+          fi
+          case "$OBSERVED_BLOB" in
+            "$PINNED_BLOB") observed="$OBSERVED_BLOB (matches pin)" ;;
+            "") observed="not observed (snapshot missing, unreadable or stale)" ;;
+            *) observed="$OBSERVED_BLOB (moved; refused)" ;;
+          esac
+          case "$RECEIPT_SHA" in
+            "$TRIGGER_SHA") tested="$RECEIPT_SHA (this run's trigger revision)" ;;
+            "") tested="not written (tests did not complete)" ;;
+            *) tested="$RECEIPT_SHA (stale: not this run's trigger revision $TRIGGER_SHA)" ;;
+          esac
+          case "$EVENT_NAME" in
+            pull_request) range="head $PR_HEAD / base $PR_BASE" ;;
+            merge_group) range="head $GROUP_HEAD / base $GROUP_BASE" ;;
+            *) range="n/a ($EVENT_NAME)" ;;
+          esac
+          fixture="unavailable"
+          [ -f internal/generate/cross_repo_callee_contract_test.go ] && fixture=$(sha256sum internal/generate/cross_repo_callee_contract_test.go | cut -d' ' -f1)
+          evidence="unavailable"
+          [ -f "$RUNNER_TEMP/crossrepo-contract.json" ] && evidence=$(sha256sum "$RUNNER_TEMP/crossrepo-contract.json" | cut -d' ' -f1)
+          # The receipt carries what the tests actually extracted from the
+          # generated content. Missing means the run never observed a call;
+          # do not dress that up as a verdict. A receipt for a caller other
+          # than the pinned target is shown as refused, not silently
+          # normalized.
+          actual="not observed (no receipt: tests did not run to completion)"
+          if [ -f "$RUNNER_TEMP/crossrepo-receipt.json" ]; then
+            observed_uses=$(jq -r '.uses // ""' "$RUNNER_TEMP/crossrepo-receipt.json")
+            rewired=""
+            if [ "$observed_uses" != "$PINNED_USES" ]; then
+              rewired=" — does not match the pinned target; refused"
+            fi
+            actual=$(jq -r '"uses " + .uses + " with inputs [" + ((.inputs // []) | join(", ")) + "] (job " + .job + (if .found then "), call extracted from generated content" else "), call ABSENT from generated content" end)' "$RUNNER_TEMP/crossrepo-receipt.json" 2>&1)"$rewired"
+          fi
+          {
+            echo "## Callback compatibility (modeled)"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| Verdict | $verdict |"
+            echo "| Event / range | $EVENT_NAME — $range |"
+            echo "| Tested revision | $tested |"
+            echo "| Callee pin | stablekernel/cascade-example-artifact-a@main blob $PINNED_BLOB (snapshot $SOURCE_SNAPSHOT) |"
+            echo "| Observed callee blob | $observed |"
+            echo "| Fixture carrier digest | $fixture (internal/generate/cross_repo_callee_contract_test.go) |"
+            echo "| Test evidence digest | $evidence |"
+            echo "| Generated content digest | ${GENERATED_SHA256:-unavailable} (sha256 of the generated caller content the tests inspected) |"
+            echo "| Expected call | modeled standard contract inputs: environment, sha |"
+            echo "| Actual call | $actual |"
+            echo "| Run | $RUN_URL |"
+            echo ""
+            echo "Modeled contract only: this check never executes the callee and does not observe GitHub's startup validation of the called workflow. This summary is run-produced evidence, not protected history: an independent reviewer must verify the pin, fixture and verifier, and rerun them after any change."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   gate:
     # This always-run context is the branch-protection required check. It mirrors
     # the heavy E2E result when E2E runs and passes cleanly when E2E is correctly
@@ -244,8 +510,15 @@ jobs:
     # needs.e2e aggregates every shard in the matrix: its result is success only
     # when all legs pass and failure if any single shard fails, so this gate
     # stays the one required-check identity over the whole sharded suite.
+    # callback-compatibility is a hard prerequisite of every pass branch ON THE
+    # EVENTS WHERE IT RUNS (ready pull requests and merge groups): the modeled
+    # cross-repo contract must hold on exactly the revision under test (verified
+    # by receipt, with the observed blob matching the pin) before the gate may
+    # pass, including on non-code changes where the heavy suite is legitimately
+    # skipped. On other events the job is intentionally skipped and the gate
+    # does not require it.
     name: Integration Gate
-    needs: [changes, plan, e2e]
+    needs: [changes, plan, e2e, callback-compatibility]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     permissions:
@@ -256,6 +529,18 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           PLAN_RESULT: ${{ needs.plan.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          CALLBACK_RESULT: ${{ needs.callback-compatibility.result }}
+          CALLBACK_TESTED_SHA: ${{ needs.callback-compatibility.outputs.tested_sha }}
+          CALLEE_BLOB: ${{ needs.callback-compatibility.outputs.callee_blob }}
+          PINNED_USES: ${{ needs.callback-compatibility.outputs.callee_target }}
+          OBSERVED_FOUND: ${{ needs.callback-compatibility.outputs.observed_found }}
+          OBSERVED_USES: ${{ needs.callback-compatibility.outputs.observed_uses }}
+          OBSERVED_JOB: ${{ needs.callback-compatibility.outputs.observed_job }}
+          OBSERVED_INPUTS: ${{ needs.callback-compatibility.outputs.observed_inputs }}
+          GENERATED_SHA256: ${{ needs.callback-compatibility.outputs.generated_sha256 }}
+          EXPECTED_SHA: ${{ github.sha }}
+          PINNED_CALLEE_BLOB: b832ff254d631b3c095f4be31436f0a1494eb93b
         run: |
           # The detection job must succeed for its `code` output to be trusted.
           # If it failed or was cancelled, fail the gate rather than wave the
@@ -264,6 +549,46 @@ jobs:
             echo "Integration gate: change-detection result=$CHANGES_RESULT, failing the gate."
             exit 1
           fi
+          # Callback compatibility is a hard prerequisite of every pass branch
+          # on the events where the job runs (ready pull requests and merge
+          # groups): anything other than success there is absent evidence — a
+          # skipped, failed, cancelled or missing run must fail the gate rather
+          # than wave the cross-repo contract through unchecked. On other
+          # events the job is intentionally skipped and is not required.
+          case "$EVENT_NAME" in
+            pull_request|merge_group)
+              if [ "$CALLBACK_RESULT" != "success" ]; then
+                echo "Integration gate: callback-compatibility result=$CALLBACK_RESULT on $EVENT_NAME, failing the gate."
+                exit 1
+              fi
+              # The pin output must be present and match the pinned blob: a
+              # successful pin step that emitted no blob proves nothing.
+              if [ -z "$CALLEE_BLOB" ] || [ "$CALLEE_BLOB" != "$PINNED_CALLEE_BLOB" ]; then
+                echo "Integration gate: callback callee blob '${CALLEE_BLOB:-<empty>}' does not match pin $PINNED_CALLEE_BLOB; failing the gate."
+                exit 1
+              fi
+              # The receipt proves the compatibility job tested exactly this
+              # revision. An empty or mismatched receipt means the tested commit is
+              # not the one under review (stale output, rewired checkout or a job
+              # that tested another ref), which must never pass the gate.
+              if [ -z "$CALLBACK_TESTED_SHA" ] || [ "$CALLBACK_TESTED_SHA" != "$EXPECTED_SHA" ]; then
+                echo "Integration gate: callback receipt tested '${CALLBACK_TESTED_SHA:-<empty>}', expected $EXPECTED_SHA; failing the gate on a stale or mismatched revision."
+                exit 1
+              fi
+              # The receipt must record an actual observation of the pinned
+              # caller: the call was found, in the expected job, targeting
+              # exactly the pinned reference, passing exactly the modeled
+              # contract inputs, with the digest of the generated content the
+              # tests inspected. Anything else is a rewired or unobserved run,
+              # which is absent evidence, not a pass.
+              if [ "$OBSERVED_FOUND" != "true" ] || [ "$OBSERVED_JOB" != "build-sharedlib" ] \
+                 || [ "$OBSERVED_USES" != "$PINNED_USES" ] || [ "$OBSERVED_INPUTS" != "environment,sha" ] \
+                 || [ -z "$GENERATED_SHA256" ]; then
+                echo "Integration gate: callback receipt observed job='${OBSERVED_JOB:-<empty>}' uses='${OBSERVED_USES:-<empty>}' inputs='${OBSERVED_INPUTS:-<empty>}' (expected build-sharedlib calling ${PINNED_USES:-<unset>} with environment,sha); failing the gate on a rewired or unobserved run."
+                exit 1
+              fi
+              ;;
+          esac
           # The plan job computes the shard matrix. When no code changed it is
           # correctly skipped (alongside e2e); any other non-success is a real
           # failure that must not be waved through.

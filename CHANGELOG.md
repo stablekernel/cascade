@@ -17,6 +17,58 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **promote:** `release_build.disabled: true` now actually turns off release
+  management during promotion. The generated promote workflow for a disabled
+  component emitted the full release flow — changelog, release object
+  create/update/prerelease/publish, release-build dispatch, publish callback —
+  byte-identical to an enabled one, and the promotion runtime planned a virtual
+  publish at the prerelease-to-prod boundary, stripped the RC suffix, and could
+  deploy a stale release marker to prod. A disabled component now promotes over
+  its real environment ladder: every version carries through unchanged, no
+  release step is generated, no release record is written, and a promotion
+  result still carrying release bookkeeping is refused before any state
+  mutation. Deploys, state recording and rollback still run, but the disabled
+  promotion now refuses the shapes its per-hop graph cannot represent:
+  external deploy lanes, a deploy `rollout` strategy (`fail_fast`/
+  `max_parallel`), an operator-wired `environment` or `sha` deploy input,
+  `--force`, and a first promotion into an environment with no recorded
+  revision while rollback-on-failure is requested (dispatch with
+  `rollback_on_failure: false`, or seed the environment's state). Each
+  refusal names the fix. Enabled (default) output is byte-identical.
+- **promote:** A `release_build.disabled` component's promotion now plans and
+  executes every hop of a multi-environment promotion at its own revision:
+  each hop's deploy receives that hop's source revision, each hop's rollback
+  restores that hop's pre-promotion revision, and recorded state reflects
+  what each environment actually runs instead of broadcasting one hop's
+  success across the plan. Disabled preflight and finalize calls carry a
+  `--require-deploy-only-v1` handshake — the preflight proves the config
+  disables release management and binds the plan with a digest and binary
+  identity the finalize re-verifies before any state write — and both
+  commands refuse a disabled manifest that does not acknowledge it. The
+  mixed-version matrix: an old workflow plus old binary is unmodified and
+  can still publish release records for a disabled component, so upgrade
+  promptly; a regenerated workflow plus an old binary fails the preflight
+  step on the unknown flag, before any deploy; an old workflow plus a new
+  binary is refused at the promote commands, before any deploy or state
+  write. Upgrade the `cli_version` pin and regenerate the workflows as one
+  unit; do not run a mixed set against a disabled component. Note that an
+  unset or `latest` `cli_version` always lands in the old-CLI side of that
+  matrix: it resolves to the built-in default pin, which predates the
+  handshake flag.
+- **config:** generating or validating a multi-environment manifest with a
+  `release_build.disabled` component and no explicit `cli_version` is now
+  refused, before any file is written. The disabled promote workflow's
+  preflight passes `--require-deploy-only-v1`, and the built-in default pin
+  that an unset or `latest` value resolves to predates that flag — every
+  promotion of the regenerated workflow would fail preflight before any
+  deploy. Pin an explicit `cli_version` (a conscious operator choice: the
+  validation does not compare against the built-in default, so an explicit
+  older version stays accepted and an incompatible one fails closed at
+  preflight) or re-enable release management. `checks_only` already required
+  the same explicit pin.
+
 ### Added
 
 - **orchestrate:** `initial_build_inventory: true` opts the first dispatch
@@ -30,15 +82,69 @@ A `Migration` section is added to any release that bumps `schema_version`.
   trigger paths match nothing runs. Repository-wide (never overridden per
   component); deploy bases are never blanked; recorded run state (an aggregate
   SHA or version, a build/deploy entry, a divergence ref, or a previous
-  snapshot) is history and keeps the fallback, while metadata-only bookkeeping
-  (who or when a row was committed, the recorded divergence base) is not — a
-  row carrying only those still counts as having no recorded history, so the
-  opt-in still applies to it; a build that succeeds can enable its linked
-  deploy on that same dispatch, subject to the deploy's existing gates, and
-  its recorded leaf keeps the later no-change skip; removing the option
-  restores the historical fallback exactly. Omitted or false is byte-identical to
-  before. The runtime CLI pin must support the option: upgrade the setup CLI
-  and regenerate the workflows together.
+  snapshot) is history: the option then has no effect and build selection
+  follows the `successful_sha` proof rule (#729), while metadata-only
+  bookkeeping (who or when a row was committed, the recorded divergence base)
+  is not history — a row carrying only those still counts as having no
+  recorded history, so the opt-in still applies to it; a build that succeeds
+  can enable its linked deploy on that same dispatch, subject to the deploy's
+  existing gates, and its recorded leaf keeps the later no-change skip.
+  Omitted or false keeps the #729 selection behavior unchanged. The runtime
+  CLI pin must support the option: upgrade the setup CLI and regenerate the
+  workflows together.
+- **generate:** a `cli_source` manifest field (#679) names the `owner/repo`
+  distribution the generated workflows install the cascade CLI from. Action
+  mode references that distribution's setup-cli action, binds its `source:`
+  input and follows with a fail-closed `Confirm CLI source` step; binary mode
+  points the release downloads and the cosign certificate identity at it (dots
+  in a custom slug are escaped so the identity matches literally). Unset, every
+  generated file is byte-identical to the upstream behavior. The value is validated
+  as a literal owner/repo slug and is global — components cannot override it —
+  and the fork must carry the pinned `cli_version` ref plus a source-aware
+  setup-cli action.
+
+- **generate:** a custom `cli_source` in action mode requires a reviewed,
+  immutable action pin (a concrete `cli_version`, `pin_mode: sha`, and the
+  matching `cli_version_sha`); a movable ref could resolve to a setup-cli
+  action that predates source awareness and silently install the upstream CLI.
+  Generation refuses a softer pin, and the emitted workflows verify the pinned
+  commit's setup-cli action bytes against the reviewed composite before the
+  action runs. A custom distribution's install — action mode, binary mode, and
+  a fork's own reconcile companion — runs the strict custom installer: the
+  signature bundle must be present, cosign must be available, and keyless
+  verification against the source-anchored identity must succeed, with no
+  sha256-only fallback (the default installer keeps its documented fallback).
+  The setup-cli action ignores any preinstalled cascade, bypasses the cache,
+  and publishes the install directory on PATH only after the verified
+  executable probe, so a restored or poisoned binary can never satisfy a
+  custom source. A fork's own reconcile regeneration stays in own-repo mode
+  with the tree's existing install mode, so a pin adoption cannot flip the
+  self-install to another distribution.
+
+- **generator:** `checks_only: true` installs a reduced, read-only cascade
+  (#732). `plan`, `generate-workflow`, and `verify` all agree on the same
+  file set: only the enabled check lanes (`validate_check`, `merge_queue`,
+  `pr_preview`, `drift_check`) and nothing else — no orchestrate, promote,
+  release, hotfix, rollback, reconcile, state write, or manage-release
+  action — so a repo can adopt cascade for review before installing any
+  writer, with no release or deployment credential. Validation requires at
+  least one enabled lane and refuses the write-capable companions
+  (`drift_check.comment`, `pr_preview.comment`, `reconcile.enabled`), a
+  custom `manifest_key`, an unpinned default `cli_version` (the checks run the
+  pinned CLI, and the mode postdates the built-in pin), and the writer-side
+  generate flags — including a writer output path that merely ends in the
+  default file name under another directory; `checks_only`
+  is top-level only. Generation roots the checks at the manifest root, refuses
+  to overwrite a symlink or an unmarked existing file even under `--force`,
+  and `--validate-only` exits before rendering anything. `verify` now scans
+  cascade-marked
+  `.github/actions/*/action.{yaml,yml}` for orphans too (skipping symlinked
+  actions directories, which are outside the managed surface), so a transition
+  in either direction reports every stranded cascade-owned file instead of
+  passing as falsely clean; hand-written files are never deleted. The binary
+  install mode's drift repair hint now names `--cli-install=binary`.
+  `cascade plan` gained `--cli-install`, matching verify.
+
 - **lint:** `cascade lint --check-callees` fetches every cross-repo callback
   workflow at its ref through the `gh` CLI and fails on any input the
   generated call passes that the callee doesn't declare, or requires that the
@@ -77,7 +183,93 @@ A `Migration` section is added to any release that bumps `schema_version`.
   orchestrate-only: promote has no dependency skips to bind `run_policy` to,
   and the `force` dispatch input is promote's continue-past-failure control.
 
+### Changed
+
+- **branch-protection:** BREAKING. `cascade branch-protection` no longer
+  recommends, requires, clears or applies branch-protection rules: which
+  checks block a merge is the repository owner's decision, made and enforced
+  in GitHub. The command now emits an advisory report only — `protection` is
+  always `null` and the companion guidance under `operator_todo` is not part
+  of any API body — and existing protection rules are never touched.
+  `--apply` was removed and exits with an error before any output, file
+  write, token lookup or network call; `--token`, `--repo` and `--api-url`
+  are accepted but ignored so scripts passing them get the clear refusal
+  instead of an unknown-flag error, and no credential is read.
+
+  Migrating from the previous behavior:
+
+  - **Piped the report into a protection PUT**
+    (`cascade branch-protection | jq .protection | gh api -X PUT …`): stop.
+    The report no longer carries a protection body, so nothing it emits is an
+    API body: do not pipe it into a protection PUT. Keep a copy of the
+    current rule set before changing anything in GitHub's settings or API,
+    and read the result back after.
+  - **Used `--apply`** (directly or in a pipeline): remove the flag and the
+    `--token`/`--repo`/`--api-url` inputs, review the emitted report, and
+    apply the protection policy you choose yourself. cascade performs no
+    writes, so no admin token is needed. A run that exits nonzero made no
+    request and wrote no file.
+  - **Relied on the recommended `Setup`/`Finalize` contexts**: those were
+    orchestration jobs, not checks every pull request receives. Which checks
+    block a merge is the repository owner's decision.
+
+  Never pipe this command's output into a protection PUT; the report no
+  longer carries a protection body.
+
 ### Fixed
+
+- **state:** A failed build no longer leaves its attempted SHA behind as a
+  successful baseline (#729). The no-environment finalizer advances
+  `state.prerelease.sha` on every run — including a run whose build failed —
+  and setup's base-SHA ladder treated that aggregate SHA as build proof, so
+  the retry of a first failed run skipped the build it never produced. Setup
+  now anchors a build only on its own recorded success leaf carrying a
+  `successful_sha` marker equal to its `sha` — no deploy or aggregate SHA is
+  ever build proof, because a `run_policy: force` deploy ignores its build
+  failure (and `always` runs only on effective success or a skipped build, so
+  neither proves the build succeeded) and past dependency gates cannot
+  retroactively prove historical results. A leaf without proof (a legacy environments writer
+  recorded a build leaf's sha without a marker — only when that build
+  captured an id — and the legacy no-environment writer recorded only the
+  aggregate; a build that never succeeded has no leaf at all) means
+  "baseline unknown": the build is reselected once under the rebuild-once
+  policy and a log line says so. The marker attests that the revision built;
+  it is not proof of where `artifact_id` came from, so quiesce pre-upgrade
+  writers before trusting ids. The generated
+  Update Manifest step and orchestrate setup ship together: the writer now
+  records a per-build success leaf for every build (not only builds with an
+  `artifact_id` output), judged on the ladder's effective result so a
+  retry-shim rescue records success with the winning attempt's artifact id —
+  and a winning attempt that captured no id (or a build that declares no
+  output) deletes any stale id rather than pairing it with the new SHA —
+  while a failure, cancellation, skipped or missing result leaves the
+  previous successful leaf untouched. The env-var key families in the
+  finalize step are disjoint (`DEPLOY_RESULT_`, `BUILD_RESULT_`,
+  `BUILD_ARTIFACT_`), so a deploy named like a build can no longer emit a
+  duplicate key actionlint rejects. The #351 no-change skip survives,
+  anchored on the proven leaf; aggregate-only legacy rows rebuild once per
+  unproven build and then re-anchor, so the setup CLI and generated workflows
+  must be upgraded together, and an old writer kept running against a new
+  manifest keeps re-running its unproven builds until quiesced. (#729)
+- **generate:** with `--own-repo`, a manifest that also enables `reconcile`
+  no longer emits an active downstream adopter. The downstream companion
+  (`cascade-reconcile-companion.yaml`) kept its name and its listener on the
+  generated detector, but its regenerate runs without the own-repo contract,
+  so on cascade's own tree it dropped the self-hosted release plumbing
+  (source-build install, tag-only mode) and left the managed
+  `pin-reconcile.yaml` on stale pins — two writers for one pin bump. In that
+  combination the companion is now emitted inert: a read-only no-op with a
+  note pointing pin adoption at the dedicated `pin-reconcile.yaml`, the only
+  writer. The detector is unchanged and stays fully active. The reverse
+  switch back is fail-closed: while the managed `pin-reconcile.yaml` is still
+  present, plain `generate-workflow`, `plan`, `verify` and `reconcile` refuse
+  with the retirement step named (delete the companion and commit the
+  removal) instead of silently restoring the active adopting companion
+  beside it — `--force` and `--allow-orphans` do not waive the refusal.
+  `cascade verify --own-repo` reports a stale active companion as drift until
+  the inert bytes land. Output for every other manifest — including a plain
+  downstream tree with `reconcile.enabled` — is byte-identical to the
+  previous release. (#749)
 
 - **fleet:** A selective `fleet-e2e` run now reconciles the requested
   repositories with the suites that actually ran. The `repos` selector is
@@ -97,7 +289,9 @@ A `Migration` section is added to any release that bumps `schema_version`.
   rollback after stacked hotfixes redeployed the wrong image. Finalize now
   needs every build job and passes each one's result, and the `artifact_id`
   of each build whose callback declares that output, through a new `cascade hotfix finalize --build-artifact name=artifact_id`
-  flag. An empty `artifact_id` keeps the recorded one, as orchestrate does.
+  flag. A successful build whose callback declares no `artifact_id` output
+  clears the previous id rather than pairing the pre-hotfix digest with the
+  new SHA, matching the generated writer's success-only invariant.
   The rollback lane's `image_tag`, read from the environment's version,
   is unchanged; what it should be is #664.
 
