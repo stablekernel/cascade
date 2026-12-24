@@ -84,6 +84,23 @@ func TestRefuseLingeringOwnRepoCompanion_OwnershipByMarker(t *testing.T) {
 		assert.NoError(t, RefuseLingeringOwnRepoCompanion(dir),
 			"a hand-written workflow at the same path is outside the managed surface")
 	})
+
+	t.Run("the refusal names the companion by its full path", func(t *testing.T) {
+		dir := t.TempDir()
+		ownPath := filepath.Join(dir, OwnRepoCompanionPath)
+		require.NoError(t, os.MkdirAll(filepath.Dir(ownPath), 0o755))
+		require.NoError(t, os.WriteFile(ownPath,
+			[]byte(OwnRepoGeneratedFileMarker+"\nname: Pin Reconcile\n"), 0o644))
+
+		err := RefuseLingeringOwnRepoCompanion(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), dir,
+			"the refusal must carry the FULL path of the file it found: the guard can fire for a base directory "+
+				"that is not the process working directory, and a bare file name would send the operator to "+
+				"delete the wrong repository's companion")
+		assert.Contains(t, err.Error(), ownPath,
+			"the delete instruction must name the companion by the path the guard actually read")
+	})
 }
 
 // TestReverseTransition_PlainOwnPlainRequiresExplicitRetirement replays the
@@ -234,6 +251,115 @@ func TestReverseTransition_ReconcileDisabledConfigIsNotGated(t *testing.T) {
 		promoteOutputPath: ".github/workflows/promote.yaml",
 		force:             true,
 	}), "plain generation without a reconcile lane must not be gated by the own companion")
+}
+
+// TestReverseTransition_GuardsManifestBaseDirectoryOnItsOwn pins the
+// base-directory check independently of the current-directory check: with
+// -c config/cascade.yaml the guard's base directory is config/ while the
+// process working directory stays the repo root, and ONLY the base directory
+// carries the managed own companion. The current-directory check is silent in
+// that layout, so a regression that drops the base-directory check would
+// adopt over the companion without refusal — this test is what kills that
+// mutation.
+func TestReverseTransition_GuardsManifestBaseDirectoryOnItsOwn(t *testing.T) {
+	dir := reconcilePairingFixture(t, "")
+	chdir(t, dir)
+
+	// Divergent layout: the manifest lives in config/, so the guard's base
+	// directory is dir/config while the process working directory stays dir.
+	manifestBytes, err := os.ReadFile(filepath.Join(dir, ".github", "manifest.yaml"))
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "config", ".github", "workflows"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config", "cascade.yaml"), manifestBytes, 0o644))
+	for _, stub := range []string{"image-build.yaml", "bundle-build.yaml", "deploy.yaml"} {
+		body, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", stub))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config", ".github", "workflows", stub), body, 0o644))
+	}
+	require.NoError(t, os.Remove(filepath.Join(dir, ".github", "manifest.yaml")))
+
+	// The managed own companion from a previous --own-repo generation, ONLY
+	// at the manifest base directory — the working directory's companion path
+	// stays empty, so the current-directory check is silent here.
+	baseOwn := filepath.Join(dir, "config", OwnRepoCompanionPath)
+	require.NoError(t, os.WriteFile(baseOwn,
+		[]byte(OwnRepoGeneratedFileMarker+"\nname: Pin Reconcile\n"), 0o644))
+
+	run := func() error {
+		return runGenerateWorkflow(generateOptions{
+			configPath:        "config/cascade.yaml",
+			manifestKey:       config.DefaultManifestKey,
+			actionFolder:      "manage-release",
+			outputPath:        ".github/workflows/orchestrate.yaml",
+			promoteOutputPath: ".github/workflows/promote.yaml",
+			force:             true,
+		})
+	}
+
+	before := treeDigest(t, dir)
+	err = run()
+	require.Error(t, err, "plain generation must refuse when the companion lingers at the manifest base directory")
+	assert.Contains(t, err.Error(), baseOwn,
+		"the refusal must name the companion by its full path so the operator retires the right file")
+	assert.Equal(t, before, treeDigest(t, dir), "the refused generation must be a no-op, --force included")
+
+	// Explicit retirement unblocks the divergent-layout generation.
+	require.NoError(t, os.Remove(baseOwn))
+	require.NoError(t, run(), "after the retirement the divergent-layout plain generation must succeed")
+}
+
+// TestReverseTransition_ReadOnlyModesCrossRepoFromOwnCheckout pins the
+// read-only carve-out: --validate-only and --dry-run write nothing, so aiming
+// them at ANOTHER repository from inside a cascade checkout (whose own tree
+// carries the managed own companion) must succeed. Only the
+// current-directory check is skipped, and only in those two modes: a real
+// write in the same layout still refuses, because the output lands in the
+// current directory beside the active own writer.
+func TestReverseTransition_ReadOnlyModesCrossRepoFromOwnCheckout(t *testing.T) {
+	own := reconcilePairingFixture(t, "")  // the cascade checkout stand-in
+	down := reconcilePairingFixture(t, "") // the target repository
+	downManifest := filepath.Join(down, ".github", "manifest.yaml")
+
+	// The cascade checkout still carries the managed own companion.
+	ownPath := filepath.Join(own, OwnRepoCompanionPath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(ownPath), 0o755))
+	require.NoError(t, os.WriteFile(ownPath,
+		[]byte(OwnRepoGeneratedFileMarker+"\nname: Pin Reconcile\n"), 0o644))
+
+	chdir(t, own)
+	run := func(mode string) error {
+		opts := generateOptions{
+			configPath:        downManifest,
+			manifestKey:       config.DefaultManifestKey,
+			actionFolder:      "manage-release",
+			outputPath:        ".github/workflows/orchestrate.yaml",
+			promoteOutputPath: ".github/workflows/promote.yaml",
+			force:             true,
+		}
+		switch mode {
+		case "validate-only":
+			opts.validateOnly = true
+		case "dry-run":
+			opts.dryRun = true
+		}
+		return runGenerateWorkflow(opts)
+	}
+
+	t.Run("validate-only", func(t *testing.T) {
+		assert.NoError(t, run("validate-only"),
+			"--validate-only writes nothing and must not be gated by the current directory's own companion")
+	})
+	t.Run("dry-run", func(t *testing.T) {
+		assert.NoError(t, run("dry-run"),
+			"--dry-run writes nothing and must not be gated by the current directory's own companion")
+	})
+	t.Run("a real write still refuses", func(t *testing.T) {
+		before := treeDigest(t, own)
+		err := run("")
+		require.Error(t, err, "a real write lands beside the current directory's own writer and must still refuse")
+		assert.Contains(t, err.Error(), OwnRepoCompanionPath)
+		assert.Equal(t, before, treeDigest(t, own), "the refused write must change nothing, --force included")
+	})
 }
 
 // TestReverseTransition_GuardsActualWriteDirectory pins the write-destination

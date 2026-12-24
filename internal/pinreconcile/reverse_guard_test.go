@@ -276,3 +276,42 @@ func TestRun_AfterRetirementRetryRegeneratesDivergentDestination(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok, "a converged tree must report no change")
 }
+
+// TestRun_CrossRepoReconcileFromOwnCheckoutIsNotGated pins the scan-root
+// carve-out: the manifest write and the regenerate anchor at the manifest's
+// base directory, never at the scan root, so reconciling ANOTHER repository
+// from inside a cascade checkout (whose own tree still carries the managed
+// own companion) must succeed. Only the destination the run really writes is
+// gated; a companion at the scan root is a different repository's writer.
+func TestRun_CrossRepoReconcileFromOwnCheckoutIsNotGated(t *testing.T) {
+	own := t.TempDir() // the cascade checkout stand-in
+	ownPath := filepath.Join(own, generate.OwnRepoCompanionPath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(ownPath), 0o755))
+	require.NoError(t, os.WriteFile(ownPath,
+		[]byte(generate.OwnRepoGeneratedFileMarker+"\nname: Pin Reconcile\n"), 0o644))
+
+	down := writeReconcileTestRepo(t) // the target repository
+	manifestPath := filepath.Join(down, ".github", "manifest.yaml")
+	require.NoError(t, os.WriteFile(filepath.Join(down, "bump.yaml"),
+		[]byte("      - uses: actions/checkout@"+testNewCheckoutSHA+" # v6.0.0\n"), 0o644))
+
+	ownBefore := digestTree(t, own)
+	ok, err := Run(Options{
+		Root:         own,
+		ManifestPath: manifestPath,
+		ChangedFiles: []string{filepath.Join(down, "bump.yaml")},
+	})
+	require.NoError(t, err, "reconciling another repository must not be gated by the scan root's own companion")
+	assert.True(t, ok, "the downstream pin must be adopted")
+	assert.Equal(t, ownBefore, digestTree(t, own),
+		"the cascade checkout must stay byte-identical: the reconcile writes the manifest destination only")
+
+	manifestBytes, err := os.ReadFile(manifestPath) //nolint:gosec // fixed test fixture path.
+	require.NoError(t, err)
+	assert.Contains(t, string(manifestBytes), testNewCheckoutSHA+" # v6.0.0",
+		"the adopted pin must land in the downstream manifest")
+	orchestrate, err := os.ReadFile(filepath.Join(down, ".github", "workflows", "orchestrate.yaml"))
+	require.NoError(t, err, "the regenerate must write the downstream destination")
+	assert.Contains(t, string(orchestrate), testNewCheckoutSHA,
+		"the regenerated downstream workflow must carry the adopted pin")
+}

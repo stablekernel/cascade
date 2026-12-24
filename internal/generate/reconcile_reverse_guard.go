@@ -48,6 +48,14 @@ func RefuseLingeringOwnRepoCompanion(baseDir string) error {
 		// read as configuration).
 		return nil
 	}
+	// Name the companion by its FULL path in the refusal: the guard can fire
+	// for a base directory that is not the process working directory (a
+	// cross-repository run from a cascade checkout), and a bare file name
+	// would send the operator to delete the wrong repository's companion.
+	full := companionPath
+	if abs, aerr := filepath.Abs(full); aerr == nil {
+		full = abs
+	}
 	return fmt.Errorf(
 		"refusing plain generation while %s is still present: this plain plan restores the ACTIVE adopting "+
 			"cascade-reconcile-companion.yaml, and the own companion from a previous --own-repo generation still "+
@@ -55,5 +63,5 @@ func RefuseLingeringOwnRepoCompanion(baseDir string) error {
 			"adoption would regenerate cascade's self-hosted release plumbing without the own-repo contract. "+
 			"Retire the own companion explicitly first: delete %s and commit the removal, then rerun. "+
 			"cascade does not delete it automatically",
-		OwnRepoCompanionPath, OwnRepoCompanionPath)
+		full, full)
 }

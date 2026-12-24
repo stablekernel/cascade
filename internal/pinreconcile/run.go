@@ -54,30 +54,18 @@ func Run(opts Options) (bool, error) {
 	// for adoption or written, with the explicit retirement step named. The
 	// read-only --check mode never reaches Run, and --own-repo resolves to
 	// RunOwnRepo, so both stay unaffected.
-	root := opts.Root
-	if root == "" {
-		root = "."
-	}
-	if err := generate.RefuseLingeringOwnRepoCompanion(root); err != nil {
-		return false, err
-	}
-
-	// The regenerate resolves every planned file against the manifest's own
-	// base directory (generate.ResolveBaseDir), not the scan root. When the
-	// manifest sits outside the scan root — reconcile run from inside .github
-	// with -c manifest.yaml, or --config service/.github/manifest.yaml from
-	// the parent — the two diverge, and a root-only guard adopted the pins and
-	// only then refused at the regenerate: the manifest left mutated, and a
-	// post-retirement retry saw converged pins and exited 0 without
-	// regenerating the stale workflows. Resolve the manifest first and guard
-	// its effective destination too, so the refusal lands before any write in
-	// both divergent layouts.
+	//
+	// The guard resolves the companion against the manifest's base directory,
+	// not the scan root: the manifest write and the regenerate below anchor
+	// at that base directory (generate.ResolveBaseDir), never at the scan
+	// root, so the scan root is not gated. Reconciling ANOTHER repository
+	// from inside a cascade checkout — whose own tree carries the companion —
+	// must succeed, and guarding the scan root would refuse exactly that
+	// while guarding nothing the run could actually overwrite.
 	manifestPath := resolveManifestPath(opts.Root, opts.ManifestPath)
 	manifestBase := generate.ResolveBaseDir(manifestPath)
-	if !sameDirectory(root, manifestBase) {
-		if err := generate.RefuseLingeringOwnRepoCompanion(manifestBase); err != nil {
-			return false, fmt.Errorf("the manifest destination %s also carries the managed own companion: %w", manifestBase, err)
-		}
+	if err := generate.RefuseLingeringOwnRepoCompanion(manifestBase); err != nil {
+		return false, err
 	}
 	manifestKey := opts.ManifestKey
 	if manifestKey == "" {
@@ -261,25 +249,6 @@ func regenerate(manifestPath, manifestKey, pinOverridesPath string, ownRepo bool
 		}
 	}
 	return nil
-}
-
-// sameDirectory reports whether two directory spellings resolve to the same
-// cleaned absolute path. The comparison is textual (no symlink resolution):
-// the guard reads the companion file under either spelling, so a layout a
-// textual comparison misses only costs one redundant read, never a skipped
-// check.
-func sameDirectory(a, b string) bool {
-	if !filepath.IsAbs(a) {
-		if abs, err := filepath.Abs(a); err == nil {
-			a = abs
-		}
-	}
-	if !filepath.IsAbs(b) {
-		if abs, err := filepath.Abs(b); err == nil {
-			b = abs
-		}
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 // validateCLIInstallMode rejects an unrecognized CLI install mode before any

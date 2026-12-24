@@ -189,10 +189,17 @@ func runGenerateWorkflow(opts generateOptions) error {
 		// guard just followed config/ while the output landed in
 		// .github/workflows/ under the cwd, so a companion at the ACTUAL
 		// write destination was adopted over without refusal. Guard the
-		// destination the plain write really targets as well.
-		if err := RefuseLingeringOwnRepoCompanion("."); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
-			return err
+		// destination the plain write really targets as well. The read-only
+		// modes skip this current-directory check: --dry-run prints and
+		// --validate-only returns without writing anything, so aiming them
+		// at another repository from inside a cascade checkout (whose own
+		// tree carries the companion) must succeed. Any real write still
+		// refuses, because its output lands in the current directory.
+		if !opts.dryRun && !opts.validateOnly {
+			if err := RefuseLingeringOwnRepoCompanion("."); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+				return err
+			}
 		}
 	}
 
