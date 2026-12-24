@@ -621,7 +621,7 @@ cascade promote preflight \
 | `--deploys` | string | `all` | Deploys to promote (comma-separated names or `all`) |
 | `--rollback-on-failure` | bool | true | Revert successful deploys if any fails |
 | `--allow-downgrade` | bool | false | Permit promoting an older version onto an env (a downgrade). Blocked by default; prod always requires this flag |
-| `--require-deploy-only-v1` | bool | false | Run the deploy-only handshake (`release_build.disabled` manifests): proves release management is disabled, plans every hop at its own revision, and binds the plan with a digest and the running binary's sha256. A disabled generated workflow always passes it; manual dispatches may pass it explicitly |
+| `--require-deploy-only-v1` | bool | false | Run the deploy-only handshake (`release_build.disabled` manifests): proves release management is disabled, plans every hop at its own revision, and binds the plan with a digest and the running binary's sha256. A disabled manifest is refused without it: generated workflows always pass it, and a manual dispatch must pass it explicitly |
 
 A promotion that would place a strictly older semver version onto an env than the version
 it currently holds is a downgrade. Preflight blocks it by default, naming both versions and
@@ -667,20 +667,25 @@ cascade promote finalize \
 | `--repo` | string | No | Repository (`owner/name`) for job query |
 | `--run-id` | string | No | Workflow run id for job query |
 | `--commit-push` | bool | No | Commit and push state changes |
-| `--require-deploy-only-v1` | bool | No | Require the deploy-only handshake (`release_build.disabled` manifests): binds the finalize to the preflight's exact plan and binary before any state write |
+| `--require-deploy-only-v1` | bool | No | Require the deploy-only handshake (`release_build.disabled` manifests): binds the finalize to the preflight's exact plan and binary before any state write. A disabled manifest is refused without it |
 | `--plan-digest` | string | No | The preflight step's `plan_digest` output (required with `--require-deploy-only-v1`) |
-| `--expected-cli-sha256` | string | No | The preflight step's `cli_sha256` output; the finalize refuses a binary identity mismatch before any state write |
+| `--expected-cli-sha256` | string | With `--require-deploy-only-v1` | The preflight step's `cli_sha256` output; the finalize refuses a binary identity mismatch before any state write |
 
 Deploy outcomes are read from the `DEPLOY_RESULT_<NAME>` environment variables the
 generated finalize step sets from each deploy job's conclusion (falling back to a
 `--repo`/`--run-id` job query for workflows generated before those variables
 existed). The generated step also forwards preflight's planned deploy set as
-`DEPLOYS_TO_RUN`; when that plan is non-empty but every planned deploy reports
+`DEPLOYS_TO_RUN`: when that plan is non-empty but every planned deploy reports
 `skipped` (or no result at all), nothing was actually deployed and finalize
 refuses the state write instead of recording the promotion as successful. A
 promotion whose trigger filters matched no changes plans no deploys and is
 unaffected, as are reported deploy failures, which stay on the
-`rollback_on_failure` path.
+`rollback_on_failure` path. A deploy-only (`release_build.disabled`) workflow
+sets different variables: its generated finalize step instead sets one variable
+per planned hop — `DEPLOY_RESULT_<DEPLOY>__<ENV>` per deploy-environment pair
+plus `ROLLBACK_RESULT_<DEPLOY>__<ENV>` per compensation job (names uppercased,
+dashes replaced with underscores) — in place of `DEPLOY_RESULT_<NAME>` and
+`DEPLOYS_TO_RUN`.
 
 ### hotfix
 

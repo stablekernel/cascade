@@ -529,7 +529,7 @@ func (f *Finalizer) verifyHopDestinationSnapshot(promo *EnvPromotion) error {
 	switch {
 	case state == nil:
 		if promo.RollbackSHA != "" {
-			return fmt.Errorf("stale plan: the plan binds rollback revision %s to %q but the environment still records no state; re-run preflight so the plan cannot overwrite a revision the environment moved to", promo.RollbackSHA, env)
+			return fmt.Errorf("stale plan: the plan binds rollback revision %s to %q but the environment no longer records state; re-run preflight so the plan cannot overwrite a revision the environment moved to", promo.RollbackSHA, env)
 		}
 	case state.SHA != promo.RollbackSHA:
 		return fmt.Errorf("stale plan: %q was at %s when the plan was computed but now records %s; re-run preflight so the plan cannot overwrite a revision the environment moved to", env, promo.RollbackSHA, state.SHA)
@@ -579,7 +579,7 @@ func (f *Finalizer) verifyDeployOnlySnapshots() error {
 		switch {
 		case state == nil:
 			if promo.RollbackSHA != "" {
-				return fmt.Errorf("stale plan: the plan binds rollback revision %s to %q but the environment still records no state; re-run preflight so the plan cannot overwrite a revision the environment moved to", promo.RollbackSHA, env)
+				return fmt.Errorf("stale plan: the plan binds rollback revision %s to %q but the environment no longer records state; re-run preflight so the plan cannot overwrite a revision the environment moved to", promo.RollbackSHA, env)
 			}
 		case state.SHA != promo.RollbackSHA:
 			return fmt.Errorf("stale plan: %q was at %s when the plan was computed but the manifest now records %s; re-run preflight so the plan cannot overwrite a revision the environment moved to", env, promo.RollbackSHA, state.SHA)

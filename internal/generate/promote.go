@@ -1430,7 +1430,7 @@ func validateDeployOnlyConfig(cfg *config.TrunkConfig) error {
 		external += len(ext.Deploys)
 	}
 	if external > 0 {
-		errs = append(errs, fmt.Sprintf("release_build.disabled promotion cannot represent external deploy lanes (a per-hop revision, rollback identity and recorded state do not exist for them); remove the external deploys block or re-enable release management (%d external deploy(s) configured)", external))
+		errs = append(errs, fmt.Sprintf("release_build.disabled promotion cannot represent external deploy lanes (a per-hop revision, rollback identity and recorded state do not exist for them); remove the whole external entry or re-enable release management (%d external deploy(s) configured)", external))
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("release_build.disabled promotion refusers:\n  - %s", strings.Join(errs, "\n  - "))
