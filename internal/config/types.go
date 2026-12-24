@@ -138,6 +138,14 @@ type TrunkConfig struct {
 	// map). Empty = no-environment setup (library/CLI projects).
 	Environments []EnvironmentEntry `yaml:"environments,omitempty" json:"environments,omitempty"`
 	CLIVersion   string             `yaml:"cli_version,omitempty" json:"cli_version,omitempty"` // cascade CLI version (e.g., v1.0.0)
+	// CLISource is the owner/repo slug of the cascade distribution the generated
+	// workflows install the CLI from: the setup-cli composite action reference in
+	// action mode, and every release download plus the cosign certificate identity
+	// in binary mode. Empty or the default keeps every generated file byte-identical to
+	// the upstream behavior. A fork that owns its supply chain sets its own slug so
+	// generated pipelines never run upstream binaries. Global-only: components
+	// cannot override it, because one repository installs exactly one CLI.
+	CLISource string `yaml:"cli_source,omitempty" json:"cli_source,omitempty"`
 	// CLIVersionSHA is the 40-hex commit SHA that cli_version resolves to. When
 	// set and pin_mode is sha, generated setup-cli self-action refs are pinned to
 	// this commit with cli_version carried as a trailing comment; otherwise the
@@ -386,6 +394,22 @@ func (c *TrunkConfig) ValidateSchemaVersion() (warnings []string, fatalErr error
 // with each cascade release so generated pipelines track the newest stable tag,
 // and keep the doc examples in sync (TestDefaultCLIVersion_MatchesDocsExamples).
 const DefaultCLIVersion = "v0.16.2"
+
+// DefaultCLISource is the cascade distribution the generated workflows install
+// the CLI from when cli_source is unset: the upstream repository. Its releases
+// carry the signed archives the setup action and binary mode verify.
+const DefaultCLISource = "stablekernel/cascade"
+
+// GetCLISource returns the configured CLI distribution source, defaulting to
+// the upstream repository when unset. The value is a validated owner/repo slug
+// (validateEmittedScalars), spliced into the setup action reference, the binary
+// install's release downloads and the cosign certificate identity.
+func (c *TrunkConfig) GetCLISource() string {
+	if c.CLISource == "" {
+		return DefaultCLISource
+	}
+	return c.CLISource
+}
 
 // GetCLIVersion returns the configured CLI version, resolving mutable refs to the
 // immutable pinned default for supply-chain integrity.

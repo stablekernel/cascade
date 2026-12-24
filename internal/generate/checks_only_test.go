@@ -935,3 +935,125 @@ func TestChecksOnly_ReducedAssignmentsExecute(t *testing.T) {
 		}
 	}
 }
+
+// TestGenerateChecksOnly_CustomCLISource_RequiresThePinContract proves the
+// checks-only mode does not bypass the custom-distribution pin contract: the
+// reduced file set still renders Setup CLI steps that reference the
+// distributions
+
+// TestGenerateChecksOnly_CustomCLISource_RequiresThePinContract proves the
+// checks-only mode does not bypass the custom-distribution pin contract: the
+// reduced file set still renders Setup CLI steps that reference the
+// distribution's reviewed setup-cli action, so a softer pin could resolve
+// them to an action that predates source awareness and silently install the
+// upstream CLI. The generate command refuses such a manifest before writing
+// anything, and Plan refuses the same manifest, so verify (which plans
+// through the same producer) cannot plan around the gate either.
+func TestGenerateChecksOnly_CustomCLISource_RequiresThePinContract(t *testing.T) {
+	dir := writeChecksOnlyManifest(t, func(c *config.TrunkConfig) {
+		c.DriftCheck = &config.DriftCheckConfig{Enabled: true}
+		c.CLISource = "acme/cascade"
+		// The fixture already pins cli_version to "beta": a movable ref with
+		// no pin_mode or cli_version_sha, i.e. the softest possible custom
+		// source. The contract must refuse exactly this shape.
+	})
+	chdir(t, dir)
+
+	err := runGenerateWorkflow(generateOptions{
+		configPath:     filepath.Join(dir, ".github", "manifest.yaml"),
+		manifestKey:    config.DefaultManifestKey,
+		cliInstallMode: cliInstallModeAction,
+		force:          true,
+	})
+	require.Error(t, err, "a soft-pinned custom source must not generate in checks-only mode")
+	assert.Contains(t, err.Error(), "reviewed, immutable action pin")
+	_, statErr := os.Stat(filepath.Join(dir, ".github", "workflows", "cascade-drift-check.yaml"))
+	assert.True(t, os.IsNotExist(statErr), "a refused pin contract must write nothing")
+
+	_, planErr := Plan(PlanOptions{})
+	require.Error(t, planErr, "Plan must apply the same pin contract before its checks-only early return")
+	assert.Contains(t, planErr.Error(), "reviewed, immutable action pin")
+}
+
+// TestGenerateChecksOnly_CustomCLISource_IsSourceAwareAndWriterFree drives the
+// real write path for a fully pinned custom distribution in the reduced mode:
+// every emitted lane re-addresses its Setup CLI at the configured
+// distribution (the tree-identity preflight, the source input and the
+// confirmation in action mode; the strict custom installer and the source-
+// bound identity in binary mode) while the installation stays writer-free —
+// the reduced set, read-only permissions, and no reconcile companion or
+// action directory of its own.
+func TestGenerateChecksOnly_CustomCLISource_IsSourceAwareAndWriterFree(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		mode cliInstallMode
+	}{
+		{name: "action", mode: cliInstallModeAction},
+		{name: "binary", mode: cliInstallModeBinary},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			dir := writeChecksOnlyManifest(t, func(c *config.TrunkConfig) {
+				c.DriftCheck = &config.DriftCheckConfig{Enabled: true}
+				c.MergeQueue = &config.MergeQueueConfig{Enabled: true}
+				c.ValidateCheck = &config.ValidateCheckConfig{Enabled: boolPtr(true)}
+				c.PRPreview = &config.PRPreviewConfig{Enabled: boolPtr(true)}
+				c.CLISource = "acme/cascade"
+				c.CLIVersion = "v1.2.3"
+				c.PinMode = config.PinModeSHA
+				c.CLIVersionSHA = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+			})
+			chdir(t, dir)
+
+			planned, err := Plan(PlanOptions{CLIInstall: mode.mode.String()})
+			require.NoError(t, err)
+			require.Len(t, planned, 4, "the fully pinned custom source must still plan exactly the four check lanes")
+
+			err = runGenerateWorkflow(generateOptions{
+				configPath:     filepath.Join(dir, ".github", "manifest.yaml"),
+				manifestKey:    config.DefaultManifestKey,
+				cliInstallMode: mode.mode,
+				force:          true,
+			})
+			require.NoError(t, err)
+
+			for _, p := range planned {
+				body, rerr := os.ReadFile(p.Path)
+				require.NoError(t, rerr, p.Path)
+				assert.NotContains(t, string(body), "uses: stablekernel/cascade",
+					p.Path+": no lane may reference the upstream distribution's action")
+				assert.Contains(t, string(body), "permissions:\n  contents: read\n", p.Path)
+				assert.NotContains(t, string(body), "contents: write", p.Path)
+				assert.NotContains(t, string(body), "pull-requests: write", p.Path)
+				assert.NotContains(t, string(body), "cascade-reconcile",
+					p.Path+": no lane may reference the reconcile companion workflow")
+				switch mode.mode {
+				case cliInstallModeAction:
+					assert.Contains(t, string(body),
+						"uses: acme/cascade/.github/actions/setup-cli@a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+						p.Path+": the lane must reference the custom distribution at the reviewed pin")
+					assert.Contains(t, string(body), "name: Verify setup-cli action identity\n",
+						p.Path+": the fail-closed tree-identity preflight must precede the action reference")
+					assert.Contains(t, string(body), "          source: acme/cascade\n",
+						p.Path+": the source input must bind the action to the custom distribution")
+					assert.Contains(t, string(body), "name: Confirm CLI source\n",
+						p.Path+": the confirmation step must follow the action")
+				case cliInstallModeBinary:
+					assert.Contains(t, string(body), "CASCADE_CLI_SOURCE: acme/cascade\n",
+						p.Path+": the binary install must target the custom distribution")
+					assert.Contains(t, string(body), "install-custom.sh",
+						p.Path+": the binary install must embed the strict custom installer")
+					assert.NotContains(t, string(body), "proceeding on sha256 verification only",
+						p.Path+": the strict installer has no sha256-only fallback")
+				}
+			}
+
+			// The reduced installation creates no action directory: the custom
+			// setup-cli action lives in the distribution repo, not here.
+			actionDir := filepath.Join(dir, ".github", "actions")
+			entries, rerr := os.ReadDir(actionDir)
+			if rerr == nil {
+				assert.Empty(t, entries, "checks-only must not create any action directory")
+			}
+		})
+	}
+}

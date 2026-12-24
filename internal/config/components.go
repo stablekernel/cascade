@@ -343,6 +343,7 @@ var globalOnlyComponentFields = map[string]struct{}{
 	"trunk_branch":    {},
 	"cli_version":     {},
 	"cli_version_sha": {},
+	"cli_source":      {},
 	"state_token":     {},
 	"state_token_app": {},
 	"manifest_file":   {},

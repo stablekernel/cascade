@@ -239,6 +239,27 @@ var ghaIdentifierRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
 // pin_mode: sha), so it is constrained to ref-safe characters.
 var cliVersionRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
+// validateRepoSlug bounds an owner/repo distribution slug (cli_source). The
+// value is spliced into a uses: action reference, gh -R release arguments and
+// the cosign certificate-identity regexp, so every segment must be a literal
+// GitHub repository-name character run: no whitespace or delimiters, no empty
+// segment, and no "." or ".." segment (which a URL path would resolve
+// differently than a literal repo name). The dot rejection also keeps a
+// trailing-dot or lookalike segment out of the identity regexp, where an
+// unescaped dot would widen the match.
+func validateRepoSlug(field, value string) []string {
+	if !repoSlugRe.MatchString(value) {
+		return []string{fmt.Sprintf(
+			"%s %q must be an owner/repo slug (letters, digits, dots, hyphens, underscores)", field, value)}
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == "." || segment == ".." {
+			return []string{fmt.Sprintf("%s %q must not contain a %q path segment", field, value, segment)}
+		}
+	}
+	return nil
+}
+
 // validateYAMLPlainScalar rejects content that restructures an unquoted YAML
 // scalar position: line breaks, ": ", and "#" (comment). Used for values the
 // generator deliberately emits unquoted so ${{ }} expressions survive
@@ -413,6 +434,11 @@ func validateEmittedScalars(cfg *TrunkConfig) []string {
 		errs = append(errs, fmt.Sprintf(
 			"cli_version %q must contain only letters, digits, dots, hyphens, and underscores", cfg.CLIVersion))
 	}
+
+	// cli_source is spliced into the setup action uses: reference, the binary
+	// install's gh -R release arguments and the cosign certificate-identity
+	// regexp, so it must be a literal owner/repo slug.
+	errs = append(errs, validateRepoSlug("cli_source", cfg.GetCLISource())...)
 
 	// The orchestrate concurrency group is emitted as an unquoted YAML scalar
 	// so ${{ }} expressions survive verbatim.

@@ -236,6 +236,7 @@ func (g *ReleaseGenerator) writePreflightJob(sb *strings.Builder) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 	})
@@ -321,6 +322,7 @@ func (g *ReleaseGenerator) writeReleaseJob(sb *strings.Builder) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 	})

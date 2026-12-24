@@ -129,6 +129,7 @@ func (g *PRPreviewGenerator) writeJob(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 	})
 	sb.WriteString("\n")

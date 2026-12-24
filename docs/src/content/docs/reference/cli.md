@@ -144,7 +144,10 @@ selects how:
 
 - `action` (default): the workflow uses the `setup-cli` composite action
   (`stablekernel/cascade/.github/actions/setup-cli`). This is unchanged from prior
-  releases.
+  releases. A manifest that sets `cli_source` references the configured
+  distribution's action instead, binds its `source:` input, and follows the
+  setup step with a fail-closed `Confirm CLI source` step — see
+  [`cli_source`](/cascade/reference/manifest/#cli_source).
 - `binary`: the workflow installs the CLI with a self-contained step that uses no
   third-party action at all. It resolves the release tag, detects the runner
   OS/arch, installs a checksum-verified [cosign](https://github.com/sigstore/cosign)
@@ -1334,6 +1337,23 @@ action cascade governs, `reconcile` writes that ref verbatim into the manifest's
 `--check` and `--own-repo` are mutually exclusive: the detector is read-only, and own-repo
 mode is a second write target, so combining them is rejected.
 
+The CLI install mode the regenerate must produce is carried explicitly by `--cli-install`.
+The generated reconcile companions pass it automatically for a custom `cli_source` in
+binary mode; a default-source companion keeps the historical invocation in both modes.
+The pinned-release reasoning belongs to the downstream companion: with no `cli_version`
+set it installs the historical default release (`v0.16.2`), whose reconcile command
+predates the flag and would abort on it. The own-repo companion is not pinned: it
+installs the distribution's latest stable release (see the
+[Manifest reference](/cascade/reference/manifest/)), and it still keeps the historical
+argv on a default source. The mode is never inferred from generated output: generated
+files are targets, never sources, so a mode scan over the tree would let an unrelated
+generated workflow (a legacy orchestrate variant) flip the install path behind an
+unrelated pin bump. An unrecognized value is rejected before any pin or manifest write.
+Note the inherited upstream contract: a default-source tree generated with
+`--cli-install=binary` regenerates as action mode on reconcile adoption. A custom
+distribution sequences its releases to a cascade version that accepts the flag; an
+older custom release fails the reconcile step loudly before anything is adopted.
+
 #### Flags
 
 | Flag | Type | Default | Description |
@@ -1346,6 +1366,7 @@ mode is a second write target, so combining them is rejected.
 | `--check-output` | string | `pin-reconcile-result.json` | Path to write the check-mode JSON artifact |
 | `--own-repo` | bool | false | Reconcile cascade's own `action_pins.yaml` manifest |
 | `--action-pins` | string | - | Path to `action_pins.yaml` (own-repo mode) |
+| `--cli-install` | string | `action` | CLI install mode the regenerate must produce: `action` or `binary`. Normally supplied by the generated companion |
 
 ### reset
 
