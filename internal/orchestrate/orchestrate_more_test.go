@@ -120,7 +120,7 @@ func TestCalculateBaseSHAs_Priorities(t *testing.T) {
 		Builds: []config.BuildConfig{
 			{Name: "app"},  // own build state (priority 1)
 			{Name: "lib"},  // dependent deploy state (priority 2)
-			{Name: "tool"}, // env-level SHA (priority 3)
+			{Name: "tool"}, // no anchors: aggregate SHA is not build proof (#729)
 		},
 		Deploys: []config.DeployConfig{
 			{Name: "infra"},
@@ -129,7 +129,8 @@ func TestCalculateBaseSHAs_Priorities(t *testing.T) {
 	}
 	o := &Orchestrator{baseDir: repoDir, cicdFile: &config.CICDFile{Config: cfg}}
 
-	// nil envState: every base falls back to defaultBase (HEAD~1).
+	// nil envState (virgin history, #731): every base falls back to
+	// defaultBase (HEAD~1). Truly absent history is unchanged.
 	base := o.calculateBaseSHAs(nil)
 	assert.Equal(t, defaultBase, base["build_app"])
 	assert.Equal(t, defaultBase, base["build_lib"])
@@ -137,21 +138,42 @@ func TestCalculateBaseSHAs_Priorities(t *testing.T) {
 	assert.Equal(t, defaultBase, base["deploy_infra"])
 	assert.Equal(t, defaultBase, base["deploy_web"])
 
-	// Populated envState exercises the full priority ladder.
+	// Populated envState exercises the rebuild-once policy. Only a leaf whose SHA
+	// equals its own successful_sha marker is build proof (#729, rebuild-once
+	// decision); no deploy or aggregate SHA may anchor a build, because a
+	// forced deploy can succeed while its dependency failed and today's policy
+	// cannot prove historical results.
 	env := &config.EnvState{
 		SHA:    "envsha",
-		Builds: map[string]*config.BuildState{"app": {SHA: "appbuildsha"}},
+		Builds: map[string]*config.BuildState{"app": {SHA: "appbuildsha", SuccessfulSHA: "appbuildsha"}},
 		Deploys: map[string]*config.DeployState{
 			"web":   {SHA: "webdeploysha"},
 			"infra": {SHA: "infradeploysha"},
 		},
 	}
 	base = o.calculateBaseSHAs(env)
-	assert.Equal(t, "appbuildsha", base["build_app"])  // 1. own build state
-	assert.Equal(t, "webdeploysha", base["build_lib"]) // 2. dependent deploy state
-	assert.Equal(t, "envsha", base["build_tool"])      // 3. env-level SHA
+	assert.Equal(t, "appbuildsha", base["build_app"]) // 1. proven leaf (sha == successful_sha)
+	assert.Equal(t, "", base["build_lib"])            // dependent deploy sha is NOT build proof: unknown, reselect
+	assert.Equal(t, "", base["build_tool"])           // aggregate-only row: unknown, reselect (#729)
 	assert.Equal(t, "infradeploysha", base["deploy_infra"])
 	assert.Equal(t, "webdeploysha", base["deploy_web"])
+
+	// Unproven leaf variants: a missing marker (legacy writer advanced sha
+	// without proof, including after a failed attempt) and a mismatched marker
+	// (a legacy overwrite advanced sha past the proven revision) both reselect.
+	for name, bs := range map[string]*config.BuildState{
+		"legacy-no-marker": {SHA: "somesha"},
+		"legacy-overwrote": {SHA: "newsha", SuccessfulSHA: "oldsha"},
+		"marker-only":      {SuccessfulSHA: "somesha"},
+		"empty-sha":        {},
+	} {
+		env.Builds[name] = bs
+	}
+	base = o.calculateBaseSHAs(env)
+	for _, name := range []string{"legacy-no-marker", "legacy-overwrote", "marker-only", "empty-sha"} {
+		key := "build_" + name
+		assert.Equalf(t, "", base[key], "unproven leaf %q must reselect, not anchor", name)
+	}
 
 	_ = head
 }

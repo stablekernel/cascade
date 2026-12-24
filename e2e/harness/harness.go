@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -66,6 +68,24 @@ type Harness struct {
 	gitea       *GiteaContainer
 	act         *ActRunner
 	repo        *Repo
+	// checksOnly records whether the scenario's manifest sets checks_only
+	// (#732). A checks-only repo installs no orchestrate workflow, so the
+	// orchestrate-presence gates relax to the check-lane set, and the mock
+	// manage-release action is not staged (the generated checks never call
+	// it, and a stranded writer action is exactly what verify must report).
+	checksOnly bool
+	// checksOnlyLanes lists the exact check-workflow files the scenario's
+	// manifest selects (#732). The checks-only presence gates require every
+	// selected lane, not just any cascade-*.yaml: a hotfix or other
+	// cascade-prefixed writer left behind must never satisfy them.
+	checksOnlyLanes []string
+	// checksOnlySeeded lists the callback workflow files the harness itself
+	// staged for the scenario (build/deploy/publish/changelog stubs and
+	// setupWorkflows entries) before generation ran (#732). The exact-set
+	// gate compares managed additions against this inventory: a seeded user
+	// callback beside the selected lanes is the preserved-callback contract,
+	// not a leaked cascade artifact.
+	checksOnlySeeded []string
 }
 
 // New creates a new test harness
@@ -125,6 +145,12 @@ func (h *Harness) SetupInfra(ctx context.Context) error {
 // field a downstream user could set.
 func (h *Harness) StageRepoFromConfig(ctx context.Context, config Config, setupWorkflows map[string]string, ownRepo bool) error {
 	var err error
+
+	// Record the adoption mode before anything is staged: the mock seeding and
+	// the orchestrate-presence gates both branch on it (#732).
+	h.checksOnly = config.ChecksOnly
+	h.checksOnlyLanes = checksOnlyLanePaths(config)
+	h.checksOnlySeeded = nil
 
 	// Create repo
 	h.repo, err = h.gitea.CreateRepo(ctx, "test-repo")
@@ -266,7 +292,13 @@ runs:
 		// where its generated workflows look for it, so act resolves the action only
 		// when the generator honored the field. A manifest that leaves action_folder
 		// unset stages at the historical path, byte-identical to before.
-		files[fmt.Sprintf(".github/actions/%s/action.yaml", config.GetActionFolder())] = `name: 'Manage Release (Mock)'
+		//
+		// A checks-only manifest (#732) installs no manage-release action and its
+		// generated checks never reference one, so the mock is not staged: a
+		// stranded writer action in .github/actions is exactly what verify's
+		// orphan scan must report, not a fixture the harness quietly provides.
+		if !config.ChecksOnly {
+			files[fmt.Sprintf(".github/actions/%s/action.yaml", config.GetActionFolder())] = `name: 'Manage Release (Mock)'
 description: 'Mock manage-release action for E2E tests - creates real tags and handles RC cleanup'
 inputs:
   repo:
@@ -346,6 +378,16 @@ runs:
           fi
         fi
 `
+		} // end checks-only mock-action gate
+
+		// Record the callback workflows this harness staged, so the checks-only
+		// exact-set gate can distinguish a preserved seeded callback from a
+		// leaked cascade artifact (#732).
+		for path := range files {
+			if strings.HasPrefix(path, ".github/workflows/") {
+				h.checksOnlySeeded = append(h.checksOnlySeeded, path)
+			}
+		}
 
 		_, err = h.gitea.CreateCommit(ctx, h.repo, "chore: add cicd config", files)
 		if err != nil {
@@ -818,7 +860,17 @@ func (h *Harness) waitForBranchHead(ctx context.Context, wantSHA string) error {
 // failure it returns the generate output plus a listing of the workflows directory
 // so the missing-file moment is captured with context rather than surfacing later
 // as an opaque `cat: ... No such file`.
+//
+// A checks-only scenario (#732) installs no orchestrate workflow by design; the
+// same presence guarantee is applied to its reduced check-lane set instead, so a
+// generation that silently wrote nothing still fails here with the same context.
 func (h *Harness) assertOrchestrateGenerated(ctx context.Context, genOutput string) error {
+	if h.checksOnly {
+		if err := h.assertChecksWorkflowsGenerated(ctx, genOutput); err != nil {
+			return err
+		}
+		return nil
+	}
 	present, exitCode, err := h.probeOrchestrateWorkflow(ctx)
 	if present {
 		return nil
@@ -841,6 +893,155 @@ func (h *Harness) assertOrchestrateGenerated(ctx context.Context, genOutput stri
 // the per-component orchestrate-<name>.yaml set a manifest with components emits
 // (in which case no repo-wide orchestrate.yaml exists).
 const orchestrateWorkflowGlob = ".github/workflows/orchestrate*.yaml"
+
+// checksOnlyLanePaths maps a scenario manifest's enabled check lanes to the
+// exact workflow files the checks-only generator emits for them (#732). The
+// checks-only presence gates require every selected lane rather than any
+// cascade-*.yaml match, so a leftover hotfix or other cascade-prefixed writer
+// can never stand in for the reduced set.
+func checksOnlyLanePaths(cfg Config) []string {
+	var lanes []string
+	if cfg.ValidateCheck.IsEnabled() {
+		lanes = append(lanes, ".github/workflows/cascade-validate.yaml")
+	}
+	if cfg.MergeQueue != nil && cfg.MergeQueue.Enabled {
+		lanes = append(lanes, ".github/workflows/cascade-merge-queue.yaml")
+	}
+	if cfg.PRPreview.IsEnabled() {
+		lanes = append(lanes, ".github/workflows/cascade-pr-preview.yaml")
+	}
+	if cfg.DriftCheck != nil && cfg.DriftCheck.Enabled {
+		lanes = append(lanes, ".github/workflows/cascade-drift-check.yaml")
+	}
+	return lanes
+}
+
+// assertChecksWorkflowsGenerated is the checks-only counterpart to
+// assertOrchestrateGenerated: every check lane the manifest selects must exist
+// non-empty after generate-workflow, the writer workflows must be absent, and
+// failures carry the same generate-output and directory-listing context. It is
+// a positive probe, so a checks-only generation that silently wrote nothing —
+// or wrote a writer — fails here instead of masquerading as a clean scenario.
+func (h *Harness) assertChecksWorkflowsGenerated(ctx context.Context, genOutput string) error {
+	if err := h.requireChecksOnlyLanes(ctx); err != nil {
+		return fmt.Errorf("%w\ngenerate output:\n%s\nworkflows dir:\n%s", err, strings.TrimSpace(genOutput), strings.TrimSpace(h.workflowsDirListing(ctx)))
+	}
+	for _, writer := range []string{orchestrateWorkflowGlob, ".github/workflows/promote*.yaml"} {
+		if present, _, err := h.probeGlobPresent(ctx, writer); err == nil && present {
+			return fmt.Errorf("checks-only generate-workflow wrote a writer workflow matching %s; the mode installs no writers\nworkflows dir:\n%s", writer, strings.TrimSpace(h.workflowsDirListing(ctx)))
+		}
+	}
+	// Exact managed set: the lanes above prove presence and the writer probes
+	// prove absence, but neither catches an extra cascade-prefixed file (a
+	// leaked hotfix or reconcile workflow) that is neither a selected lane nor
+	// one of the probed writer globs. The workflows directory must hold
+	// exactly the selected lanes and nothing else, and no manage-release
+	// action may exist.
+	if err := h.requireExactChecksOnlySet(ctx); err != nil {
+		return fmt.Errorf("%w\ngenerate output:\n%s\nworkflows dir:\n%s", err, strings.TrimSpace(genOutput), strings.TrimSpace(h.workflowsDirListing(ctx)))
+	}
+	return nil
+}
+
+// requireExactChecksOnlySet compares the actual .github/workflows listing
+// against exactly the selected check lanes, and refuses any manage-release
+// action directory. A positive set assertion — not just per-lane presence —
+// is what makes a leaked extra workflow fail the generation gate instead of
+// passing beside it.
+func (h *Harness) requireExactChecksOnlySet(ctx context.Context) error {
+	// The expected set is the selected lanes plus the callback workflows the
+	// harness itself staged before generation (#732): a seeded user callback
+	// beside the lanes is the preserved-callback contract, not a leaked
+	// cascade artifact. Anything else — a stranded hotfix or reconcile
+	// workflow, a leaked writer — is an extra.
+	expected := append([]string(nil), h.checksOnlyLanes...)
+	expected = append(expected, h.checksOnlySeeded...)
+	sort.Strings(expected)
+	lsCmd := []string{"bash", "-c", "cd /tmp/repo && ls -1 .github/workflows/ 2>&1 | sort"}
+	// Request a demultiplexed stream: without tcexec.Multiplexed the reader
+	// carries Docker's hijacked-attach framing (an 8-byte header per chunk),
+	// which would prefix the first filename with header bytes and corrupt the
+	// exact-set comparison (the same framing the PUSHED_SHA parse strips at
+	// the commit step).
+	exitCode, reader, err := h.act.Container().Exec(ctx, lsCmd, tcexec.Multiplexed())
+	if err != nil {
+		return fmt.Errorf("checks-only exact-set probe transport error: %w", err)
+	}
+	var out bytes.Buffer
+	if reader != nil {
+		_, _ = io.Copy(&out, reader)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("checks-only exact-set probe failed (exit %d): %s", exitCode, out.String())
+	}
+	var actual []string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			actual = append(actual, ".github/workflows/"+line)
+		}
+	}
+	var extra, missing []string
+	for _, a := range actual {
+		if !slices.Contains(expected, a) {
+			extra = append(extra, a)
+		}
+	}
+	for _, e := range expected {
+		if !slices.Contains(actual, e) {
+			missing = append(missing, e)
+		}
+	}
+	if len(extra) > 0 || len(missing) > 0 {
+		return fmt.Errorf("checks-only install must contain exactly the selected lanes and seeded callbacks and nothing extra; unexpected files: %v; missing lanes: %v\nworkflows dir:\n%s", extra, missing, out.String())
+	}
+	// The writer action is the one action a generate-workflow run stages
+	// (GenerateLocalActions installs manage-release and nothing else), so the
+	// action probe targets that path. The broader .github/actions glob would
+	// also match the setup-cli mock the harness seeded for the checks, which
+	// is a fixture, not a leaked writer.
+	present, _, err := h.probeGlobPresent(ctx, ".github/actions/manage-release/action.y*ml")
+	if err != nil {
+		return fmt.Errorf("checks-only action probe transport error: %w", err)
+	}
+	if present {
+		return fmt.Errorf("checks-only install must not stage a manage-release action, but .github/actions holds one")
+	}
+	return nil
+}
+
+// requireChecksOnlyLanes fails when any check lane the manifest selects is
+// missing or empty in /tmp/repo.
+func (h *Harness) requireChecksOnlyLanes(ctx context.Context) error {
+	var missing []string
+	for _, lane := range h.checksOnlyLanes {
+		present, _, err := h.probeGlobPresent(ctx, lane)
+		if err != nil {
+			return fmt.Errorf("checks-only lane probe transport error (%s): %w", lane, err)
+		}
+		if !present {
+			missing = append(missing, lane)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("checks-only generate-workflow did not produce %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// probeGlobPresent reports whether at least one non-empty file matching the
+// glob exists in /tmp/repo. The returned error is a docker-exec transport
+// error, retryable and distinct from a clean "file absent" result.
+func (h *Harness) probeGlobPresent(ctx context.Context, glob string) (present bool, exitCode int, err error) {
+	checkCmd := []string{
+		"bash", "-c",
+		"cd /tmp/repo && found=0; for f in " + glob + "; do [ -s \"$f\" ] && found=1; done; [ \"$found\" = 1 ]",
+	}
+	exitCode, _, err = h.act.Container().Exec(ctx, checkCmd)
+	if err != nil {
+		return false, exitCode, err
+	}
+	return exitCode == 0, exitCode, nil
+}
 
 // probeOrchestrateWorkflow reports whether at least one non-empty orchestrate
 // workflow (orchestrate.yaml or a per-component orchestrate-<name>.yaml) exists in
@@ -1126,6 +1327,18 @@ func (h *Harness) SyncRepoToActContainer(ctx context.Context) error {
 			continue
 		}
 
+		// A checks-only repo installs no orchestrate workflow; the same presence
+		// guarantee applies to every check lane the manifest selected instead of
+		// any cascade-*.yaml match, which a leftover hotfix writer could
+		// otherwise satisfy (#732).
+		if h.checksOnly {
+			if err := h.requireChecksOnlyLanes(ctx); err != nil {
+				lastErr = err
+				continue
+			}
+			return nil
+		}
+
 		present, probeExit, probeErr := h.probeOrchestrateWorkflow(ctx)
 		if present {
 			return nil
@@ -1140,9 +1353,13 @@ func (h *Harness) SyncRepoToActContainer(ctx context.Context) error {
 	// Distinct from the generation-phase message: this is a sync/lost-commit
 	// failure, not a generate-workflow failure. Misattributing it (the prior
 	// behavior) sent diagnosis down the wrong path.
+	expectation := "orchestrate workflow"
+	if h.checksOnly {
+		expectation = "checks-only check workflow"
+	}
 	return fmt.Errorf(
-		"orchestrate workflow still missing after %d repo-sync attempts: %w\nworkflows dir:\n%s",
-		maxAttempts, lastErr, strings.TrimSpace(h.workflowsDirListing(ctx)),
+		"%s still missing after %d repo-sync attempts: %w\nworkflows dir:\n%s",
+		expectation, maxAttempts, lastErr, strings.TrimSpace(h.workflowsDirListing(ctx)),
 	)
 }
 

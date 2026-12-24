@@ -234,8 +234,11 @@ jobs:
           VERSION: ${{ needs.setup.outputs.version }}
           DRY_RUN: ${{ github.event.inputs.dry_run == 'true' }}
           ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}
-          APP_RESULT: ${{ needs.deploy-app.result }}
-          SIDECAR_RESULT: ${{ needs.deploy-sidecar.result }}
+          DEPLOY_RESULT_APP: ${{ needs.deploy-app.result }}
+          DEPLOY_RESULT_SIDECAR: ${{ needs.deploy-sidecar.result }}
+          BUILD_RESULT_IMAGE: ${{ needs.build-image.result }}
+          BUILD_RESULT_BUNDLE: ${{ needs.build-bundle.result }}
+          BUILD_RESULT_DOCS: ${{ needs.build-docs.result }}
         run: |
           MANIFEST_FILE=".github/manifest.yaml"
           MANIFEST_KEY="ci"
@@ -255,15 +258,30 @@ jobs:
             yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.version = \"$VERSION\"" "$MANIFEST_FILE"
             yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.committed_at = \"$TIMESTAMP\"" "$MANIFEST_FILE"
             yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.committed_by = \"${{ github.actor }}\"" "$MANIFEST_FILE"
-            if [[ "$APP_RESULT" == "success" ]]; then
+            if [[ "$DEPLOY_RESULT_APP" == "success" ]]; then
               yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.deploys.app.sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
               yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.deploys.app.deployed_at = \"$TIMESTAMP\"" "$MANIFEST_FILE"
               yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.deploys.app.deployed_by = \"${{ github.actor }}\"" "$MANIFEST_FILE"
             fi
-            if [[ "$SIDECAR_RESULT" == "success" ]]; then
+            if [[ "$DEPLOY_RESULT_SIDECAR" == "success" ]]; then
               yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.deploys.sidecar.sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
               yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.deploys.sidecar.deployed_at = \"$TIMESTAMP\"" "$MANIFEST_FILE"
               yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.deploys.sidecar.deployed_by = \"${{ github.actor }}\"" "$MANIFEST_FILE"
+            fi
+            if [[ "$BUILD_RESULT_IMAGE" == "success" ]]; then
+              yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.builds.image.sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.builds.image.successful_sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i "del(.$MANIFEST_KEY.state.$ENVIRONMENT.builds.image.artifact_id)" "$MANIFEST_FILE"
+            fi
+            if [[ "$BUILD_RESULT_BUNDLE" == "success" ]]; then
+              yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.builds.bundle.sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.builds.bundle.successful_sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i "del(.$MANIFEST_KEY.state.$ENVIRONMENT.builds.bundle.artifact_id)" "$MANIFEST_FILE"
+            fi
+            if [[ "$BUILD_RESULT_DOCS" == "success" ]]; then
+              yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.builds.docs.sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i ".$MANIFEST_KEY.state.$ENVIRONMENT.builds.docs.successful_sha = \"$HEAD_SHA\"" "$MANIFEST_FILE"
+              yq eval -i "del(.$MANIFEST_KEY.state.$ENVIRONMENT.builds.docs.artifact_id)" "$MANIFEST_FILE"
             fi
           }
           

@@ -53,6 +53,7 @@ var correctnessCensus = map[string]correctnessCoverage{
 	"changelog.workflow": {marker: markerValidityOnly, note: "callback path spliced into uses:; validity + round-trip is the contract"},
 	"cli_version":        {marker: markerValidityOnly, note: "setup-cli@<ref> splice; validity + round-trip is the contract"},
 	"cli_version_sha":    {marker: markerValidityOnly, note: "40-hex SHA into setup-cli ref; validity + round-trip is the contract"},
+	"cli_source":         {assertion: "TestCLISource_CustomDistributesEverySetup"},
 
 	// -- components -----------------------------------------------------------
 	"components[key]":            {marker: markerValidityOnly, note: "component name keying the per-component workflow set; validity + round-trip is the contract"},

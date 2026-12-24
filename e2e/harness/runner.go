@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -18,6 +21,14 @@ type Runner struct {
 	ctx                *ExecutionContext
 	harness            *Harness // The existing harness for infra
 	lastWorkflowResult *ExtendedWorkflowResult
+	// workflowRunSeq counts every workflow run recorded, and
+	// stepWorkflowRunSeq snapshots the count before each step executes. A
+	// require_logs assertion is only satisfied by a run produced by the SAME
+	// step that asserts it: a non-workflow step (commit, verify, plan, ...) runs
+	// nothing, so letting it read the previous step's receipts would make a
+	// stale receipt list silently green.
+	workflowRunSeq     uint64
+	stepWorkflowRunSeq uint64
 	// Hotfix apply bookkeeping, carried across steps so merge_pr,
 	// resolve_conflict, and hotfix_merged can act on the most recent apply.
 	lastPRIndex         int64            // PR index opened by the most recent hotfix_apply
@@ -27,15 +38,33 @@ type Runner struct {
 	lastHotfixComponent string           // component of that apply ("" for single-component)
 	lastHotfixBody      string           // PR body (with trailers) of that apply
 	prByLabel           map[string]int64 // label -> most recent PR index opened with it
+	// verifyFixtureFiles records the checkout-relative paths this scenario's
+	// verify steps created via create_path. remove_path may only delete a
+	// file from this set: a removal targeting anything the scenario did not
+	// create is a fixture bug, and executing it could delete a seeded
+	// callback or reach outside the mock checkout through a traversal or a
+	// linked directory (#732 scenario coverage).
+	verifyFixtureFiles map[string]bool
 }
 
 // NewRunner creates a new scenario runner
 func NewRunner(t *testing.T, h *Harness) *Runner {
 	return &Runner{
-		t:       t,
-		ctx:     NewExecutionContext(),
-		harness: h,
+		t:                  t,
+		ctx:                NewExecutionContext(),
+		harness:            h,
+		verifyFixtureFiles: make(map[string]bool),
 	}
+}
+
+// recordWorkflowResult stores a freshly produced workflow run for step
+// assertions and stamps it as the runner's newest run. Every workflow-running
+// step action funnels through here so a require_logs assertion can tell a run
+// produced by the asserting step from a stale result a non-workflow step left
+// behind.
+func (r *Runner) recordWorkflowResult(result *ExtendedWorkflowResult) {
+	r.workflowRunSeq++
+	r.lastWorkflowResult = result
 }
 
 // ValidateScenario validates a scenario before execution
@@ -190,6 +219,9 @@ func (r *Runner) Run(ctx context.Context, scenario *MultiStepScenario) error {
 
 		// Snapshot state before step for "unchanged" assertions
 		preState := r.ctx.Clone()
+		// Snapshot the workflow-run count so require_logs can tell this step's
+		// receipts from a previous step's stale result.
+		r.stepWorkflowRunSeq = r.workflowRunSeq
 
 		if err := r.executeStep(ctx, &step, scenario.Config); err != nil {
 			return fmt.Errorf("step %d (%s) failed: %w", i+1, step.Name, err)
@@ -378,7 +410,7 @@ func (r *Runner) executeStep(ctx context.Context, step *Step, config Config) err
 	case "commit":
 		return r.executeCommit(ctx, step.Commit)
 	case "orchestrate":
-		return r.executeOrchestrate(ctx, config, step.ExpectFailure, step.Orchestrate)
+		return r.executeOrchestrate(ctx, config, step.ExpectFailure, step.SyncStateOnFailure, step.Orchestrate)
 	case "promote":
 		return r.executePromote(ctx, step.Promote, config)
 	case "hotfix_plan":
@@ -445,9 +477,13 @@ func (r *Runner) executeVerify(ctx context.Context, step *VerifyStep) error {
 	}
 
 	if step.MutatePath != "" {
+		// mkdir -p first: a stale-artifact step may target a path whose parent
+		// directory does not exist in this scenario's install (a checks-only
+		// repo stages no manage-release action, so .github/actions is absent).
+		// The append must create the path, not fail before verify runs.
 		mutateCmd := []string{"bash", "-c", fmt.Sprintf(
-			"cd /tmp/repo && printf '%%s' %s >> %s",
-			shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
+			"cd /tmp/repo && mkdir -p \"$(dirname %s)\" && printf '%%s' %s >> %s",
+			shellQuote(step.MutatePath), shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
 		)}
 		exitCode, reader, err := r.harness.act.Container().Exec(ctx, mutateCmd)
 		if err != nil {
@@ -463,9 +499,11 @@ func (r *Runner) executeVerify(ctx context.Context, step *VerifyStep) error {
 	}
 
 	if step.CreatePath != "" {
+		// mkdir -p the destination parent: a stale-artifact fixture may target
+		// .github/actions/<folder>/, which a checks-only install never creates.
 		copyCmd := []string{"bash", "-c", fmt.Sprintf(
-			"cd /tmp/repo && cp %s %s",
-			shellQuote(step.CreateFrom), shellQuote(step.CreatePath),
+			"cd /tmp/repo && mkdir -p \"$(dirname %s)\" && cp %s %s",
+			shellQuote(step.CreatePath), shellQuote(step.CreateFrom), shellQuote(step.CreatePath),
 		)}
 		exitCode, reader, err := r.harness.act.Container().Exec(ctx, copyCmd)
 		if err != nil {
@@ -477,6 +515,44 @@ func (r *Runner) executeVerify(ctx context.Context, step *VerifyStep) error {
 		}
 		if exitCode != 0 {
 			return fmt.Errorf("verify: create failed (exit %d): %s", exitCode, out.String())
+		}
+		// Record the fixture for the remove_path ownership check below.
+		r.verifyFixtureFiles[filepath.Clean(step.CreatePath)] = true
+	}
+
+	if step.RemovePath != "" {
+		// Delete a previously created fixture so the next orphan case starts
+		// clean: generate-workflow never deletes, and an accumulated stale
+		// artifact would make the following case assert the combined report
+		// instead of its own detector.
+		//
+		// The removal is confined to files this scenario created earlier via
+		// create_path (#732): a removal targeting anything else is a fixture
+		// bug, and executing it could delete a seeded callback or reach
+		// outside the mock checkout through traversal, an absolute path, an
+		// option-shaped operand, or a linked directory. Every refusal is
+		// static and happens before the exec.
+		target, err := validateRemoveFixturePath(step.RemovePath, r.verifyFixtureFiles)
+		if err != nil {
+			return fmt.Errorf("verify: remove refused: %w", err)
+		}
+		// Refuse a symlinked target or ancestor inside the container before
+		// rm: a link planted between create and remove would redirect the
+		// deletion outside the fixture.
+		rmGuard := fmt.Sprintf(
+			`p=%s; a="$p"; while [ "$a" != "." ]; do [ -L "$a" ] && { echo "refusing symlink at $a"; exit 64; }; a=$(dirname "$a"); done; rm -f "$p"`,
+			shellQuote(target))
+		rmCmd := []string{"bash", "-c", "cd /tmp/repo && " + rmGuard}
+		exitCode, reader, err := r.harness.act.Container().Exec(ctx, rmCmd)
+		if err != nil {
+			return fmt.Errorf("verify: remove exec failed: %w", err)
+		}
+		var out bytes.Buffer
+		if reader != nil {
+			_, _ = io.Copy(&out, reader)
+		}
+		if exitCode != 0 {
+			return fmt.Errorf("verify: remove failed (exit %d): %s", exitCode, out.String())
 		}
 	}
 
@@ -535,9 +611,14 @@ func (r *Runner) executePlan(ctx context.Context, step *PlanStep) error {
 	}
 
 	if step.MutatePath != "" {
+		// Same mkdir -p guard as the verify flow: the plan flow's stale-artifact
+		// steps can also target a parent directory the scenario never created.
+		// Argument order matches the verify flow's mutate: the format string
+		// consumes the path in mkdir/append/target order, so the append text —
+		// not the filename — is what lands in the file.
 		mutateCmd := []string{"bash", "-c", fmt.Sprintf(
-			"cd /tmp/repo && printf '%%s' %s >> %s",
-			shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
+			"cd /tmp/repo && mkdir -p \"$(dirname %s)\" && printf '%%s' %s >> %s",
+			shellQuote(step.MutatePath), shellQuote(step.MutateAppend), shellQuote(step.MutatePath),
 		)}
 		exitCode, reader, err := r.harness.act.Container().Exec(ctx, mutateCmd)
 		if err != nil {
@@ -716,6 +797,38 @@ func componentStateKey(component, env string) string {
 	return "components/" + component + "/" + env
 }
 
+// latestReleaseEnvKey is the env key a component's latest_release pointer is
+// recorded under in the composite addressing (components/<name>/latest_release),
+// mirroring the manifest's latest_release.components.<name> row.
+const latestReleaseEnvKey = "latest_release"
+
+// componentLatestYAML is the subset of a component's latest_release pointer the
+// harness reads back from latest_release.components.<name>.
+type componentLatestYAML struct {
+	SHA     string `yaml:"sha"`
+	Version string `yaml:"version"`
+}
+
+// parseComponentLatestReleases parses latest_release.components.<name> from a
+// manifest in the same fresh reload the component state parse uses. It returns
+// one pointer row per component that has one; a component with no row is simply
+// absent, so a wiped assertion observes the absence.
+func parseComponentLatestReleases(manifestContent, manifestKey string) (map[string]componentLatestYAML, error) {
+	var doc map[string]struct {
+		LatestRelease struct {
+			Components map[string]componentLatestYAML `yaml:"components"`
+		} `yaml:"latest_release"`
+	}
+	if err := yaml.Unmarshal([]byte(manifestContent), &doc); err != nil {
+		return nil, err
+	}
+	section, ok := doc[manifestKey]
+	if !ok {
+		return nil, nil
+	}
+	return section.LatestRelease.Components, nil
+}
+
 // componentEnvStateYAML is the subset of a component's per-env manifest row the
 // harness reads back. It mirrors the flat env row parsed in syncStateFromGitea.
 type componentEnvStateYAML struct {
@@ -725,8 +838,9 @@ type componentEnvStateYAML struct {
 		SHA string `yaml:"sha"`
 	} `yaml:"deploys"`
 	Builds map[string]struct {
-		SHA        string `yaml:"sha"`
-		ArtifactID string `yaml:"artifact_id"`
+		SHA           string `yaml:"sha"`
+		SuccessfulSHA string `yaml:"successful_sha"`
+		ArtifactID    string `yaml:"artifact_id"`
 	} `yaml:"builds"`
 	// Divergence fields written by the per-component hotfix and rollback finalize
 	// steps, mirroring the flat parse's ref/base_sha/patches. Component-scoped
@@ -1043,7 +1157,7 @@ func (r *Runner) executeRunWorkflow(ctx context.Context, config Config, expectFa
 	}
 
 	// Store workflow result for assertions (expect.jobs, expect.expect_log).
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Handle expected failures (mirrors executeOrchestrate's ExpectFailure path).
 	// A failing conclusion is the success path: it proves the lane blocks an
@@ -1076,7 +1190,7 @@ func (r *Runner) executeRunWorkflow(ctx context.Context, config Config, expectFa
 // When orch names a component, it runs that component's fanned-out
 // orchestrate-<name>.yaml instead of the repo-wide orchestrate.yaml, so a
 // components: manifest can seed one component's version line independently.
-func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFailure bool, orch *OrchestrateStep) error {
+func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFailure, syncOnFailure bool, orch *OrchestrateStep) error {
 	if r.harness == nil || r.harness.act == nil {
 		r.t.Log("  Would execute orchestrate workflow (no harness)")
 		return nil
@@ -1129,9 +1243,26 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 		event = orch.Event
 	}
 
+	// An inline_callback step runs a temporary copy of the generated workflow
+	// in which the named job's reusable call is replaced by the callee's own
+	// runs-on and steps. Everything else stays the same: the same repository,
+	// commit, event, SHA and every other job. Any staging or validation
+	// failure fails the step — never a silent fallback to the reusable form,
+	// which under act would stop the run before finalize and turn the state
+	// assertions below into unverifiable noise.
+	runWorkflowPath := workflowPath
+	if orch != nil && orch.InlineCallback != "" {
+		inlined, err := r.stageInlineCallbackWorkflow(ctx, workflowPath, orch.InlineCallback, sha)
+		if err != nil {
+			return fmt.Errorf("inline_callback: %w", err)
+		}
+		runWorkflowPath = inlined
+		defer r.removeInlineCallbackWorkflow(ctx, inlined)
+	}
+
 	// Run the actual orchestrate workflow via ActRunner
 	result, err := r.harness.act.RunWorkflowFromRepo(ctx, RunOpts{
-		WorkflowPath: workflowPath,
+		WorkflowPath: runWorkflowPath,
 		Event:        event,
 		Env: map[string]string{
 			"GITHUB_SHA":        sha,
@@ -1144,19 +1275,7 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	}
 
 	// Store workflow result for assertions
-	r.lastWorkflowResult = result
-
-	// Sanitized receipt for expected-failure orchestrate diagnostics (#746),
-	// only for steps that opt in (orchestrate: receipt: true): the receipt is
-	// a draft-status-scoped diagnostic, not general-purpose logging for every
-	// unrelated scenario. Emitted before the expected-failure early return
-	// below so an assertion failure on a failed run still carries the job
-	// starts/results, finalize stages and mock stdout classification that
-	// localize it. Fixed labels only; see receipt.go for the sanitization
-	// contract.
-	if orch != nil && orch.Receipt {
-		r.t.Logf("  Orchestrate receipt: %s", BuildOrchestrateReceipt(result))
-	}
+	r.recordWorkflowResult(result)
 
 	// Handle the suppressed-trigger case: the workflow scheduled no jobs because
 	// the event matches none of its triggers. act marks a zero-job targeted run
@@ -1174,6 +1293,25 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	if expectFailure {
 		if result.Conclusion == "failure" {
 			r.t.Log("  Orchestrate: workflow failed as expected")
+			// The Update Manifest step runs unconditionally on a failed run (the
+			// aggregate state is an attempt record by design, #729), so the state
+			// commit lands even here. Opt-in re-sync lets the step assert what
+			// finalize actually wrote; without it the step would assert the
+			// previous step's stale state. Non-fatal, mirroring the success-path
+			// sync below.
+			if syncOnFailure {
+				if err := r.syncStateFromGitea(ctx, config); err != nil && !errors.Is(err, errSyncNoState) {
+					// Fixed category only: origin errors can embed response-body
+					// text, which must never leak into the log channels. A
+					// no-state outcome is already noted by the sync itself and
+					// is not a failed read.
+					r.t.Logf("  Warning: failed to sync state from Gitea after expected failure: state read failed")
+				}
+			}
+			// One compact log line naming which jobs ran with which conclusions,
+			// so a hosted red still says which phase broke instead of forcing a
+			// raw-log dig.
+			r.t.Logf("  Orchestrate: job conclusions %s", summarizeJobConclusions(result))
 			return nil
 		}
 		return fmt.Errorf("expected orchestrate to fail but it succeeded")
@@ -1201,7 +1339,7 @@ func (r *Runner) executeOrchestrate(ctx context.Context, config Config, expectFa
 	// Update context state from workflow results
 	// The workflow should have created tags and updated manifest
 	// We need to read the actual state from Gitea
-	if err := r.syncStateFromGitea(ctx, config); err != nil {
+	if err := r.syncStateFromGitea(ctx, config); err != nil && !errors.Is(err, errSyncNoState) {
 		r.t.Logf("  Warning: failed to sync state from Gitea: %v", err)
 	}
 
@@ -1290,11 +1428,18 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 			// it bypasses the no-op promotion guard.
 			inputs["force"] = "true"
 		}
-		if promote.RollbackOnFailure {
+		if promote.RollbackOnFailure != nil {
 			// Workflow input is named "rollback_on_failure"; preflight surfaces it
 			// to the rollback-<name> jobs, which re-deploy each successful deploy at
-			// the target env's previously deployed SHA when any deploy fails.
-			inputs["rollback_on_failure"] = "true"
+			// the target env's previously deployed SHA when any deploy fails. An
+			// explicit false is sent verbatim: a promotion over virgin destinations
+			// must ask for rollback-off (there is no pre-operation revision to
+			// restore) instead of tripping preflight's rollback-required refusal.
+			if *promote.RollbackOnFailure {
+				inputs["rollback_on_failure"] = "true"
+			} else {
+				inputs["rollback_on_failure"] = "false"
+			}
 		}
 		if promote.AllowBreaking {
 			// Workflow input is named allow_breaking_changes (see internal/generate
@@ -1327,7 +1472,7 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 	}
 
 	// Store workflow result for assertions
-	r.lastWorkflowResult = result
+	r.recordWorkflowResult(result)
 
 	// Handle expected failures
 	if promote.ExpectFailure {
@@ -1338,7 +1483,7 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 			// wrote (for example that the env pointer did NOT advance over a failed
 			// deploy). Non-fatal, mirroring the success-path sync below.
 			if promote.SyncStateOnFailure {
-				if err := r.syncStateFromGitea(ctx, config); err != nil {
+				if err := r.syncStateFromGitea(ctx, config); err != nil && !errors.Is(err, errSyncNoState) {
 					r.t.Logf("  Warning: failed to sync state from Gitea after expected failure: %v", err)
 				}
 			}
@@ -1353,7 +1498,7 @@ func (r *Runner) executePromote(ctx context.Context, promote *PromoteStep, confi
 	}
 
 	// Sync state from Gitea
-	if err := r.syncStateFromGitea(ctx, config); err != nil {
+	if err := r.syncStateFromGitea(ctx, config); err != nil && !errors.Is(err, errSyncNoState) {
 		r.t.Logf("  Warning: failed to sync state from Gitea: %v", err)
 	}
 
@@ -1366,6 +1511,10 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// Get tags from Gitea
 	tags, err := r.harness.gitea.GetTags(ctx, r.harness.repo)
 	if err != nil {
+		// The authoritative re-read failed: drop the cached rows and flag the
+		// context so no state assertion can be satisfied by content the cache
+		// happens to hold.
+		r.ctx.MarkStateUnreadable()
 		return fmt.Errorf("failed to get tags: %w", err)
 	}
 
@@ -1394,6 +1543,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// Re-fetch tags after cleanup
 	tags, err = r.harness.gitea.GetTags(ctx, r.harness.repo)
 	if err != nil {
+		r.ctx.MarkStateUnreadable()
 		return fmt.Errorf("failed to get tags after cleanup: %w", err)
 	}
 
@@ -1429,8 +1579,13 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// Read manifest from Gitea
 	manifestContent, err := r.harness.gitea.GetFileContent(ctx, r.harness.repo, ".github/manifest.yaml")
 	if err != nil {
-		r.t.Logf("  Note: Could not read manifest: %v", err)
-		return nil
+		// Fixed category, no raw error: origin errors can embed response-body
+		// text. The failure must reach the caller (which logs a warning and
+		// continues) so a diagnostic never reports a stale cached row as a
+		// refreshed one. The cached rows are dropped and flagged so no state
+		// assertion is satisfied by them either.
+		r.ctx.MarkStateUnreadable()
+		return fmt.Errorf("state sync failed: manifest read failed")
 	}
 
 	// Parse manifest and update state
@@ -1443,8 +1598,9 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 				SHA string `yaml:"sha"`
 			} `yaml:"deploys"`
 			Builds map[string]struct {
-				SHA        string `yaml:"sha"`
-				ArtifactID string `yaml:"artifact_id"`
+				SHA           string `yaml:"sha"`
+				SuccessfulSHA string `yaml:"successful_sha"`
+				ArtifactID    string `yaml:"artifact_id"`
 			} `yaml:"builds"`
 			// Divergence fields written by the real hotfix finalize step. Tags
 			// match the product's config.EnvState (ref/base_sha/patches). The
@@ -1466,23 +1622,40 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 		LatestRelease struct {
 			SHA     string `yaml:"sha"`
 			Version string `yaml:"version"`
+			// Components mirrors latest_release.components.<name> (the per-component
+			// pointer a component-scoped finalize writes on publish). Parsed in the
+			// same fresh reload so pointer ownership is asserted from the live
+			// manifest, never from a synthetic record.
 		} `yaml:"latest_release"`
 	}
 	if err := yaml.Unmarshal([]byte(manifestContent), &manifest); err != nil {
-		return fmt.Errorf("failed to parse manifest: %w", err)
+		// Fixed category, no raw error: parse failures can quote manifest
+		// content. The cached rows are dropped and flagged.
+		r.ctx.MarkStateUnreadable()
+		return fmt.Errorf("state sync failed: manifest parse failed")
 	}
 
 	// Update context state from manifest
 	// Access the "ci" key in the manifest (default manifest key)
 	ciData, ok := manifest["ci"]
 	if !ok {
+		// Absence is a legitimate state (a wiped or never-initialized
+		// repository), not a read failure: the fresh read succeeded, so the
+		// absence itself is authoritative. The cached rows are dropped so the
+		// context reflects that fresh absence instead of the previous sync's
+		// content, and the outcome is its own category — reporting success
+		// here would tell a caller the relevant state was refreshed when it
+		// was absent.
+		r.ctx.ClearState()
 		r.t.Logf("  Note: No 'ci' key found in manifest")
-		return nil
+		return errSyncNoState
 	}
 
 	// Clear ctx state so deletions in the manifest (e.g. finalize wiping
 	// state[prerelease] on publish) are reflected. Otherwise stale entries
-	// from prior steps make wiped: true assertions fail.
+	// from prior steps make wiped: true assertions fail. This also clears a
+	// state-unreadable flag left by an earlier failed sync: the fresh manifest
+	// content here is authoritative again.
 	r.ctx.ClearState()
 
 	for env, state := range ciData.State {
@@ -1524,7 +1697,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 		// And per-build state, so builds assertions can see the artifact a
 		// build recorded.
 		for buildName, buildState := range state.Builds {
-			r.ctx.RecordBuildState(env, buildName, buildState.SHA, buildState.ArtifactID)
+			r.ctx.RecordBuildState(env, buildName, buildState.SHA, buildState.SuccessfulSHA, buildState.ArtifactID)
 			r.t.Logf("  Synced state[%s].builds[%s] = %s artifact_id=%q", env, buildName, truncateSHA(buildState.SHA), buildState.ArtifactID)
 		}
 	}
@@ -1539,6 +1712,22 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 		r.t.Logf("  Synced state[release] (from latest_release) = %s @ %s", truncateSHA(lr.SHA), lr.Version)
 	}
 
+	// Record per-component latest_release pointers under the same composite
+	// addressing the component state parse uses (env key latest_release), so a
+	// scenario can assert which component owns the published release and that a
+	// release-disabled component never grows one. ClearState above already
+	// dropped prior records, so a component with no pointer asserts wiped.
+	if compLatest, err := parseComponentLatestReleases(manifestContent, "ci"); err == nil {
+		for comp, lr := range compLatest {
+			if lr.Version == "" && lr.SHA == "" {
+				continue
+			}
+			key := componentStateKey(comp, latestReleaseEnvKey)
+			r.ctx.RecordState(key, lr.SHA, lr.Version)
+			r.t.Logf("  Synced latest_release.components[%s] = %s @ %s", comp, truncateSHA(lr.SHA), lr.Version)
+		}
+	}
+
 	// Read component-scoped state (state.components.<name>.<env>) written by a
 	// per-component promote finalize, recording each row under a composite key so
 	// component-scoped assertions can observe that one component advanced while a
@@ -1548,8 +1737,8 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 	// config parameter shadows the config package here, so use the literal).
 	components, err := parseComponentStates(manifestContent, "ci")
 	if err != nil {
-		r.t.Logf("  Note: could not parse component state: %v", err)
-		return nil
+		r.ctx.MarkStateUnreadable()
+		return fmt.Errorf("state sync failed: component state parse failed")
 	}
 	for comp, envs := range components {
 		for env, st := range envs {
@@ -1583,7 +1772,7 @@ func (r *Runner) syncStateFromGitea(ctx context.Context, config Config) error {
 					comp, env, deployName, truncateSHA(deployState.SHA))
 			}
 			for buildName, buildState := range st.Builds {
-				r.ctx.RecordBuildState(key, buildName, buildState.SHA, buildState.ArtifactID)
+				r.ctx.RecordBuildState(key, buildName, buildState.SHA, buildState.SuccessfulSHA, buildState.ArtifactID)
 				r.t.Logf("  Synced state.components[%s][%s].builds[%s] = %s artifact_id=%q",
 					comp, env, buildName, truncateSHA(buildState.SHA), buildState.ArtifactID)
 			}
@@ -1725,14 +1914,24 @@ func (r *Runner) assertStep(ctx context.Context, step *Step, preState *Execution
 		}
 	}
 
-	// Exact attributed runtime markers (#746), classified from the same
-	// captured event stream the expected-failure receipt reads. Unlike a raw
-	// substring, a class passes only when the marker's stdout ran at its
-	// exact emitting job/step, so a command preview, a wrong job or step, a
-	// conflict or a near-miss environment all fail. Skipped in unit-test mode
-	// where no workflow ran.
-	if len(expect.ExpectMarkers) > 0 && r.lastWorkflowResult != nil {
-		allErrs = append(allErrs, AssertExpectMarkers(r.lastWorkflowResult.Logs, expect.ExpectMarkers)...)
+	// Assert the all-required receipt list against the same run result. Every
+	// entry must appear, in any order, after expanding commit aliases to the
+	// SHAs they recorded — a receipt can therefore pin the exact revision the
+	// callback received. Unlike the scalar above, a step that produced NO
+	// workflow run fails here instead of skipping: a receipt list nobody
+	// checked is a silent green.
+	if len(expect.RequireLogs) > 0 {
+		if r.lastWorkflowResult == nil || r.workflowRunSeq == r.stepWorkflowRunSeq {
+			// Both the run-less case and the stale case fail: a step that ran no
+			// workflow (workflowRunSeq unchanged since the step began) must not
+			// satisfy its receipts from an EARLIER step's result — that list
+			// would be checked against logs nobody produced for it.
+			allErrs = append(allErrs, fmt.Errorf("require_logs asserts workflow receipts but the step produced no workflow run to read them from"))
+		} else {
+			for _, missing := range matchRequireLogs(r.lastWorkflowResult.Logs, expect.RequireLogs, r.ctx) {
+				allErrs = append(allErrs, fmt.Errorf("expected workflow logs to contain %q but did not", missing))
+			}
+		}
 	}
 
 	return allErrs
@@ -1870,4 +2069,56 @@ func truncateSHA(sha string) string {
 		return sha[:7]
 	}
 	return sha
+}
+
+// summarizeJobConclusions renders one compact "name:conclusion" list from the
+// parsed job results, sorted by job id so the line is comparable across runs.
+// A run with no parseable job events reports that fact instead of implying a
+// shape. This is the whole expected-failure evidence trail: which jobs ran,
+// with which conclusions.
+func summarizeJobConclusions(result *ExtendedWorkflowResult) string {
+	if result == nil || len(result.Jobs) == 0 {
+		return "unparsed"
+	}
+	names := make([]string, 0, len(result.Jobs))
+	for name := range result.Jobs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		conclusion := "unknown"
+		if job := result.Jobs[name]; job != nil {
+			conclusion = job.Conclusion
+		}
+		parts = append(parts, fmt.Sprintf("%s:%s", name, conclusion))
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+// errSyncNoState marks a sync whose fresh origin read completed but found no
+// ci key at all. Absence is a legitimate state, but it is not a refreshed
+// copy of the previous rows: the caller must not read it as sync ok, and the
+// cached rows are dropped so no stale leaf can satisfy a state assertion.
+var errSyncNoState = errors.New("state sync completed without a ci state row")
+
+// validateRemoveFixturePath confines a verify step's remove_path to a file
+// the same scenario created earlier via create_path (#732). It rejects an
+// absolute path, an option-shaped operand (a leading dash would reparse as a
+// flag to rm), any traversal outside the checkout, and a path the scenario
+// never created; the caller also refuses a symlinked target or ancestor in
+// the container before removing. Returns the cleaned checkout-relative path
+// on success.
+func validateRemoveFixturePath(removePath string, created map[string]bool) (string, error) {
+	if filepath.IsAbs(removePath) || strings.HasPrefix(removePath, "-") {
+		return "", fmt.Errorf("remove_path %q must be a checkout-relative path to a file this scenario created", removePath)
+	}
+	target := filepath.Clean(removePath)
+	if target == "." || target == ".." || strings.HasPrefix(target, "..") {
+		return "", fmt.Errorf("remove_path %q must stay inside the mock checkout", removePath)
+	}
+	if !created[target] {
+		return "", fmt.Errorf("remove_path %q was not created by an earlier create_path step in this scenario; only scenario-created fixtures may be removed", removePath)
+	}
+	return target, nil
 }

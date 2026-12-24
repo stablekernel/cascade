@@ -1,6 +1,11 @@
 package generate
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/stablekernel/cascade/internal/config"
+)
 
 // ownRepoCompanionWorkflowName is the workflow name cascade's own self-heal
 // companion runs under.
@@ -16,6 +21,54 @@ const ownRepoSourceWorkflowName = "PR Validation"
 // ownRepoReconcileCommitSubject is the DCO-signed subject of the adoption commit
 // the own-repo companion pushes back onto the triggering branch.
 const ownRepoReconcileCommitSubject = "ci: reconcile governed action pins"
+
+// generateInertDownstreamCompanion renders the downstream companion's own-repo
+// pairing variant (WithOwnRepoPairing): the file keeps its name, its
+// workflow_run listener on the generated "Cascade Reconcile Check" detector,
+// and its concurrency group, but the write side is a read-only no-op. On an
+// own-repo tree the plain companion's regenerate runs WITHOUT the own-repo
+// contract — it would drop the self-hosted source-build install, tag-only
+// mode, and the managed pin manifest from cascade's own workflows — so pin
+// adoption belongs exclusively to the dedicated own companion below. The
+// detector stays fully active and read-only; regenerating without --own-repo
+// is refused while this file is still present (#749), so the reverse switch
+// requires retiring this companion explicitly first. The write side carries no checkout,
+// no artifact, no token, and no cascade invocation, and the top-level
+// permissions stay empty, so the listener cannot write even if a future edit
+// re-adds steps below the note.
+func (g *ReconcileGenerator) generateInertDownstreamCompanion() string {
+	var sb strings.Builder
+
+	g.writeHeader(&sb)
+	sb.WriteString("# INERT ON CASCADE'S OWN REPOSITORY. With --own-repo, pin adoption on this\n")
+	sb.WriteString("# tree belongs exclusively to the dedicated companion pin-reconcile.yaml, the\n")
+	sb.WriteString("# workflow_run listener on cascade's own self-heal source workflow that runs\n")
+	sb.WriteString("# `cascade reconcile --own-repo`. This downstream listener's regenerate\n")
+	sb.WriteString("# would run without the own-repo contract and rewrite cascade's self-hosted\n")
+	sb.WriteString("# release plumbing and managed pin manifest, so it is intentionally reduced\n")
+	sb.WriteString("# to a read-only no-op. The detector (cascade-reconcile-check.yaml) stays\n")
+	sb.WriteString("# fully active and read-only. Regenerating without --own-repo is refused while\n")
+	sb.WriteString("# this file is present; retire pin-reconcile.yaml explicitly (delete and\n")
+	sb.WriteString("# commit the removal) before switching this tree back to plain generation.\n")
+	g.writeCompanionTrigger(&sb)
+
+	sb.WriteString("\njobs:\n")
+	sb.WriteString("  reconcile:\n")
+	sb.WriteString("    name: Inert (own-repo adoption is owned by pin-reconcile.yaml)\n")
+	sb.WriteString("    runs-on: ubuntu-latest\n")
+	sb.WriteString("    # Mirror the plain companion's PR-only guard so the listener's firing\n")
+	sb.WriteString("    # surface stays identical; the job below only reports the pairing.\n")
+	sb.WriteString("    if: github.event.workflow_run.event == 'pull_request'\n")
+	sb.WriteString("    permissions:\n")
+	sb.WriteString("      contents: read\n")
+	sb.WriteString("    steps:\n")
+	sb.WriteString("      - name: Report the inert own-repo pairing\n")
+	sb.WriteString("        run: |\n")
+	sb.WriteString("          echo \"This downstream companion is intentionally inert on cascade's own repository: pin adoption is owned by pin-reconcile.yaml.\"\n")
+	sb.WriteString("          echo \"Regenerating without --own-repo is refused while pin-reconcile.yaml is present; retire it explicitly first.\"\n")
+
+	return sb.String()
+}
 
 // generateOwnRepoCompanion emits cascade's own self-heal companion. It differs
 // from the downstream user companion in three ways and is otherwise the same
@@ -196,27 +249,61 @@ func (g *ReconcileGenerator) writeOwnRepoResolveStep(sb *strings.Builder) {
 // difference from a naive `-L 1`: without them cascade's own CI would happily
 // self-install an rc or a draft and reconcile against an unpublished binary.
 func (g *ReconcileGenerator) writeOwnRepoInstallStep(sb *strings.Builder) {
+	// A fork's own-repo companion installs from its own distribution slug, not
+	// the upstream one; the default resolves to the historical literal.
+	source := g.config.GetCLISource()
+	custom := source != config.DefaultCLISource
 	sb.WriteString("      - name: Install released cascade CLI\n")
 	sb.WriteString("        if: steps.resolve.outputs.proceed == 'true'\n")
+	if custom {
+		// A custom distribution shares the strict custom install the setup-cli
+		// action and binary mode use: release downloads only from the configured
+		// slug, a source-anchored cosign identity, and a MANDATORY signature
+		// verification (no sha256-only fallback). The embedded pair is the same
+		// bytes binary mode splices into its workflows, so every custom install
+		// path verifies against one reviewed contract. The companion wants the
+		// latest stable release, which is exactly what the custom preamble's
+		// latest resolution produces.
+		sb.WriteString("        env:\n")
+		fmt.Fprintf(sb, "          CASCADE_CLI_SOURCE: %s\n", source)
+		sb.WriteString("          CASCADE_INSTALL_DIR: /usr/local/bin\n")
+		sb.WriteString("        run: |\n")
+		writeCustomInstallBody(sb, "          ", true)
+		sb.WriteString("\n")
+		return
+	}
 	sb.WriteString("        run: |\n")
 	sb.WriteString("          set -euo pipefail\n")
 	sb.WriteString("          # Install a PINNED cascade CLI from its published release asset, never\n")
 	sb.WriteString("          # a binary built off pull request head. The --exclude-pre-releases and\n")
 	sb.WriteString("          # --exclude-drafts filters keep cascade's own CI on a stable release,\n")
 	sb.WriteString("          # never self-installing one of its own rc or draft tags.\n")
-	sb.WriteString("          tag=\"$(gh release list -R stablekernel/cascade --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')\"\n")
+	fmt.Fprintf(sb, "          tag=\"$(gh release list -R %s --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')\"\n", source)
 	sb.WriteString("          if [ -z \"$tag\" ]; then\n")
 	sb.WriteString("            echo \"::error::no published cascade release to install; cannot reconcile.\"\n")
 	sb.WriteString("            exit 1\n")
 	sb.WriteString("          fi\n")
 	sb.WriteString("          echo \"Installing cascade ${tag} from its released asset.\"\n")
 	sb.WriteString("          tmp=\"$(mktemp -d)\"\n")
-	sb.WriteString("          gh release download \"$tag\" \\\n")
-	sb.WriteString("            -R stablekernel/cascade \\\n")
-	sb.WriteString("            -p 'cascade_*_linux_amd64.tar.gz' \\\n")
-	sb.WriteString("            -D \"$tmp\"\n")
-	sb.WriteString("          tar -xzf \"$tmp\"/*.tar.gz -C \"$tmp\"\n")
-	sb.WriteString("          install -m 0755 \"$tmp/cascade\" /usr/local/bin/cascade\n")
+	fmt.Fprintf(sb, "          gh release download \"$tag\" \\\n")
+	fmt.Fprintf(sb, "            -R %s \\\n", source)
+	if source == config.DefaultCLISource {
+		// The historical bytes, unchanged for the default distribution.
+		sb.WriteString("            -p 'cascade_*_linux_amd64.tar.gz' \\\n")
+		sb.WriteString("            -D \"$tmp\"\n")
+		sb.WriteString("          tar -xzf \"$tmp\"/*.tar.gz -C \"$tmp\"\n")
+		sb.WriteString("          install -m 0755 \"$tmp/cascade\" /usr/local/bin/cascade\n")
+	} else {
+		// A custom distribution gets the same integrity gate the shared install
+		// script enforces: nothing is installed until the downloaded archive's
+		// sha256 matches the release's published checksums.txt.
+		sb.WriteString("            -p 'cascade_*_linux_amd64.tar.gz' \\\n")
+		sb.WriteString("            -D \"$tmp\"\n")
+		sb.WriteString("          gh release download \"$tag\" -R " + source + " -p checksums.txt -D \"$tmp\"\n")
+		sb.WriteString("          grep \"$(sha256sum \"$tmp\"/cascade_*_linux_amd64.tar.gz | cut -d' ' -f1)\" \"$tmp\"/checksums.txt >/dev/null\n")
+		sb.WriteString("          tar -xzf \"$tmp\"/cascade_*_linux_amd64.tar.gz -C \"$tmp\"\n")
+		sb.WriteString("          install -m 0755 \"$tmp/cascade\" /usr/local/bin/cascade\n")
+	}
 	sb.WriteString("          rm -rf \"$tmp\"\n")
 	sb.WriteString("          cascade version\n")
 	sb.WriteString("\n")
@@ -262,11 +349,28 @@ func (g *ReconcileGenerator) writeOwnRepoReconcileStep(sb *strings.Builder) {
 	sb.WriteString("          while IFS= read -r f; do\n")
 	sb.WriteString("            [ -n \"$f\" ] && args+=(--changed-file \"$f\")\n")
 	sb.WriteString("          done < changed-files.txt\n")
+	// writeOwnRepoReconcileStep emits the reconcile invocation. The CLI install
+	// mode is carried explicitly when it is not the default: generated files
+	// are targets, never sources, so the regenerate must never infer the mode
+	// from the tree.
+	//
+	// The flag is custom-source only, mirroring the downstream companion: an
+	// own companion installs the distribution's LATEST STABLE release (not a
+	// pinned version), and the default-source emission keeps the historical
+	// argv in BOTH install modes for the inherited upstream contract — a
+	// binary default tree regenerates as action mode on adoption. A custom
+	// source owns its release, sequenced to a cascade that accepts the flag;
+	// an older custom release fails loudly at flag parse before adopting
+	// anything.
 	sb.WriteString("          # Own-repo mode writes the adopted ref into internal/generate/action_pins.yaml\n")
 	sb.WriteString("          # and regenerates every generated workflow so they agree again.\n")
 	sb.WriteString("          # --action-pins names the manifest on disk; it has no default, so it\n")
 	sb.WriteString("          # must be passed explicitly here.\n")
-	sb.WriteString("          cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"\n")
+	if g.installMode == cliInstallModeBinary && g.config.GetCLISource() != config.DefaultCLISource {
+		sb.WriteString("          cascade reconcile --own-repo --cli-install=binary --action-pins internal/generate/action_pins.yaml \"${args[@]}\"\n")
+	} else {
+		sb.WriteString("          cascade reconcile --own-repo --action-pins internal/generate/action_pins.yaml \"${args[@]}\"\n")
+	}
 	sb.WriteString("\n")
 }
 

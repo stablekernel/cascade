@@ -392,13 +392,13 @@ func (f *Finalizer) SetBuildResult(name, result string) {
 	f.buildResults[name] = result
 }
 
-// SetBuildArtifact records the artifact_id a build produced. It is written to
-// the build's state, alongside its sha, only when SetBuildResult reports the
-// build succeeded. An empty id is ignored and the recorded artifact kept, as
-// orchestrate's state write does: a build that emits no artifact_id output
-// must not erase a digest the rollback lane still needs. Without this, a
-// hotfix left builds.<name>.artifact_id at the image from before the hotfix,
-// and the hotfix rollback lane redeployed that image (#707).
+// SetBuildArtifact stages the artifact_id a build produced. recordSubstates
+// applies it under the generated writer's success-only invariant: only a
+// successful build's state row is touched, and there a fresh non-empty id
+// replaces the old one while a success with no staged id clears the previous
+// id instead of pairing it with the new sha. Keeping a stale id across a
+// successful rebuild is what made a hotfix rollback lane redeploy the image
+// from before the hotfix (#707).
 func (f *Finalizer) SetBuildArtifact(name, artifactID string) {
 	if artifactID == "" {
 		return
@@ -814,11 +814,22 @@ func (f *Finalizer) recordSubstates(state *config.EnvState, sha, ver, timestamp 
 			state.Builds[name] = &config.BuildState{}
 		}
 		bs := state.Builds[name]
+		// Success-only invariant (#729): sha and successful_sha are written
+		// together from the same resolved sha, so the leaf carries its own
+		// proof that this exact revision built successfully. The artifact id
+		// follows the generated writer's discipline: a fresh non-empty id from
+		// the winning attempt replaces the old one, and an absent (map lookup
+		// miss) or empty capture clears any stale id instead of pairing the
+		// previous artifact's identity with this run's SHA. Any other result
+		// preserves the previous tuple untouched.
 		bs.SHA = sha
+		bs.SuccessfulSHA = sha
 		bs.BuiltAt = timestamp
 		bs.BuiltBy = f.actor
-		if artifactID, ok := f.buildArtifacts[name]; ok {
+		if artifactID, ok := f.buildArtifacts[name]; ok && artifactID != "" {
 			bs.ArtifactID = artifactID
+		} else {
+			bs.ArtifactID = ""
 		}
 	}
 }

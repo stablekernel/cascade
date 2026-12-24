@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // newScratchRepo initializes a git repository in a temp directory, chdirs into
@@ -443,8 +445,10 @@ func TestPlan_VersionCandidateAndProtectionSuggestions(t *testing.T) {
 		t.Fatal("expected protection_suggestions to be populated (Q6)")
 	}
 	joined := strings.Join(res.ProtectionSuggestions, "\n")
-	if !strings.Contains(joined, "gh api") {
-		t.Errorf("protection suggestions should include a gh api command:\n%s", joined)
+	// cascade never prescribes protection policy: no ready-to-run API command and
+	// no required-check names, only neutral owner guidance.
+	for _, banned := range []string{"gh api", "PUT", "required_status_checks"} {
+		assert.NotContains(t, joined, banned, "suggestions must not prescribe %q", banned)
 	}
 	if !strings.Contains(joined, "env/test") {
 		t.Errorf("protection suggestions should target env/test:\n%s", joined)

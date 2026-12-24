@@ -136,6 +136,24 @@ func Run(o Options, stdout, stderr io.Writer) error {
 	// orphan detection below.
 	plannedPaths := make(map[string]struct{}, len(planned))
 
+	// A managed path that is a symlink — the leaf itself, or a directory
+	// between baseDir and it — is outside cascade's managed surface: the bytes
+	// behind the link belong to whatever it points at, so comparing against
+	// them would report a false clean (or a false drift) for an install
+	// cascade does not actually own. Refuse before reading any of them. The
+	// orphan scan below keeps its own skip-links convention for entries inside
+	// a scanned directory; this guard is about the planned paths themselves.
+	readPaths := make([]string, len(planned))
+	for i, p := range planned {
+		readPaths[i] = p.Path
+		if !filepath.IsAbs(readPaths[i]) {
+			readPaths[i] = filepath.Join(baseDir, readPaths[i])
+		}
+	}
+	if err := generate.RefuseManagedSymlinks(baseDir, readPaths); err != nil {
+		return operational(fmt.Errorf("verify refuses to read through a symlink: %w", err))
+	}
+
 	for _, p := range planned {
 		readPath := p.Path
 		if !filepath.IsAbs(readPath) {
@@ -193,51 +211,132 @@ func Run(o Options, stdout, stderr io.Writer) error {
 // never flagged) and is not itself a planned file. A file carrying
 // generate.OwnRepoGeneratedFileMarker is cascade's own self-heal companion,
 // generated and drift-locked but intentionally outside the manifest plan, so it
-// is skipped rather than flagged. The scan is confined to the
+// is skipped rather than flagged. The scan covers the
 // distinct directories of the planned workflow files (normally
-// .github/workflows); the composite action directory and the wider repo are
-// never scanned. It returns the orphans sorted by absolute path for stable
-// output. A missing scan directory yields no orphans, not an error.
+// .github/workflows) plus the composite action directory (#732), where a
+// stranded manage-release action or a renamed --action-folder must surface;
+// the wider repo is never scanned. It returns the orphans sorted by absolute
+// path for stable output. A missing scan directory yields no orphans, not an
+// error.
 func findOrphans(planned []generate.PlannedFile, plannedPaths map[string]struct{}, baseDir string) ([]string, error) {
 	scanDirs := workflowScanDirs(planned, baseDir)
 
 	var orphans []string
 	for dir := range scanDirs {
-		entries, err := os.ReadDir(dir)
+		found, err := scanMarkerOrphans(dir, plannedPaths)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, fmt.Errorf("scanning %s for orphans: %w", dir, err)
+			return nil, err
+		}
+		orphans = append(orphans, found...)
+	}
+
+	// Composite actions are scanned too (#732): the manage-release action is
+	// cascade-generated (it carries the marker) but its directory is not a
+	// workflow directory, so the loop above never visited it. A checks-only
+	// migration leaves the action behind unplanned, and a renamed
+	// --action-folder strands the old copy; both must surface as orphans
+	// instead of passing verify as falsely clean. Only exact action manifest
+	// names are checked, user callbacks without the marker are never touched,
+	// and symlinks are not followed. A symlinked actions directory itself is
+	// outside the managed surface for the same reason: scanning through it
+	// would report orphans from a tree cascade does not own, so it is skipped
+	// like a linked file rather than traversed.
+	actionsDir := filepath.Join(baseDir, ".github", "actions")
+	if info, err := os.Lstat(actionsDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		actionsDir = "" // skip the scan below; the linked tree is not cascade's
+	}
+	if actionsDir != "" {
+		entries, err := os.ReadDir(actionsDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("scanning %s for orphans: %w", actionsDir, err)
 		}
 		for _, entry := range entries {
-			if entry.IsDir() {
+			if !entry.IsDir() {
 				continue
 			}
-			full := filepath.Clean(filepath.Join(dir, entry.Name()))
-			if _, ok := plannedPaths[full]; ok {
-				continue
-			}
-			body, rerr := os.ReadFile(full)
-			if rerr != nil {
-				if errors.Is(rerr, os.ErrNotExist) {
+			for _, name := range []string{"action.yaml", "action.yml"} {
+				full := filepath.Clean(filepath.Join(actionsDir, entry.Name(), name))
+				if _, ok := plannedPaths[full]; ok {
 					continue
 				}
-				return nil, fmt.Errorf("reading %s for orphan check: %w", full, rerr)
-			}
-			// The own-repo self-heal companion is cascade-generated and
-			// drift-locked, but it lives outside the manifest workflow plan on
-			// purpose, so it is never a manifest orphan. Skip it before the plain
-			// marker check so real orphans still surface.
-			if bytes.Contains(body, []byte(generate.OwnRepoGeneratedFileMarker)) {
-				continue
-			}
-			if bytes.Contains(body, []byte(generate.GeneratedFileMarker)) {
-				orphans = append(orphans, full)
+				info, ierr := os.Lstat(full)
+				if ierr != nil {
+					if errors.Is(ierr, os.ErrNotExist) {
+						continue
+					}
+					return nil, fmt.Errorf("reading %s for orphan check: %w", full, ierr)
+				}
+				// Never traverse a symlink: a linked action manifest is outside
+				// cascade's managed surface.
+				if info.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				body, rerr := os.ReadFile(full)
+				if rerr != nil {
+					if errors.Is(rerr, os.ErrNotExist) {
+						continue
+					}
+					return nil, fmt.Errorf("reading %s for orphan check: %w", full, rerr)
+				}
+				if bytes.Contains(body, []byte(generate.OwnRepoGeneratedFileMarker)) {
+					continue
+				}
+				if bytes.Contains(body, []byte(generate.GeneratedFileMarker)) {
+					orphans = append(orphans, full)
+				}
 			}
 		}
 	}
 	sort.Strings(orphans)
+	return orphans, nil
+}
+
+// scanMarkerOrphans reports marker-bearing files in dir that plannedPaths does
+// not account for. The own-repo self-heal companion is cascade-generated and
+// drift-locked, but it lives outside the manifest workflow plan on purpose, so
+// it is never a manifest orphan. Symlinks are skipped: a linked file is
+// outside cascade's managed surface.
+func scanMarkerOrphans(dir string, plannedPaths map[string]struct{}) ([]string, error) {
+	var orphans []string
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("scanning %s for orphans: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		full := filepath.Clean(filepath.Join(dir, entry.Name()))
+		if _, ok := plannedPaths[full]; ok {
+			continue
+		}
+		info, ierr := entry.Info()
+		if ierr != nil {
+			if errors.Is(ierr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("reading %s for orphan check: %w", full, ierr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		body, rerr := os.ReadFile(full)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("reading %s for orphan check: %w", full, rerr)
+		}
+		if bytes.Contains(body, []byte(generate.OwnRepoGeneratedFileMarker)) {
+			continue
+		}
+		if bytes.Contains(body, []byte(generate.GeneratedFileMarker)) {
+			orphans = append(orphans, full)
+		}
+	}
 	return orphans, nil
 }
 

@@ -462,6 +462,31 @@ func ReadComponentState(current []byte, manifestKey, component string) (map[stri
 	return section.State.Components[component], nil
 }
 
+// ReadComponentLatestRelease reads one component's latest-release leaf from
+// manifest bytes: latest_release.components.<component>, the node
+// applyComponentLatestLeaf writes. It returns nil when the manifest or the
+// component's leaf is absent. It is the read counterpart to the component
+// latest_release write directive, so a state writer can validate the fetched
+// bytes against its validated prior leaf before overwriting.
+func ReadComponentLatestRelease(current []byte, manifestKey, component string) (*ComponentReleaseState, error) {
+	if manifestKey == "" {
+		manifestKey = DefaultManifestKey
+	}
+	var doc map[string]struct {
+		LatestRelease struct {
+			Components map[string]*ComponentReleaseState `yaml:"components"`
+		} `yaml:"latest_release"`
+	}
+	if err := yaml.Unmarshal(current, &doc); err != nil {
+		return nil, fmt.Errorf("parsing component latest_release: %w", err)
+	}
+	section, ok := doc[manifestKey]
+	if !ok {
+		return nil, nil
+	}
+	return section.LatestRelease.Components[component], nil
+}
+
 // OverlayComponentState lifts the named component's recorded per-env rows,
 // read from current under state.components.<component>.<env>, into the working
 // flat state map of cicdFile. Every State[env] lookup in a consumer that works

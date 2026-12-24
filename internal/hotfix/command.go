@@ -122,7 +122,7 @@ records the merge SHA is a no-op.`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and compute without writing state, tags, or releases")
 	cmd.Flags().StringArrayVar(&deployFlags, "deploy-result", nil, "Deploy result as name=result (repeatable)")
 	cmd.Flags().StringArrayVar(&buildFlags, "build-result", nil, "Build result as name=result (repeatable)")
-	cmd.Flags().StringArrayVar(&artifactFlags, "build-artifact", nil, "Artifact a successful build produced, as name=artifact_id (repeatable; an empty artifact_id is ignored)")
+	cmd.Flags().StringArrayVar(&artifactFlags, "build-artifact", nil, "Artifact a successful build produced, as name=artifact_id (repeatable). Applied only on success: a fresh id replaces the old one, and a success with no artifact recorded clears the previous id")
 
 	_ = cmd.MarkFlagRequired("target-env")
 	_ = cmd.MarkFlagRequired("merge-sha")
@@ -143,8 +143,9 @@ func splitResultFlag(s string) (name, result string, ok bool) {
 
 // splitArtifactFlag parses a "name=artifact_id" flag value. Unlike a job
 // result, the artifact id may be empty: a build that emits no artifact_id
-// output renders as "name=". The finalizer ignores an empty id, as
-// orchestrate's state write does, so the recorded artifact is kept.
+// output renders as "name=". An empty value stages nothing; under the
+// success-only invariant a successful build with no staged id clears the
+// previous id, mirroring the generated writer and the CLI finalize.
 func splitArtifactFlag(s string) (name, artifactID string, ok bool) {
 	idx := strings.IndexByte(s, '=')
 	if idx <= 0 {
@@ -182,9 +183,13 @@ This command:
   4. Reconciles the env/<target> integration branch at the recorded state SHA
   5. Refuses to proceed when a cascade-hotfix PR already targets env/<target>
 
-It computes the env branch, base SHA, hotfix version candidate, and ready-to-run
-branch-protection command suggestions. The cherry-pick, build, deploy, and state
-write happen in the generated workflow; this verb computes and validates only.
+It computes the env branch, base SHA, and hotfix version candidate. On the
+single --commit path it also emits a neutral branch-protection ownership note
+(cascade does not recommend, require or apply protection policy) in the human
+output, the --json field, and the --gha-output protection_suggestions keys.
+The --commits chain path emits no protection note and omits those keys. The
+cherry-pick, build, deploy, and state write happen in the generated workflow;
+this verb computes and validates only.
 
 With --dry-run nothing is mutated (the env branch is planned but not created).`,
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -41,7 +41,7 @@ These properties hold for generated output today, unconditionally:
 
 GitHub and your cloud own these controls; cascade cannot set them for you:
 
-- **Branch protection** on your trunk: require reviews and status checks, restrict who can push, and require signed commits where appropriate. The `branch-protection` command (see the [CLI reference](/cascade/reference/cli/)) emits the matching settings, or applies them for you with `--apply` given a repo-admin token (the workflow `GITHUB_TOKEN` cannot hold repo-admin scope).
+- **Branch protection** on your trunk and tags: which checks block a merge, who can push, and whether commits must be signed are all yours to decide and configure. The `branch-protection` command (see the [CLI reference](/cascade/reference/cli/)) prints a static ownership note — it does not report which checks the generated workflows run, and it does not recommend, require, clear or apply protection rules.
 - **Tag protection or rulesets** so release and version tags cannot be moved or forged.
 - **Environment protection rules** with required reviewers, wait timers, and deployment branch or tag policies on production environments. For reusable deploys, this gate lives in the called workflow, not the calling job.
 - **CODEOWNERS on workflow files** (`.github/workflows/**`) so changes to the pipeline itself require owner review.
@@ -113,6 +113,8 @@ The controls above harden the pipelines cascade generates. This section covers t
 
 Note the boundary: these guarantees cover cascade's own release artifacts. Provenance for artifacts your generated pipeline builds remains your registry's job (see [What remains future work](#what-remains-future-work)).
 
+A manifest that sets [`cli_source`](/cascade/reference/manifest/#cli_source) redirects the generated installs to that distribution: substitute its release page and repository name for `stablekernel/cascade` in the commands below. The generated install anchors the cosign certificate identity on the configured source (both the host and the repository name escaped, so the identity matches literally) and never falls back to the upstream distribution — a custom-source install requires the signature bundle, a cosign binary, and a successful verification, with no sha256-only fallback; the identity your fork's releases must carry is `https://github.com/<your-org>/cascade/.github/workflows/release.yaml`. A custom source in action mode additionally requires a reviewed immutable action pin (a concrete `cli_version`, `pin_mode: sha`, and the matching `cli_version_sha`), and the generated workflows verify the pinned commit's setup-cli action bytes against the reviewed composite before anything runs.
+
 ### Cosign signatures (recommended)
 
 Releases are signed with keyless [cosign](https://github.com/sigstore/cosign) via Sigstore, so there is no key to distribute or manage. Download `checksums.txt`, `checksums.txt.bundle`, and the archives from the [release page](https://github.com/stablekernel/cascade/releases), then verify the checksums file:
@@ -172,7 +174,7 @@ A checksum matching the official `checksums.txt` proves the release binary corre
 Work through this when standing up or reviewing a cascade pipeline. The order moves from the cross-repo trust boundary outward to the surrounding controls.
 
 1. **Secure the cross-repo dispatch token.** Store it as an environment-scoped secret, scope it to only the permissions the coordination needs, prefer a GitHub App or a short-lived token over a broad personal access token, and rotate it. Do not replicate one long-lived token across many repositories.
-2. **Protect trunk and tags, and add CODEOWNERS.** Require review on `main` and on `.github/workflows/**`, and protect release and version tags from being moved or deleted. Run `branch-protection --apply` with a repo-admin token, or apply the emitted JSON manually.
+2. **Protect trunk and tags, and add CODEOWNERS.** Require review on `main` and on `.github/workflows/**`, and protect release and version tags from being moved or deleted. Decide the required checks yourself and apply the protection rules yourself in GitHub's settings or API — cascade never applies them, and `cascade branch-protection` only prints a static ownership note.
 3. **Turn on `pin_mode: sha`.** SHA pinning is shipped; it just is not the default. Set it explicitly if your threat model includes a retargeted third-party action tag.
 4. **Scope every callback's `permissions:` and `secrets:`.** Do not lean on reusable-workflow secret inheritance. List exactly the secrets and permission scopes each callback needs, and add `id-token: write` only to callbacks that actually deploy or publish.
 5. **Gate every production deploy with a GitHub Environment.** Set `gha_environment` on that environment's `environments` entry, run the `environments` command, and apply the emitted settings. For reusable deploys, place the `environment:` gate inside the called workflow.

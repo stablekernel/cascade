@@ -339,8 +339,10 @@ func (g *HotfixGenerator) writeJobs(sb *strings.Builder, plans []*hotfixDeployPl
 }
 
 // writePlanJob emits the plan job, run only on manual dispatch. It fetches env
-// branches and tags, then runs `cascade hotfix plan` and surfaces the planner's
-// branch-protection suggestions as ::notice:: lines.
+// branches and tags, then runs `cascade hotfix plan --commits` for the chain
+// path. That path emits no protection_suggestions, so the guarded surface step
+// below stays skipped; the planner's protection suggestions are single
+// --commit plan output only.
 func (g *HotfixGenerator) writePlanJob(sb *strings.Builder) {
 	sb.WriteString("  plan:\n")
 	sb.WriteString("    name: Plan Hotfix\n")
@@ -400,7 +402,9 @@ func (g *HotfixGenerator) writePlanJob(sb *strings.Builder) {
 	sb.WriteString("            --dry-run=\"$HOTFIX_DRY_RUN\" \\\n")
 	sb.WriteString("            --gha-output\n")
 
-	// Q6: surface the planner's ready-to-run branch-protection commands.
+	// Q6: surface the planner's branch-protection notices. These are neutral
+	// ownership guidance (cascade does not recommend, require or apply
+	// protection policy), not commands to run.
 	// On the --commits (chain) path, protection_suggestions is not emitted by
 	// chainGHAOutputs, so this step's if: guard skips it silently. That is the
 	// correct behavior: protection suggestions are single-env-plan output only.
@@ -475,22 +479,6 @@ func (g *HotfixGenerator) writeApplyJob(sb *strings.Builder) {
 	sb.WriteString("      - name: Configure git identity\n")
 	sb.WriteString("        run: |\n")
 	writeGitConfigSteps(sb, g.config, "          ")
-
-	// Q2: warn (do not fail) when an env branch lacks required-status-check
-	// protection, and print the exact command to configure it. The check loops
-	// over the whole chain so every env the apply step may touch is reported.
-	sb.WriteString("      - name: Check branch protection on env branch\n")
-	sb.WriteString("        continue-on-error: true\n")
-	sb.WriteString("        run: |\n")
-	sb.WriteString("          for env in $(echo \"$ENV_SEQUENCE\" | tr ',' '\\n'); do\n")
-	fmt.Fprintf(sb, "            PROT_PATH=\"repos/${{ github.repository }}/branches/%s${env}/protection\"\n", strings.ReplaceAll(g.envBranchPrefix(), "/", "%2F"))
-	sb.WriteString("            PROT=$(gh api \"$PROT_PATH\" 2>/dev/null || echo '')\n")
-	sb.WriteString("            CHECKS=$(echo \"$PROT\" | jq -r '.required_status_checks.contexts[]? // empty' 2>/dev/null || echo '')\n")
-	sb.WriteString("            if [ -z \"$PROT\" ] || [ -z \"$CHECKS\" ]; then\n")
-	fmt.Fprintf(sb, "              echo \"::warning::Branch %s has no required status checks; hotfix auto-merge will NOT be gated by required checks.\"\n", g.envBranchRef())
-	sb.WriteString("              echo \"::warning::Configure protection: gh api \\\"$PROT_PATH\\\" -X PUT -f required_status_checks.strict=true -F required_status_checks.contexts[]=hotfix-check\"\n")
-	sb.WriteString("            fi\n")
-	sb.WriteString("          done\n")
 
 	// Seed both resolution-PR labels before any PR is opened. gh pr create
 	// --label fails hard on a missing label; seeding here guarantees both the
@@ -616,7 +604,7 @@ func (g *HotfixGenerator) writeApplyJob(sb *strings.Builder) {
 // writeCheckJob emits the lint validity gate that runs while a hotfix PR
 // against an env/* branch is open or closing. Full required-status-check
 // designation against the open PR is the operator's branch-protection
-// responsibility, surfaced by the apply job's protection-warning step.
+// responsibility; cascade emits no warning step and applies no protection.
 func (g *HotfixGenerator) writeCheckJob(sb *strings.Builder) {
 	sb.WriteString("  check:\n")
 	sb.WriteString("    name: Validate Hotfix PR\n")
@@ -1699,7 +1687,9 @@ func (g *HotfixGenerator) writeFinalizeJob(sb *strings.Builder) {
 	// (#707). The artifact flag is passed only for a build whose callback
 	// declares an artifact_id output, as orchestrate's state write does: the
 	// build job has no such output otherwise, and GitHub rejects the
-	// expression. An empty value at runtime is ignored by finalize. For a
+	// expression. An empty value at runtime clears the previously recorded
+	// artifact id, so a successful rebuild without an id never leaves the
+	// state pointing at the image from before the hotfix (#707). For a
 	// matrix build, GitHub keeps one leg's output, so the recorded artifact
 	// is that leg's, the same limit orchestrate's state write has.
 	for i := range g.config.Builds {
@@ -1721,6 +1711,7 @@ func (g *HotfixGenerator) writeSetupCLI(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 	})
 }

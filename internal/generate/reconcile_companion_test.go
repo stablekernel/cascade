@@ -309,3 +309,48 @@ func TestReconcileGenerator_Companion_FollowupOpensSeparatePR(t *testing.T) {
 	// The followup path must never push onto the original PR's own branch.
 	assert.NotContains(t, content, `git push origin "HEAD:$HEAD_REF"`)
 }
+
+// TestReconcileGenerator_Companion_CarriesExplicitCLIMode proves the downstream
+// reconcile invocation threads the CLI install mode explicitly, never inferred
+// from generated output (generated files are targets, never sources), so an
+// unrelated legacy orchestrate variant cannot flip a custom binary tree's
+// install path behind an unrelated pin bump. The default SOURCE keeps the
+// historical argv in both install modes — the pinned default release (v0.16.2
+// for reconcile.enabled with no explicit cli_version) predates --cli-install
+// and exits 1 on an unknown flag — so the default emission is byte-identical
+// in action AND binary mode; only a custom-source binary companion carries the
+// flag.
+func TestReconcileGenerator_Companion_CarriesExplicitCLIMode(t *testing.T) {
+	t.Run("default action emission is byte-identical", func(t *testing.T) {
+		content, err := NewReconcileGenerator(reconcileConfig(), t.TempDir()).GenerateCompanion()
+		require.NoError(t, err)
+		assert.Contains(t, content, "cascade reconcile --config \".github/manifest.yaml\" --manifest-key \"ci\" \"${args[@]}\"")
+		assert.NotContains(t, content, "--cli-install=",
+			"the default (action) emission must stay byte-identical: no mode flag")
+	})
+
+	t.Run("default binary emission is byte-identical to the historical argv", func(t *testing.T) {
+		// The pinned default recipient (v0.16.2) has no --cli-install flag: an
+		// unknown flag exits 1 mid-reconcile, so the default-source binary
+		// companion must keep the exact historical invocation (the inherited
+		// upstream contract; a binary default tree regenerates as action mode
+		// on adoption).
+		gen := NewReconcileGenerator(reconcileConfig(), t.TempDir())
+		gen.setInstallMode(cliInstallModeBinary)
+		content, err := gen.GenerateCompanion()
+		require.NoError(t, err)
+		assert.Contains(t, content, "cascade reconcile --config \".github/manifest.yaml\" --manifest-key \"ci\" \"${args[@]}\"")
+		assert.NotContains(t, content, "cascade reconcile --cli-install=",
+			"a default-source binary companion must stay consumable by the pinned default release: no mode flag")
+	})
+
+	t.Run("custom binary mode carries the flag explicitly", func(t *testing.T) {
+		cfg := reconcileConfig()
+		cfg.CLISource = "acme/cascade"
+		gen := NewReconcileGenerator(cfg, t.TempDir())
+		gen.setInstallMode(cliInstallModeBinary)
+		content, err := gen.GenerateCompanion()
+		require.NoError(t, err)
+		assert.Contains(t, content, "cascade reconcile --cli-install=binary --config \".github/manifest.yaml\" --manifest-key \"ci\" \"${args[@]}\"")
+	})
+}

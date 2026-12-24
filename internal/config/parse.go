@@ -485,6 +485,31 @@ func Validate(cfg *TrunkConfig) []string {
 		errors = append(errors, cycleErr)
 	}
 
+	// Checks-only mode contract (#732): the reduced read-only installation must
+	// select at least one check lane and must not enable write-capable
+	// companions. Validated here so plan, generate-workflow, verify and
+	// --validate-only all enforce the same contract; the generator and Plan
+	// never re-derive it.
+	if cfg.ChecksOnly {
+		errors = append(errors, validateChecksOnly(cfg)...)
+	}
+
+	// Release-disabled promotion pin contract (#750): a deploy-only promote
+	// workflow's preflight passes --require-deploy-only-v1, and the built-in
+	// default pin predates that flag, so an unpinned manifest would generate a
+	// workflow whose every promotion fails preflight before any deploy.
+	// Validated here so plan, generate-workflow, verify and --validate-only
+	// all enforce the same contract before any file is written, sharing the
+	// checks-only pin guard's conscious-pinning rule. Refused only where a
+	// promote workflow is really generated: checks-only installs no promote
+	// lane, a single-environment manifest keeps the release workflow, and
+	// with components: the root emits no repo-wide promote file, so each
+	// resolved component is judged on its own disabling below.
+	if !cfg.ChecksOnly && !cfg.HasComponents() && !cfg.IsSingleEnvironment() &&
+		!cfg.ReleaseEnabled() && cfg.CLIVersionUnpinned() {
+		errors = append(errors, deployOnlyPinRefusal())
+	}
+
 	// Component-scope closure: every rule above runs against the top-level
 	// manifest, but the generator consumes each component's RESOLVED
 	// (shared-defaults-plus-overrides) configuration, so a per-component
@@ -509,10 +534,97 @@ func Validate(cfg *TrunkConfig) []string {
 				}
 				errors = append(errors, fmt.Sprintf("components.%s: %s", name, e))
 			}
+			// A multi-environment manifest emits a promote-<name>.yaml for EVERY
+			// component regardless of the component's own resolved environment
+			// count, and a disabled resolved config's preflight carries
+			// --require-deploy-only-v1. The recursive pass above exempts a
+			// single-environment resolved config (a single-environment ROOT keeps
+			// the release workflow), so the contract is re-judged here on the
+			// root's promote-surface decision.
+			if !cfg.ChecksOnly && !cfg.IsSingleEnvironment() &&
+				resolved.Config.IsSingleEnvironment() &&
+				!resolved.Config.ReleaseEnabled() && resolved.Config.CLIVersionUnpinned() {
+				errors = append(errors, fmt.Sprintf("components.%s: %s", name, deployOnlyPinRefusal()))
+			}
 		}
 	}
 
 	return errors
+}
+
+// deployOnlyPinRefusal is the shared error for the release-disabled
+// promotion pin contract (#750). It names what to set: an explicit cli_version
+// carrying deploy-only promotion support, or re-enabling release management.
+func deployOnlyPinRefusal() string {
+	return fmt.Sprintf("release_build.disabled promotion requires an explicit cli_version pinned to a cascade release that includes deploy-only promotion support; leaving it unset resolves to the built-in default %s, which predates this mode, so the generated preflight would pass --require-deploy-only-v1 to a CLI that rejects the flag and every promotion would fail before any deploy. Set cli_version to a cascade release that ships deploy-only promotion, or re-enable release management", DefaultCLIVersion)
+}
+
+// validateChecksOnly enforces the checks-only contract (#732): at least one
+// read-only check lane must be selected, and write-capable companions must be
+// off. Runs against the top-level config; a resolved component inherits the
+// global flag, so the recursion inside Validate surfaces the same errors once
+// and the caller deduplicates them.
+func validateChecksOnly(cfg *TrunkConfig) []string {
+	var errs []string
+
+	// At least one check lane must be enabled: checks-only with nothing selected
+	// would install zero files, which is never what the operator wants.
+	selected := []string(nil)
+	if cfg.ValidateCheck.IsEnabled() {
+		selected = append(selected, "validate_check")
+	}
+	if cfg.MergeQueue != nil && cfg.MergeQueue.Enabled {
+		selected = append(selected, "merge_queue")
+	}
+	if cfg.PRPreview.IsEnabled() {
+		selected = append(selected, "pr_preview")
+	}
+	if cfg.DriftCheck != nil && cfg.DriftCheck.Enabled {
+		selected = append(selected, "drift_check")
+	}
+	if len(selected) == 0 {
+		errs = append(errs, "checks_only requires at least one check lane: set enabled: true on at least one of validate_check, merge_queue, pr_preview or drift_check")
+	}
+
+	// Both comment companions hold write scopes (pull-requests: write) and post
+	// to pull requests, so they are writers even though their workflow files
+	// live alongside the read-only checks. They stay a normal-mode option.
+	if cfg.DriftCheck != nil && cfg.DriftCheck.Comment {
+		errs = append(errs, "checks_only cannot include drift_check.comment: the comment companion holds pull-requests: write; disable it or leave checks_only unset")
+	}
+	if cfg.PRPreview.HasComment() {
+		errs = append(errs, "checks_only cannot include pr_preview.comment: the inline comment step holds pull-requests: write; disable it or leave checks_only unset")
+	}
+
+	// The reconcile lane adopts external pin changes back into the manifest: a
+	// state writer by definition. Checks-only installs no state machinery.
+	if cfg.Reconcile != nil && cfg.Reconcile.Enabled {
+		errs = append(errs, "checks_only cannot include reconcile.enabled: the reconcile companion writes manifest changes; disable it or leave checks_only unset")
+	}
+
+	// The generated drift-check workflow embeds `cascade verify --config <path>`
+	// without --manifest-key, so it always verifies the default key. A custom
+	// manifest key would generate a check that reads the wrong config; refuse it
+	// instead of emitting a misleading lane.
+	if key := cfg.GetManifestKey(); key != DefaultManifestKey {
+		errs = append(errs, fmt.Sprintf("checks_only does not support manifest_key %q: the generated drift check runs verify against the default %q key; leave manifest_key unset or leave checks_only unset", key, DefaultManifestKey))
+	}
+
+	// The generated checks run the pinned CLI, and the checks-only install
+	// modes (verify's drift lane and plan's --cli-install threading) postdate
+	// the built-in default pin. An unpinned manifest resolves to that built-in
+	// default, which predates the mode, so require an explicit cli_version.
+	// This is a conscious-pinning guard, not a compatibility test: it must not
+	// compare against DefaultCLIVersion, because that default moves every
+	// release — a bump would then reject a compatible explicit pin while
+	// accepting the previous default pinned verbatim. The operator owns
+	// verifying the pinned release actually includes checks-only support, and
+	// the generated files fail closed on an incompatible CLI either way.
+	if cfg.CLIVersionUnpinned() {
+		errs = append(errs, fmt.Sprintf("checks_only requires an explicit cli_version pinned to a cascade release that includes checks-only support; leaving it unset resolves to the built-in default %s, which predates this mode", DefaultCLIVersion))
+	}
+
+	return errs
 }
 
 // GetBuildNames returns a list of all build names

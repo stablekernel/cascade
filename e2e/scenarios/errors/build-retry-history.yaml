@@ -1,0 +1,190 @@
+name: "Build Retry History"
+description: |
+  A failed build's attempted SHA must not become the next setup's build
+  baseline (#729). The no-environment finalizer advances state.prerelease.sha
+  even when the build failed, so before the fix a re-dispatch after the state
+  commit SKIPPED the build it never produced. This scenario drives the real
+  generated workflow under act: the first build fails, the state commit still
+  lands, the re-dispatch must RE-RUN the build, and once the retry succeeds a
+  no-change re-dispatch must SKIP it again (the #351 skip, now anchored on the
+  per-build success leaf instead of the aggregate attempt record).
+
+config:
+  trunk_branch: main
+  environments: []
+  builds:
+    - name: app
+      workflow: build.yaml
+      triggers: ["src/**"]
+  deploys: []
+
+steps:
+  # The build callback fails on purpose for the first two steps; step 4 commits
+  # a passing version without touching src/**, so the only question each
+  # orchestrate answers is "is there proof this build succeeded?".
+  - name: "Commit source and a failing build callback"
+    action: commit
+    commit:
+      message: "feat: add source that fails to build"
+      files:
+        src/app.go: |
+          package main
+          func main() {}
+        .github/workflows/build.yaml: |
+          name: build
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                # Declared to match the harness's generic pre-generation stub
+                # (harness.go): the generator forwards dry_run when the callee
+                # declares it. The body ignores it; the build fails regardless.
+                dry_run:
+                  required: false
+                  type: boolean
+          jobs:
+            app:
+              runs-on: ubuntu-latest
+              steps:
+                # Named so the failed run's log line is attributable to this
+                # step in the act stream.
+                - name: failing build callback
+                  # Runtime-assembled marker: the literal is never whole in
+                  # the script text, so act's script echo cannot satisfy an
+                  # expect_log assertion — only the step's real stdout can.
+                  run: |
+                    prefix="cascade-e2e-build-retry"
+                    echo "$prefix: failing callback executed"
+                    exit 1
+
+  - name: "First orchestrate: build fails, state still records the attempt"
+    action: orchestrate
+    expect_failure: true
+    # act stops at a failed reusable callback (GitHub does not), so this step
+    # runs the generated workflow from a temporary copy in which the build-app
+    # call is replaced by the callee's own body: finalize then runs, records
+    # the attempt, and fails the final gate, which is what the assertions
+    # below observe. The passing-build steps keep the real reusable callback.
+    orchestrate:
+      inline_callback: build-app
+    # The Update Manifest step commits state even on this failed run; opt in to
+    # the post-failure re-sync so the assertion below reads the PERSISTED
+    # manifest from Gitea, not the previous step's stale context.
+    sync_state_on_failure: true
+    expect:
+      expect_log: "cascade-e2e-build-retry: failing callback executed"
+      jobs:
+        build-app: failure
+      state:
+        prerelease:
+          # The aggregate attempt record advances even on failure: recording
+          # partial progress is intentional. This SHA is NOT build proof.
+          sha: commit1
+
+  - name: "Re-dispatch after the failed run's state commit: the build must RE-RUN"
+    action: orchestrate
+    expect_failure: true
+    # Same inline form as the first orchestrate, for the same act limitation:
+    # this step asserts the re-dispatch's job outcome after finalize ran.
+    orchestrate:
+      inline_callback: build-app
+    # Same re-sync: this step's assertion is about the re-dispatch's job
+    # outcome, but the sync keeps the context truthful for the steps below.
+    sync_state_on_failure: true
+    expect:
+      # Same runtime proof the callback ran; a failed conclusion alone cannot
+      # distinguish "ran and failed" from "never scheduled" (act runner
+      # limitation, see hotfix_actions.go). The persisted-state assertion
+      # above, in the previous step, is the actual #729 regression check.
+      expect_log: "cascade-e2e-build-retry: failing callback executed"
+      # Load-bearing: the attempted SHA recorded above must not anchor the
+      # build's base ladder. The pre-#729 aggregate fallback skipped the build
+      # here; the fixed ladder treats an aggregate-only row as unproven.
+      jobs:
+        build-app: failure
+
+  - name: "Commit a passing build callback (no src change)"
+    action: commit
+    commit:
+      message: "fix(build): make the build callback pass"
+      files:
+        .github/workflows/build.yaml: |
+          name: build
+          on:
+            workflow_call:
+              inputs:
+                environment:
+                  required: false
+                  type: string
+                sha:
+                  required: false
+                  type: string
+                # Same declaration parity with the pre-generation stub; the
+                # passing body ignores it too.
+                dry_run:
+                  required: false
+                  type: boolean
+          jobs:
+            app:
+              runs-on: ubuntu-latest
+              steps:
+                # Runtime-assembled marker, same reason as the failing
+                # callback: only real execution output carries the whole
+                # literal, never the echoed script text.
+                - name: passing build callback
+                  run: |
+                    prefix="cascade-e2e-build-retry"
+                    echo "$prefix: passing callback executed"
+                    echo "build ok"
+
+  - name: "Retry dispatch: the unproven build runs and records its success leaf"
+    action: orchestrate
+    expect:
+      # Runtime proof the corrected callback ran, and the state assertion below
+      # is the success marker (sha == successful_sha at the same resolved HEAD).
+      expect_log: "cascade-e2e-build-retry: passing callback executed"
+      jobs:
+        build-app: success
+      state:
+        prerelease:
+          builds:
+            app:
+              sha: commit2
+              # The success proof marker: written together with sha from the
+              # same resolved HEAD (rebuild-once policy). The next setup skips
+              # only because sha == successful_sha.
+              successful_sha: commit2
+
+  - name: "No-change re-dispatch: the proven leaf skips the build again"
+    action: orchestrate
+    expect:
+      # The #351 no-change skip, re-anchored on the per-build success leaf:
+      # sha == successful_sha at HEAD with no src change means nothing to do.
+      # The build job is skipped, and the leaf does not advance.
+      jobs:
+        build-app: skipped
+      state:
+        prerelease:
+          builds:
+            app:
+              sha: commit2
+              successful_sha: commit2
+
+  - name: "No-change re-dispatch: the proven leaf skips the build (#351)"
+    action: orchestrate
+    expect:
+      jobs:
+        build-app: skipped
+      state:
+        prerelease:
+          builds:
+            # The proven leaf does not advance on a no-change dispatch: if the
+            # aggregate attempt record leaked into the build anchor again, the
+            # leaf would move to the state commit's SHA and fail here.
+            app:
+              sha: commit2

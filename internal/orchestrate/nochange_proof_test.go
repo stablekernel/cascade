@@ -48,12 +48,15 @@ func (o *Orchestrator) unfixedBuildBaseSHA(envState *config.EnvState, buildName 
 // commit" scenario. We assert the OBSERVED values:
 //
 //	UNFIXED: base = HEAD~1 (chore:init) -> diff HEAD~1..HEAD touches src/app.go
-//	         -> detectChanges == true -> build RE-RUNS  (THE BUG)
-//	FIXED:   base = envState.SHA == HEAD -> diff HEAD..HEAD empty
-//	         -> detectChanges == false -> build SKIPS    (THE FIX)
+//	         -> detectChanges == true -> build RE-RUNS  (THE OLD BUG)
+//	FIXED (#351 era): base = envState.SHA == HEAD -> diff HEAD..HEAD empty
+//	         -> detectChanges == false -> build SKIPS
+//	FIXED (#729 era): an aggregate-only row is an ATTEMPT record, not build
+//	         success: base = "" -> build RE-RUNS on the unproven build; with a
+//	         per-build success leaf the build SKIPS (#351 preserved).
 func TestNoChangeReDispatch_ProvesUnfixedBugAndFix(t *testing.T) {
 	repoDir, headSHA := initRepo(t)
-	manifestPath := writeManifest(t, repoDir, headSHA) // state.sha == HEAD
+	manifestPath := writeManifest(t, repoDir, headSHA) // state.sha == HEAD, no leaf
 
 	orch, err := NewOrchestrator(manifestPath, "ci", "prerelease")
 	if err != nil {
@@ -93,19 +96,51 @@ func TestNoChangeReDispatch_ProvesUnfixedBugAndFix(t *testing.T) {
 	}
 
 	// --- FIXED algorithm (the real Setup path) ---
+	// The aggregate-only row is an orchestration attempt, not proof the build
+	// succeeded (#729): the base must be unknown, never the attempted SHA, and
+	// the unproven build must re-run.
 	res, err := orch.Setup(headSHA)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
 	fixedBase := res.BaseSHAs["build_app"]
-	t.Logf("FIXED   base=%s  RunBuilds[app]=%v", fixedBase, res.RunBuilds["app"])
+	t.Logf("FIXED   base=%q  RunBuilds[app]=%v", fixedBase, res.RunBuilds["app"])
 
-	if fixedBase != headSHA {
-		t.Errorf("FIXED base = %s, expected envState.SHA == HEAD (%s)", fixedBase, headSHA)
+	if fixedBase != "" {
+		t.Errorf("FIXED base = %q, want empty: the aggregate SHA must not anchor the build ladder (#729)", fixedBase)
 	}
-	if res.RunBuilds["app"] {
-		t.Errorf("FIXED RunBuilds[app] = true, expected FALSE: the fix should skip the build on a no-change dispatch")
+	if fixedBase == headSHA {
+		t.Errorf("FIXED base = the attempted SHA: the #729 bug is present")
+	}
+	if !res.RunBuilds["app"] {
+		t.Errorf("FIXED RunBuilds[app] = false, expected TRUE: an unproven build must be reselected, not skipped on an attempt record")
 	} else {
-		t.Logf("PROVEN: fixed code SKIPS the build on a genuine no-change dispatch (RunBuilds[app]=false)")
+		t.Logf("PROVEN: fixed code RE-RUNS the unproven build instead of trusting the attempt record (#729)")
+	}
+
+	// --- The genuine no-change skip survives on a proven per-build leaf ---
+	// Same fixture, but the state now carries the success leaf the generated
+	// writer and CLI Finalize record after a successful build. The build must
+	// SKIP again (#351), anchored on its own proven SHA rather than the
+	// aggregate row.
+	leafPath := writeManifestWithBuildLeaf(t, repoDir, headSHA)
+	leafOrch, err := NewOrchestrator(leafPath, "ci", "prerelease")
+	if err != nil {
+		t.Fatalf("NewOrchestrator (leaf): %v", err)
+	}
+	leafRes, err := leafOrch.Setup(headSHA)
+	if err != nil {
+		t.Fatalf("Setup (leaf): %v", err)
+	}
+	leafBase := leafRes.BaseSHAs["build_app"]
+	t.Logf("LEAF    base=%s  RunBuilds[app]=%v", leafBase, leafRes.RunBuilds["app"])
+
+	if leafBase != headSHA {
+		t.Errorf("LEAF base = %s, want the per-build success SHA %s", leafBase, headSHA)
+	}
+	if leafRes.RunBuilds["app"] {
+		t.Errorf("LEAF RunBuilds[app] = true, expected FALSE: a proven per-build success must still skip a no-change re-dispatch (#351)")
+	} else {
+		t.Logf("PROVEN: fixed code SKIPS the build on a genuine no-change dispatch anchored on the per-build leaf (#351)")
 	}
 }

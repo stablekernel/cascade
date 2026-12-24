@@ -180,6 +180,9 @@ func TestPrintPlanChain(t *testing.T) {
 	assert.Contains(t, out, "2222222")
 	assert.Contains(t, out, "no-op")
 	assert.Contains(t, out, "2 environment(s)")
+	// The chain plan prints no branch-protection note; that note is single
+	// --commit plan output only.
+	assert.NotContains(t, out, "branch protection")
 }
 
 // TestOutputJSON marshals a value and prints it as indented JSON.
@@ -239,4 +242,8 @@ func TestWritePlanChainGHAOutput(t *testing.T) {
 	assert.Contains(t, content, "commits_test=aaa,bbb")
 	assert.Contains(t, content, "no_op_uat=true")
 	assert.Contains(t, content, "base_test=111")
+	// The chain path never emits protection suggestions: they are single
+	// --commit plan output only, so a generated step guarding on
+	// protection_suggestions != '' skips on the chain path.
+	assert.NotContains(t, content, "protection_suggestions")
 }

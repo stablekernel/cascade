@@ -350,8 +350,10 @@ type PlanResult struct {
 	// false by default; the workflow is authoritative.
 	ConflictExpected bool `json:"conflict_expected"`
 
-	// ProtectionSuggestions are ready-to-run gh/gh api commands an operator can
-	// paste to establish env/* branch protection. cascade never applies these.
+	// ProtectionSuggestions are neutral operator notes for env/* branch
+	// protection: cascade does not recommend, require or apply protection
+	// policy, so the note states that ownership boundary. cascade never
+	// applies these.
 	ProtectionSuggestions []string `json:"protection_suggestions"`
 
 	DryRun bool `json:"dry_run"`
@@ -593,17 +595,13 @@ func (p *Planner) envBranch(env string) string {
 	return EnvBranchName(p.component, env)
 }
 
-// protectionSuggestions returns ready-to-run gh CLI commands an operator can
-// paste to protect the env branch. cascade only prints these; it never applies
-// branch protection itself.
+// protectionSuggestions returns neutral operator guidance for protecting the
+// env branch. cascade only prints these; it never applies branch protection
+// and never prescribes protection policy — the repository owner chooses and
+// applies the rules.
 func protectionSuggestions(branch string) []string {
 	return []string{
-		fmt.Sprintf("# Protect %s so hotfix resolution PRs merge through review:", branch),
-		fmt.Sprintf("gh api -X PUT repos/{owner}/{repo}/branches/%s/protection "+
-			"-f required_pull_request_reviews.required_approving_review_count=1 "+
-			"-F enforce_admins=true "+
-			"-F required_status_checks=null "+
-			"-F restrictions=null", branch),
+		fmt.Sprintf("# Branch protection for %s: choose and apply the rules yourself; cascade does not recommend, require or apply protection policy", branch),
 		fmt.Sprintf("gh label create %s --color B60205 --description \"Cascade hotfix resolution PR\" || true", hotfixPRLabel),
 		fmt.Sprintf("gh label create %s --color D93F0B --description \"Cascade hotfix resolution PR with cherry-pick conflicts\" || true", hotfixConflictPRLabel),
 	}

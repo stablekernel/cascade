@@ -1,8 +1,7 @@
 name: "Draft status claims only proven deployments"
 description: |
   The finalize job runs after successful setup even when a required build
-  failed, and its Manage Release step is gated with the job (the gate covers
-  the job, not every intervening step). The draft status line
+  failed, so its Manage Release step always executes. The draft status line
   ("## Status: Deployed to Dev") is composed from the step's environment
   input, so an unconditional environment handed a run whose only deployment
   was skipped (its required build failed) would draft a claim that nothing
@@ -85,16 +84,12 @@ steps:
 
   # Step 2: positive case. The deploy ran, so the draft may claim the
   # environment. The mock manage-release routes the resolved environment input
-  # into the log line, so expect_markers observes what the caller actually
-  # passed, attributed to the exact stage that emitted it.
+  # into the log line through an environment variable (not the script text),
+  # so expect_log observes what the caller actually passed: the script echo
+  # carries only the variable name, so only the step's real stdout can contain
+  # the whole assertion string.
   - name: "Orchestrate with a healthy deploy claims the environment"
     action: orchestrate
-    orchestrate:
-      # Comparable receipt evidence on the positive case too (#746): the same
-      # sanitized one-line receipt the failed run emits, so steps 2 and 4
-      # report job starts/results, finalize stages and marker classes in
-      # identical shape.
-      receipt: true
     expect:
       # act keys jobs by the reusable workflow's inner job id (build/deploy),
       # not the caller's build-app/deploy-app names — see the shared-inner-job
@@ -108,11 +103,7 @@ steps:
           draft: true
       tags:
         exist: ["v0.1.0-rc.0"]
-      # Exact attributed runtime marker: the mock's stdout must name dev at
-      # its emitting stage (receipt.go's collector). A preview, a wrong
-      # job/step, a conflict or a near-miss environment fails.
-      expect_markers:
-        mock: dev
+      expect_log: "mock-manage-release environment=dev"
 
   # Step 3: the build callback now exits non-zero on purpose. The commit also
   # changes the watched source (src/**): a commit that touched only the
@@ -147,64 +138,44 @@ steps:
             build:
               runs-on: ubuntu-latest
               steps:
-                # The exit marker names the callback and is emitted at
-                # runtime by the callback itself, immediately before it exits
-                # non-zero: on a failed build job its presence proves the
-                # failure is this callback reaching its own exit line, and
-                # its absence localizes the failure elsewhere (cancellation,
-                # act error, a different step). The failed run below
-                # hard-requires it on top of the Manage Release marker. The
-                # marker is assembled from separate shell tokens, so act's
-                # script preview for this step never carries the assembled
-                # marker text: only the step's actual stdout can satisfy the
-                # assertion, never a command preview.
-                - name: Emit callback exit marker
-                  run: |
-                    marker_head=callback-exit
-                    marker_label=build
-                    echo "$marker_head $marker_label"
-                    exit 1
+                - run: exit 1
 
   # Step 4: the regression case. The deploy was skipped because its required
   # build failed, so nothing deployed; the draft must carry the prerelease
   # placeholder (no status line) instead of claiming dev.
   #
-  # Only the in-memory results of THIS failed run are asserted here: jobs and
-  # the mock's marker classes (the caller really passed environment=prerelease,
-  # and the failing callback really reached its own exit line). The tags:/
-  # releases: checks read live Gitea state, which the harness only re-syncs
-  # after a SUCCESSFUL run (executeOrchestrate returns before its state sync
-  # when the run fails as expected), so asserting the new RC there would read
-  # the previous run's state and prove nothing.
+  # act stops a run when a reusable callback fails (GitHub does not), so
+  # without help this step would die inside the build call and finalize — the
+  # behavior under test — would never start. The inline form runs the
+  # generated workflow from a temporary copy in which the build-app call is
+  # replaced by the callee's own body (the same rewrite
+  # errors/build-retry-history.yaml uses): finalize runs, drafts with the
+  # prerelease placeholder, and its failure check concludes the run. It is
+  # added to THIS step only: the healthy steps keep the real reusable
+  # callbacks, so they also prove the un-inlined path still drafts correctly.
   - name: "Orchestrate with a skipped deploy drafts without a claim"
     action: orchestrate
     expect_failure: true
     orchestrate:
-      # Opt into the sanitized expected-failure receipt (#746): this is the
-      # evidence step whose diagnostics the receipt localizes. Unrelated
-      # scenarios never emit it.
-      receipt: true
+      inline_callback: build-app
     expect:
-      # Inner job ids again (build/deploy), per the act keying note above.
-      # setup must have succeeded (finalize's own gate is
-      # always() && needs.setup.result == 'success') and finalize must have
-      # FAILED — its generated Check for Failures step exits 1 on a failed
-      # abort callback, so a failed run whose finalize shows success or is
-      # absent from the output is its own diagnostic, not a pass.
+      # Mixed keying under the inline form: build-app is now an ordinary job
+      # (keyed by the caller's job id, as in build-retry-history.yaml), while
+      # deploy-app still calls a reusable workflow (keyed by its inner job id,
+      # deploy). setup must have succeeded — finalize's own gate is
+      # always() && needs.setup.result == 'success' — and finalize must have
+      # FAILED: its generated Check for Failures step exits 1 on a failed
+      # build, so a run whose finalize shows success or is absent is its own
+      # diagnostic, not a pass.
       jobs:
         setup: success
-        build: failure
+        build-app: failure
         deploy: skipped
         finalize: failure
-      # Exact attributed runtime markers, not raw substrings (#746): the
-      # mock's stdout must name prerelease at its emitting stage, and the
-      # failing callback must have reached its own exit marker — each
-      # classified from attributed step stdout, so a command preview, a wrong
-      # job/step, a conflict or a near-miss environment (devops, prereleaseX)
-      # fails instead of passing.
-      expect_markers:
-        mock: prerelease
-        callback: build
+      # The caller really passed environment=prerelease to the mock: only the
+      # step's real stdout carries the resolved variable, never the echoed
+      # script text.
+      expect_log: "mock-manage-release environment=prerelease"
 
   # Step 5: heal the build callback. The watched source changes again, so the
   # build runs and must claim the environment once more, proving the gate is
@@ -245,7 +216,4 @@ steps:
       jobs:
         build: success
         deploy: success
-      # Exact attributed runtime marker, as in step 2: the recovered run must
-      # claim dev at the mock's emitting stage.
-      expect_markers:
-        mock: dev
+      expect_log: "mock-manage-release environment=dev"

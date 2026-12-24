@@ -72,9 +72,16 @@ func (g *DriftCheckGenerator) getCLIRef() string {
 // getManifestFilePath returns the repo-relative manifest path for use in the
 // generated workflow, matching the sibling generators' resolution. An absolute
 // manifest_file would otherwise bake the generating machine's path into the
-// emitted workflow, where it cannot resolve in a checked-out repo.
+// emitted workflow, where it cannot resolve in a checked-out repo. The
+// checks-only render (#732) re-roots the embedded path at the manifest root.
 func (g *DriftCheckGenerator) getManifestFilePath() string {
-	return relativeManifestPath(g.config, g.baseDir)
+	return g.manifestPathForEmbed(g.config, g.baseDir)
+}
+
+// getManifestFileArg is the shell-argument form of getManifestFilePath for
+// run: script embeds; YAML items and comments keep the plain spelling.
+func (g *DriftCheckGenerator) getManifestFileArg() string {
+	return g.manifestFileArg(g.config, g.baseDir)
 }
 
 // Generate creates the pull_request drift-check workflow content.
@@ -144,6 +151,7 @@ func (g *DriftCheckGenerator) writeCheckJob(sb *strings.Builder) {
 		installMode: g.installMode,
 		ref:         g.getCLIRef(),
 		version:     g.config.GetCLIVersion(),
+		source:      g.config.GetCLISource(),
 		token:       "${{ github.token }}",
 	})
 	sb.WriteString("\n")
@@ -159,9 +167,9 @@ func (g *DriftCheckGenerator) writeCheckJob(sb *strings.Builder) {
 	// silently re-plans every file assuming action mode and reports spurious
 	// drift on every Setup CLI step.
 	if g.installMode == cliInstallModeBinary {
-		fmt.Fprintf(sb, "          cascade verify --config %s --cli-install=binary > drift-report.txt 2>&1\n", g.getManifestFilePath())
+		fmt.Fprintf(sb, "          cascade verify --config %s --cli-install=binary > drift-report.txt 2>&1\n", g.getManifestFileArg())
 	} else {
-		fmt.Fprintf(sb, "          cascade verify --config %s > drift-report.txt 2>&1\n", g.getManifestFilePath())
+		fmt.Fprintf(sb, "          cascade verify --config %s > drift-report.txt 2>&1\n", g.getManifestFileArg())
 	}
 	sb.WriteString("          echo $? > drift-exit.txt\n")
 	sb.WriteString("          set -e\n")
@@ -186,7 +194,18 @@ func (g *DriftCheckGenerator) writeCheckJob(sb *strings.Builder) {
 	sb.WriteString("          CODE=$(cat drift-exit.txt)\n")
 	sb.WriteString("          if [ \"$CODE\" != \"0\" ]; then\n")
 	sb.WriteString("            echo \"Workflows are out of sync with the manifest.\"\n")
-	fmt.Fprintf(sb, "            echo \"Run: cascade generate-workflow --config %s --force\"\n", g.getManifestFilePath())
+	// The repair hint must name the install mode this workflow runs under, or a
+	// binary-mode operator following it regenerates with the action installer
+	// and produces a different file set. Scoped to checks-only installs: every
+	// other manifest keeps the original single hint so its committed workflows
+	// stay byte-identical across an upgrade (a non-checks-only binary-mode
+	// drift check would otherwise report spurious drift on its own repair
+	// line). The mode ambiguity in that default hint predates checks-only.
+	if g.config.ChecksOnly && g.installMode == cliInstallModeBinary {
+		fmt.Fprintf(sb, "            echo \"Run: cascade generate-workflow --config %s --cli-install=binary --force\"\n", g.getManifestFileArg())
+	} else {
+		fmt.Fprintf(sb, "            echo \"Run: cascade generate-workflow --config %s --force\"\n", g.getManifestFileArg())
+	}
 	sb.WriteString("            echo \"Then commit the regenerated workflows.\"\n")
 	sb.WriteString("          fi\n")
 	sb.WriteString("          exit \"$CODE\"\n")
