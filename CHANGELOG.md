@@ -145,6 +145,39 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Fixed
 
+- **state:** A failed build no longer leaves its attempted SHA behind as a
+  successful baseline (#729). The no-environment finalizer advances
+  `state.prerelease.sha` on every run — including a run whose build failed —
+  and setup's base-SHA ladder treated that aggregate SHA as build proof, so
+  the retry of a first failed run skipped the build it never produced. Setup
+  now anchors a build only on its own recorded success leaf carrying a
+  `successful_sha` marker equal to its `sha` — no deploy or aggregate SHA is
+  ever build proof, because a `run_policy: force` deploy ignores its build
+  failure (and `always` runs only on effective success or a skipped build, so
+  neither proves the build succeeded) and past dependency gates cannot
+  retroactively prove historical results. A leaf without proof (a legacy environments writer
+  recorded a build leaf's sha without a marker — only when that build
+  captured an id — and the legacy no-environment writer recorded only the
+  aggregate; a build that never succeeded has no leaf at all) means
+  "baseline unknown": the build is reselected once under the rebuild-once
+  policy and a log line says so. The marker attests that the revision built;
+  it is not proof of where `artifact_id` came from, so quiesce pre-upgrade
+  writers before trusting ids. The generated
+  Update Manifest step and orchestrate setup ship together: the writer now
+  records a per-build success leaf for every build (not only builds with an
+  `artifact_id` output), judged on the ladder's effective result so a
+  retry-shim rescue records success with the winning attempt's artifact id —
+  and a winning attempt that captured no id (or a build that declares no
+  output) deletes any stale id rather than pairing it with the new SHA —
+  while a failure, cancellation, skipped or missing result leaves the
+  previous successful leaf untouched. The env-var key families in the
+  finalize step are disjoint (`DEPLOY_RESULT_`, `BUILD_RESULT_`,
+  `BUILD_ARTIFACT_`), so a deploy named like a build can no longer emit a
+  duplicate key actionlint rejects. The #351 no-change skip survives,
+  anchored on the proven leaf; aggregate-only legacy rows rebuild once per
+  unproven build and then re-anchor, so the setup CLI and generated workflows
+  must be upgraded together, and an old writer kept running against a new
+  manifest keeps re-running its unproven builds until quiesced. (#729)
 - **promote:** `release_build.disabled: true` now actually turns off release
   management during promotion. The generated promote workflow for a disabled
   component emitted the full release flow — changelog, release object
@@ -194,7 +227,6 @@ A `Migration` section is added to any release that bumps `schema_version`.
   older version stays accepted and an incompatible one fails closed at
   preflight) or re-enable release management. `checks_only` already required
   the same explicit pin.
-
 - **generate:** with `--own-repo`, a manifest that also enables `reconcile`
   no longer emits an active downstream adopter. The downstream companion
   (`cascade-reconcile-companion.yaml`) kept its name and its listener on the
@@ -233,7 +265,9 @@ A `Migration` section is added to any release that bumps `schema_version`.
   rollback after stacked hotfixes redeployed the wrong image. Finalize now
   needs every build job and passes each one's result, and the `artifact_id`
   of each build whose callback declares that output, through a new `cascade hotfix finalize --build-artifact name=artifact_id`
-  flag. An empty `artifact_id` keeps the recorded one, as orchestrate does.
+  flag. A successful build whose callback declares no `artifact_id` output
+  clears the previous id rather than pairing the pre-hotfix digest with the
+  new SHA, matching the generated writer's success-only invariant.
   The rollback lane's `image_tag`, read from the environment's version,
   is unchanged; what it should be is #664.
 

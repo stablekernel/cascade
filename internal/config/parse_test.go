@@ -615,6 +615,26 @@ func TestValidate_NewFields(t *testing.T) {
 			wantErrs: []string{"builds[0].retries must be between 0 and 3"},
 		},
 		{
+			name: "negative retries rejected at the parser, not the expression helper",
+			cfg: TrunkConfig{
+				Environments: EnvNames("dev"),
+				Builds: []BuildConfig{
+					{Name: "a", Workflow: "w.yaml", Retries: -1},
+				},
+			},
+			wantErrs: []string{"builds[0].retries must be between 0 and 3"},
+		},
+		{
+			name: "retries 4 rejected at the parser, not the expression helper",
+			cfg: TrunkConfig{
+				Environments: EnvNames("dev"),
+				Builds: []BuildConfig{
+					{Name: "a", Workflow: "w.yaml", Retries: 4},
+				},
+			},
+			wantErrs: []string{"builds[0].retries must be between 0 and 3"},
+		},
+		{
 			name: "invalid depends_on reference",
 			cfg: TrunkConfig{
 				Environments: EnvNames("dev"),

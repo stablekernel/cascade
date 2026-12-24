@@ -11,8 +11,11 @@ import (
 // writeComponentStateManifest writes a two-component manifest whose recorded
 // state lives under state.components.api.dev with a fully populated leaf:
 // env-level sha/version, a divergence record (ref/base_sha/patches), a
-// deploy-history ring, and per-deploy rows for two apps. It returns the
-// manifest path.
+// deploy-history ring, and per-deploy rows for two apps. The appbuild leaf
+// carries its successful_sha marker (sha == successful_sha): the proven
+// success shape the new writers record (#729). The artifact_id is
+// deliberately a stale digest so the finalize tests can observe it being
+// cleared on a successful run with no fresh id. It returns the manifest path.
 func writeComponentStateManifest(t *testing.T, repoDir, recordedSHA string) string {
 	t.Helper()
 	manifest := `ci:
@@ -57,6 +60,8 @@ func writeComponentStateManifest(t *testing.T, repoDir, recordedSHA string) stri
           builds:
             appbuild:
               sha: ` + recordedSHA + `
+              successful_sha: ` + recordedSHA + `
+              artifact_id: sha256:seeded-stale-id
       web:
         dev:
           sha: websha
@@ -175,4 +180,30 @@ func TestFinalize_Component_PreservesRecordedLeaf(t *testing.T) {
 	sib := componentEnvRow(t, m, "web", "dev")
 	require.Equal(t, "websha", sib["sha"])
 	require.Equal(t, "web-0.1.0", sib["version"])
+
+	// The build row carries the success proof and the stale seeded artifact id
+	// is gone: the CLI finalize success-only invariant must survive the
+	// component-scoped state write.
+	builds, ok := leaf["builds"].(map[string]any)
+	require.True(t, ok, "builds present in rewritten leaf")
+	appBuild, ok := builds["appbuild"].(map[string]any)
+	require.True(t, ok, "builds.appbuild present")
+	require.Equal(t, headSHA, appBuild["sha"], "build row sha must advance to the merged revision")
+	require.Equal(t, headSHA, appBuild["successful_sha"],
+		"successful_sha must advance with sha; the persisted pair is what the next dispatch skips on (#729)")
+	require.NotContains(t, appBuild, "artifact_id",
+		"a successful finalize with no fresh artifact id must clear the stale seeded id, not pair it with the new sha")
+
+	// Reload the persisted manifest through a fresh component orchestrator and
+	// prove the reloaded marker anchors the no-change skip from disk. A
+	// finalize that dropped the SuccessfulSHA write or the artifact-id
+	// clearing fails here, not just in memory.
+	reloaded, err := NewOrchestrator(manifestPath, "ci", "dev", WithComponent("api"))
+	require.NoError(t, err)
+	res, err := reloaded.Setup(headSHA)
+	require.NoError(t, err)
+	require.False(t, res.RunBuilds["appbuild"],
+		"a reloaded proven component leaf (sha == successful_sha) must skip the build")
+	require.Equal(t, headSHA, res.BaseSHAs["build_appbuild"],
+		"the reloaded component build baseline must be the persisted success marker, not the HEAD~1 fallback")
 }

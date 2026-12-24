@@ -92,16 +92,52 @@ func writeManifest(t *testing.T, repoDir, stateSHA string) string {
 	return manifestPath
 }
 
+// writeManifestWithBuildLeaf is writeManifest plus a per-build success leaf at
+// the same SHA: the shape the generated Update Manifest step, the CLI Finalize
+// and the hotfix finalizer write after a successful build — sha AND
+// successful_sha bound to the same revision. That marker pair is the only
+// state shape that proves a build succeeded (#729, rebuild-once decision); a
+// leaf with a bare sha (legacy writer, or an overwrite past the proven
+// revision) is an unproven build and is reselected. The artifact_id is
+// deliberately a stale digest: it lets the finalize tests observe that a
+// successful run with no fresh id clears it instead of pairing it with the
+// new SHA.
+func writeManifestWithBuildLeaf(t *testing.T, repoDir, stateSHA string) string {
+	t.Helper()
+	manifestPath := filepath.Join(repoDir, ".github", "manifest.yaml")
+	manifest := `ci:
+  config:
+    trunk_branch: main
+    environments: []
+    builds:
+      - name: app
+        workflow: build.yaml
+        triggers: ["src/**"]
+    deploys: []
+  state:
+    prerelease:
+      sha: ` + stateSHA + `
+      version: v0.1.0-rc.0
+      builds:
+        app:
+          sha: ` + stateSHA + `
+          successful_sha: ` + stateSHA + `
+          artifact_id: sha256:seeded-stale-id
+`
+	writeFile(t, repoDir, ".github/manifest.yaml", manifest)
+	return manifestPath
+}
+
 // TestSetup_NoChangeReDispatch_SkipsBuild verifies that when HEAD is unchanged
-// since the last orchestrate (envState.SHA == HEAD), a build with no dependent
-// deploy is SKIPPED rather than re-run. This is the no-change-skip bug: the old
-// base ladder fell back to HEAD~1, which still contains the last src commit, so
-// the build re-ran on every dispatch.
+// since the last successful build (envState.Builds[app].SHA == HEAD), a build
+// with no dependent deploy is SKIPPED rather than re-run. This is the genuine
+// no-change skip from #351, anchored on a proven per-build success leaf
+// (#729): an aggregate-only state row proves nothing about the build.
 func TestSetup_NoChangeReDispatch_SkipsBuild(t *testing.T) {
 	repoDir, headSHA := initRepo(t)
 
-	// State records the build was already produced at HEAD (env-level SHA).
-	manifestPath := writeManifest(t, repoDir, headSHA)
+	// State records a successful build of app at HEAD (per-build leaf).
+	manifestPath := writeManifestWithBuildLeaf(t, repoDir, headSHA)
 
 	orch, err := NewOrchestrator(manifestPath, "ci", "prerelease")
 	if err != nil {
@@ -119,12 +155,13 @@ func TestSetup_NoChangeReDispatch_SkipsBuild(t *testing.T) {
 }
 
 // TestSetup_NewCommit_RunsBuild is the positive counterpart: once HEAD advances
-// past the recorded state SHA with a src change, the build must run again.
+// past the recorded per-build success SHA with a src change, the build must run
+// again.
 func TestSetup_NewCommit_RunsBuild(t *testing.T) {
 	repoDir, oldHead := initRepo(t)
 
-	// State still points at the previous HEAD.
-	manifestPath := writeManifest(t, repoDir, oldHead)
+	// State still points at the previous successful build.
+	manifestPath := writeManifestWithBuildLeaf(t, repoDir, oldHead)
 
 	// Advance HEAD with a new src commit.
 	writeFile(t, repoDir, "src/feature.go", "package main\n\nfunc Feature() {}\n")
@@ -190,12 +227,47 @@ func TestSetup_DryrunTagPresent_DoesNotBreakVersionCalc(t *testing.T) {
 	}
 }
 
-// TestFinalize_RecordsPerBuildSHA verifies that a successful build's SHA is
-// recorded into envState.Builds so the build base ladder can consult it on the
-// next dispatch.
+// TestSetup_AggregateOnlyState_RunsBuild is the #729 repro at the Setup
+// boundary: prerelease.sha records an orchestration attempt (the generated
+// no-environment writer sets it after a failed build), no per-build leaf
+// exists, and the only change since that attempt is the state commit itself.
+// The aggregate SHA is not proof the build succeeded, so the build base must be
+// unknown and the build must RE-RUN instead of skipping on the failed attempt.
+func TestSetup_AggregateOnlyState_RunsBuild(t *testing.T) {
+	repoDir, headSHA := initRepo(t)
+
+	// Aggregate-only state at HEAD: exactly what the pre-fix writer left after
+	// a failed build's finalize.
+	manifestPath := writeManifest(t, repoDir, headSHA)
+
+	orch, err := NewOrchestrator(manifestPath, "ci", "prerelease")
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+
+	res, err := orch.Setup(headSHA)
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	if !res.RunBuilds["app"] {
+		t.Errorf("RunBuilds[app] = false, want true: an aggregate-only state row is an attempt record, not build success; the build must be reselected (#729)")
+	}
+	if base := res.BaseSHAs["build_app"]; base != "" {
+		t.Errorf("BaseSHAs[build_app] = %q, want empty: the attempted SHA must not become the build baseline", base)
+	}
+}
+
+// TestFinalize_RecordsPerBuildSHA verifies that a successful build's SHA and
+// successful_sha marker are recorded together into envState.Builds, that the
+// stale seeded artifact_id is cleared, and that a FRESH orchestrator reloading
+// the persisted manifest skips the build off the reloaded marker pair.
 func TestFinalize_RecordsPerBuildSHA(t *testing.T) {
 	repoDir, headSHA := initRepo(t)
-	manifestPath := writeManifest(t, repoDir, "")
+	// Seed a proven-shaped leaf at an older revision carrying a stale artifact
+	// id, so the finalize below exercises both success-only invariants: the
+	// marker pair advancing to HEAD, and the stale id being cleared.
+	manifestPath := writeManifestWithBuildLeaf(t, repoDir, "oldbuildsha")
 
 	// Finalize commits and pushes the updated manifest. Wire up a bare remote
 	// and an upstream so the push has a destination in this hermetic fixture.
@@ -209,10 +281,9 @@ func TestFinalize_RecordsPerBuildSHA(t *testing.T) {
 		t.Fatalf("NewOrchestrator: %v", err)
 	}
 
-	// Run Finalize in dry-run-free mode but avoid the commit/push by checking
-	// state in-memory before the write side effects matter. Finalize writes the
-	// config file and attempts a commit; in a fresh repo with the manifest
-	// staged this still records state in memory, which is what we assert.
+	// Run Finalize in dry-run-free mode. It writes the config file and commits
+	// and pushes to the bare remote wired above; the assertions below then read
+	// both the in-memory state and the persisted manifest back from disk.
 	err = orch.Finalize(headSHA, "v0.1.0-rc.0",
 		map[string]string{},
 		map[string]string{"app": "success"},
@@ -234,8 +305,37 @@ func TestFinalize_RecordsPerBuildSHA(t *testing.T) {
 	if bs.SHA != headSHA {
 		t.Errorf("envState.Builds[app].SHA = %q, want %q", bs.SHA, headSHA)
 	}
+	if bs.SuccessfulSHA != headSHA {
+		t.Errorf("envState.Builds[app].SuccessfulSHA = %q, want %q: sha and successful_sha must advance together on success", bs.SuccessfulSHA, headSHA)
+	}
 	if bs.BuiltAt == "" {
 		t.Errorf("envState.Builds[app].BuiltAt is empty; expected a timestamp")
+	}
+	if bs.ArtifactID != "" {
+		t.Errorf("envState.Builds[app].ArtifactID = %q, want empty: a successful finalize with no fresh id clears the stale seeded id", bs.ArtifactID)
+	}
+
+	// Reload the persisted manifest the way the next dispatch would and prove
+	// the marker survived the write: a fresh orchestrator must skip the build
+	// off the reloaded sha == successful_sha pair, anchored at HEAD. A finalize
+	// that dropped the SuccessfulSHA write or skipped the artifact-id clearing
+	// fails here, not just in memory.
+	reloaded, err := NewOrchestrator(manifestPath, "ci", "prerelease")
+	if err != nil {
+		t.Fatalf("NewOrchestrator (reload): %v", err)
+	}
+	res, err := reloaded.Setup(headSHA)
+	if err != nil {
+		t.Fatalf("Setup (reload): %v", err)
+	}
+	if res.RunBuilds["app"] {
+		t.Errorf("RunBuilds[app] = true after reload, want false: the persisted sha == successful_sha pair must anchor the no-change skip")
+	}
+	if base := res.BaseSHAs["build_app"]; base != headSHA {
+		t.Errorf("BaseSHAs[build_app] = %q after reload, want %q: the baseline must come from the persisted success marker", base, headSHA)
+	}
+	if id := reloaded.cicdFile.State["prerelease"].Builds["app"].ArtifactID; id != "" {
+		t.Errorf("reloaded artifact_id = %q, want empty", id)
 	}
 	_ = config.BuildState{} // keep config import meaningful if assertions change
 }

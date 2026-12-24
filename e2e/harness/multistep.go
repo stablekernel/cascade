@@ -138,6 +138,18 @@ type Step struct {
 	// the error. Mirrors PromoteStep.ExpectFailure so orchestrate and promote
 	// share one operator-facing knob.
 	ExpectFailure bool `yaml:"expect_failure,omitempty"`
+	// SyncStateOnFailure re-reads state from Gitea after an ExpectFailure
+	// ORCHESTRATE step, so the step's expect.state assertions describe what the
+	// Update Manifest step actually wrote on the failed run. The orchestrate
+	// finalize step runs unconditionally — the no-environment aggregate is an
+	// attempt record by design (#729) — so the state commit lands even when a
+	// build failed; without this the expected-failure path returns before the
+	// success-path sync and the assertions would read the previous step's
+	// stale context. Opt-in and only consulted alongside ExpectFailure, so
+	// every existing expect_failure scenario parses and runs unchanged. The
+	// promote action's equivalent lives on PromoteStep (its own
+	// sync_state_on_failure), mirroring that knob's semantics.
+	SyncStateOnFailure bool `yaml:"sync_state_on_failure,omitempty"`
 }
 
 // HotfixPlanStep defines a hotfix_plan action: a workflow_dispatch of the hotfix
@@ -256,6 +268,21 @@ type OrchestrateStep struct {
 	// A bare source grep for the absent "push:" string cannot distinguish a
 	// suppressed trigger from a malformed on: block that would still fire.
 	ExpectNoRun bool `yaml:"expect_no_run,omitempty"`
+	// InlineCallback names one job in the generated orchestrate workflow whose
+	// reusable `uses:` call is replaced, in a temporary copy of the workflow
+	// staged outside the tracked tree, by the callee's own runs-on and steps.
+	// act stops at a failed reusable callback (the finalize job never starts),
+	// GitHub does not, so this lets a failing-build scenario reach finalize and
+	// assert the state write and the final failure gate. The copy runs in the
+	// same repository, at the same commit, under the same event and SHA as the
+	// ordinary run; every other job is untouched. The step fails with a clear
+	// error, never a silent fallback, when the job is missing or is not a local
+	// ./.github/workflows/ callback; when the callee carries a top-level key
+	// other than name, on and jobs, has more than one job, or declares outputs;
+	// or when the callee's runs-on or steps read the inputs or secrets context
+	// in any case or form. Ordinary text that merely contains the words is not
+	// a context use and is not refused.
+	InlineCallback string `yaml:"inline_callback,omitempty"`
 }
 
 // RunWorkflowStep defines a "run_workflow" action: a generic act run of a chosen
@@ -573,10 +600,13 @@ type DeployExpect struct {
 }
 
 // BuildExpect defines expected per-build state. SHA resolves commit
-// references the way DeployExpect's does; ArtifactID is matched exactly.
+// references the way DeployExpect's does; SuccessfulSHA resolves the same
+// way (so a scenario can write the alias — commit2 — for the marker), and
+// ArtifactID is matched exactly (the id is data, never a reference).
 type BuildExpect struct {
-	SHA        string `yaml:"sha,omitempty"`
-	ArtifactID string `yaml:"artifact_id,omitempty"`
+	SHA           string `yaml:"sha,omitempty"`
+	SuccessfulSHA string `yaml:"successful_sha,omitempty"`
+	ArtifactID    string `yaml:"artifact_id,omitempty"`
 }
 
 // ReleaseExpectStep defines expected release state

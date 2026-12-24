@@ -325,10 +325,20 @@ func (o *Orchestrator) Finalize(headSHA, version string, deployResults, buildRes
 			if envState.Builds[name] == nil {
 				envState.Builds[name] = &config.BuildState{}
 			}
+			// Success-only invariant (#729): SHA and SuccessfulSHA are written
+			// together from the same resolved HEAD, so the leaf carries its own
+			// proof that this exact revision built successfully. The CLI finalize
+			// path has no fresh artifact-id source, so a stale id from a previous
+			// run would pair the old artifact's identity with this run's SHA;
+			// clearing it keeps state truthful (the next generated writer re-records
+			// the id from a real build output). Any other result preserves the
+			// previous tuple untouched.
 			envState.Builds[name].SHA = headSHA
+			envState.Builds[name].SuccessfulSHA = headSHA
 			envState.Builds[name].BuiltAt = timestamp
 			envState.Builds[name].BuiltBy = actor
-			log.Info("Updated %s.builds.%s state", o.environment, name)
+			envState.Builds[name].ArtifactID = ""
+			log.Info("Updated %s.builds.%s state (success recorded at %s)", o.environment, name, truncateSHA(headSHA))
 		} else {
 			log.Debug("Skipping %s build state update (result=%s)", name, result)
 		}
@@ -361,41 +371,63 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 	// Set base SHAs from per-deployable state. The build base-SHA ladder is, in
 	// priority order:
 	//
-	//  1. The build's own recorded state SHA (envState.Builds[name].SHA). This is
-	//     the precise "last time this build ran" anchor, recorded by Finalize.
-	//  2. The dependent deploy's state SHA. Preserves the original behavior for
-	//     builds whose artifact is carried forward by a deploy that depends on it.
-	//  3. The env-level last-orchestrated SHA (envState.SHA). This is the fallback
-	//     that fixes no-environment / no-dependent-deploy builds: after the first
-	//     orchestrate at HEAD, envState.SHA == HEAD, so a no-change re-dispatch
-	//     diffs HEAD..HEAD (empty) and the build is skipped instead of re-running.
-	//  4. defaultBase (HEAD~1, or the initial commit) as the first-run fallback.
+	//  1. The build's own recorded state leaf (envState.Builds[name]), but ONLY
+	//     when its SHA equals its own successful_sha marker. The marker is the
+	//     build's proof-of-success (#729, rebuild-once decision): it is written
+	//     by the finalize writer (CLI, generated Update Manifest step, hotfix
+	//     finalizer) on the ladder's EFFECTIVE success, bound to the same
+	//     resolved HEAD as sha. The marker attests the revision, not id
+	//     provenance. A leaf whose marker is missing or mismatched is an
+	//     UNPROVEN build: a legacy environments-branch writer recorded a
+	//     build leaf's sha without any marker — and only when that build
+	//     captured a nonempty artifact_id — while the legacy no-environment
+	//     writer recorded only the aggregate, and a legacy overwrite that
+	//     advanced sha past the proven revision (a DIFFERENT-SHA overwrite)
+	//     leaves the old marker mismatched. Either way the build is reselected
+	//     once; the upgraded writer then re-anchors it with real evidence.
+	//     (A same-SHA overwrite that only replaces artifact_id leaves the
+	//     marker matching, so it still skips — the marker attests the revision,
+	//     not id provenance; quiesce legacy writers before trusting ids.)
+	//  2. Nothing else. A dependent deploy's recorded SHA is NOT a build anchor:
+	//     a run_policy force deploy emits always(), so it can run — and record
+	//     its SHA — while its build failed or was skipped (an always deploy runs
+	//     only on effective success or a skipped build, so neither case proves
+	//     the build succeeded). And today's dependency policy cannot
+	//     retroactively prove yesterday's effective result, so applying it to
+	//     history is unsound. The env-level last-orchestrated SHA
+	//     (envState.SHA) is likewise NOT a build anchor: it advances on every
+	//     finalize, including a finalize after a FAILED build, so it records an
+	//     orchestration attempt, not build success.
+	//  3. defaultBase (HEAD~1, or the initial commit) — but ONLY for virgin
+	//     history: no env state has ever been recorded (#731). With state on
+	//     record, an empty base means "unknown", which detectChanges treats
+	//     as run.
+	//
+	// An aggregate-only legacy row (no per-build leaf at all) is therefore an
+	// unproven build too: it re-runs once, the new per-build leaf re-anchors it,
+	//   and the #351 no-change skip works again from the next dispatch on.
+	//   Diagnose that reselection in the log so an operator can tell
+	//   "skipped: no changes" from "re-run: no proof".
 	for _, build := range o.cicdFile.Config.Builds {
 		key := "build_" + build.Name
-		if envState != nil {
-			// 1. The build's own recorded state SHA.
-			if bs := envState.Builds[build.Name]; bs != nil && bs.SHA != "" {
-				baseSHAs[key] = bs.SHA
-			}
-			// 2. The dependent deploy's state SHA.
-			if baseSHAs[key] == "" && envState.Deploys != nil {
-				for _, deploy := range o.cicdFile.Config.Deploys {
-					if contains(deploy.DependsOn, build.Name) {
-						if ds := envState.Deploys[deploy.Name]; ds != nil && ds.SHA != "" {
-							baseSHAs[key] = ds.SHA
-							break
-						}
-					}
-				}
-			}
-			// 3. The env-level last-orchestrated SHA.
-			if baseSHAs[key] == "" && envState.SHA != "" {
-				baseSHAs[key] = envState.SHA
-			}
-		}
-		// 4. First-run fallback.
-		if baseSHAs[key] == "" {
+		if isVirginEnvState(envState) {
+			// Virgin history (#731): no state has ever been recorded, so the
+			// historical first-run fallback applies unchanged.
 			baseSHAs[key] = defaultBase
+			continue
+		}
+		// 1. The build's own recorded leaf, trusted only with its own proof.
+		if bs := envState.Builds[build.Name]; bs != nil && bs.SHA != "" && bs.SuccessfulSHA == bs.SHA {
+			baseSHAs[key] = bs.SHA
+		} else {
+			// 2. State on record but no build proof: the baseline is unknown.
+			// Record an explicit empty base (never defaultBase: HEAD~1 could be
+			// the failed attempt itself; never envState.SHA or a deploy SHA: an
+			// attempt record, #729). An empty base makes detectChanges re-run the
+			// unproven build, and the key stays present so the ladder covers every
+			// configured build and the JSON/GHA output names the unknown explicitly.
+			baseSHAs[key] = ""
+			log.Info("Build %s: no provably successful build in state (sha/successful_sha missing or mismatched); baseline unknown - will run (rebuild-once policy)", build.Name)
 		}
 	}
 
@@ -412,6 +444,20 @@ func (o *Orchestrator) calculateBaseSHAs(envState *config.EnvState) map[string]s
 	}
 
 	return baseSHAs
+}
+
+// isVirginEnvState reports whether an environment row carries NO recorded
+// history at all. config.Parse synthesizes an empty EnvState for every
+// configured environment (internal/config/parse.go), so a nil check alone
+// cannot distinguish "nothing has ever run here" (#731 virgin history, where
+// the historical HEAD~1 first-run fallback applies) from "state recorded but
+// this build unproven" (the aggregate-only legacy row, which must re-run
+// rather than fall back to HEAD~1 — that could BE the failed attempt). Only a
+// wholly empty row is virgin history.
+func isVirginEnvState(es *config.EnvState) bool {
+	return es == nil || (es.SHA == "" && es.Version == "" &&
+		len(es.Builds) == 0 && len(es.Deploys) == 0 && len(es.External) == 0 &&
+		es.Ref == "" && len(es.Patches) == 0 && len(es.Previous) == 0)
 }
 
 // detectChanges checks if any files matching triggers changed between base and head.
