@@ -148,11 +148,11 @@ being clobbered. Review and remove reported files by hand; cascade never deletes
 hand-written files are never touched. When the review period ends, unset `checks_only` and
 regenerate to install the full pipeline.
 
----
-
 ## After upgrading: builds without recorded success re-run
 
-After upgrading past #729, the first orchestrate re-runs every build without a recorded success — including path-filtered ones — and a build that has never provably succeeded fails each run until it is fixed or removed, even when its trigger paths did not change. The setup log names each one (`baseline unknown - will run on every dispatch until it succeeds`). The details, including how a brand-new repository's first run differs, are in [Builds without recorded success](/cascade/reference/manifest/#builds-without-recorded-success).
+After upgrading from v1.2.4 or earlier, the first orchestrate re-runs every build without a recorded success — including path-filtered ones — even when its trigger paths did not change. A healthy build without a record runs once, succeeds, and is recorded; only a build that is actually broken keeps failing each run until it is fixed or removed. The setup log names each one (`baseline unknown - will run on every dispatch until it succeeds`). The details, including how a brand-new repository's first run differs, are in [Builds without recorded success](/cascade/reference/manifest/#builds-without-recorded-success).
+
+---
 
 **Prerequisite:** [Getting Started](/cascade/start/getting-started/) for install and a first pipeline.
 **Next:** [Add or change environments](/cascade/guides/environments/).
