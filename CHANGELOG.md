@@ -19,6 +19,35 @@ A `Migration` section is added to any release that bumps `schema_version`.
 
 ### Added
 
+- **generate:** a `cli_source` manifest field (#679) names the `owner/repo`
+  distribution the generated workflows install the cascade CLI from. Action
+  mode references that distribution's setup-cli action, binds its `source:`
+  input and follows with a fail-closed `Confirm CLI source` step; binary mode
+  points the release downloads and the cosign certificate identity at it (dots
+  in a custom slug are escaped so the identity matches literally). Unset, every
+  generated file is byte-identical to the upstream behavior. The value is validated
+  as a literal owner/repo slug and is global — components cannot override it —
+  and the fork must carry the pinned `cli_version` ref plus a source-aware
+  setup-cli action.
+
+- **generate:** a custom `cli_source` in action mode requires a reviewed,
+  immutable action pin (a concrete `cli_version`, `pin_mode: sha`, and the
+  matching `cli_version_sha`); a movable ref could resolve to a setup-cli
+  action that predates source awareness and silently install the upstream CLI.
+  Generation refuses a softer pin, and the emitted workflows verify the pinned
+  commit's setup-cli action bytes against the reviewed composite before the
+  action runs. A custom distribution's install — action mode, binary mode, and
+  a fork's own reconcile companion — runs the strict custom installer: the
+  signature bundle must be present, cosign must be available, and keyless
+  verification against the source-anchored identity must succeed, with no
+  sha256-only fallback (the default installer keeps its documented fallback).
+  The setup-cli action ignores any preinstalled cascade, bypasses the cache,
+  and publishes the install directory on PATH only after the verified
+  executable probe, so a restored or poisoned binary can never satisfy a
+  custom source. A fork's own reconcile regeneration stays in own-repo mode
+  with the tree's existing install mode, so a pin adoption cannot flip the
+  self-install to another distribution.
+
 - **generator:** `checks_only: true` installs a reduced, read-only cascade
   (#732). `plan`, `generate-workflow`, and `verify` all agree on the same
   file set: only the enabled check lanes (`validate_check`, `merge_queue`,
@@ -115,6 +144,26 @@ A `Migration` section is added to any release that bumps `schema_version`.
   longer carries a protection body.
 
 ### Fixed
+
+- **generate:** with `--own-repo`, a manifest that also enables `reconcile`
+  no longer emits an active downstream adopter. The downstream companion
+  (`cascade-reconcile-companion.yaml`) kept its name and its listener on the
+  generated detector, but its regenerate runs without the own-repo contract,
+  so on cascade's own tree it dropped the self-hosted release plumbing
+  (source-build install, tag-only mode) and left the managed
+  `pin-reconcile.yaml` on stale pins — two writers for one pin bump. In that
+  combination the companion is now emitted inert: a read-only no-op with a
+  note pointing pin adoption at the dedicated `pin-reconcile.yaml`, the only
+  writer. The detector is unchanged and stays fully active. The reverse
+  switch back is fail-closed: while the managed `pin-reconcile.yaml` is still
+  present, plain `generate-workflow`, `plan`, `verify` and `reconcile` refuse
+  with the retirement step named (delete the companion and commit the
+  removal) instead of silently restoring the active adopting companion
+  beside it — `--force` and `--allow-orphans` do not waive the refusal.
+  `cascade verify --own-repo` reports a stale active companion as drift until
+  the inert bytes land. Output for every other manifest — including a plain
+  downstream tree with `reconcile.enabled` — is byte-identical to the
+  previous release. (#749)
 
 - **fleet:** A selective `fleet-e2e` run now reconciles the requested
   repositories with the suites that actually ran. The `repos` selector is

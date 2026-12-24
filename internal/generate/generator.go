@@ -1279,6 +1279,7 @@ func (g *Generator) writeSetupJob(sb *strings.Builder) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 	})
@@ -2686,6 +2687,7 @@ func (g *Generator) writeFinalizePinnedCLI(sb *strings.Builder, cond string) {
 		installMode:        g.installMode,
 		ref:                g.getCLIRef(),
 		version:            g.config.GetCLIVersion(),
+		source:             g.config.GetCLISource(),
 		token:              g.getReleaseTokenRef(),
 		tokenBeforeVersion: true,
 		ifExpr:             cond,

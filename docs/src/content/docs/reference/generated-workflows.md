@@ -163,7 +163,7 @@ These emit only when their manifest block is present and enabled; an unconfigure
 | `cascade-drift-check.yaml` | `drift_check.enabled: true` | Fails a PR check when generated output has drifted from the manifest. |
 | `cascade-drift-comment.yaml` | `drift_check.enabled: true` and `drift_check.comment: true` | Fork-safe companion that posts the drift result as a sticky PR comment. |
 | `cascade-reconcile-check.yaml` | `reconcile.enabled: true` | Read-only detector for an external governed action-pin change. |
-| `cascade-reconcile-companion.yaml` | `reconcile.enabled: true` | Adopts the detected pin change back into the manifest. |
+| `cascade-reconcile-companion.yaml` | `reconcile.enabled: true` | Adopts the detected pin change back into the manifest. Generated inert (a read-only no-op with a note) when the tree is generated with `--own-repo`, where adoption belongs to `pin-reconcile.yaml`. |
 | `cascade-validate.yaml` | `validate_check.enabled: true` | Runs manifest validation as its own PR check. |
 | `cascade-merge-queue.yaml` | `merge_queue.enabled: true` | Adds a merge-queue validation lane. |
 | `external-update.yaml` | manifest declares `external` repos | Accepts satellite deploy notifications into the primary's state; see the [multi-repo guide](/cascade/guides/multi-repo/). |

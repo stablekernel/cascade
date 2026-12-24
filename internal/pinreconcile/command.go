@@ -24,6 +24,7 @@ func NewCommand() *cobra.Command {
 	var root string
 	var check bool
 	var ownRepo bool
+	var cliInstall string
 	var changedFiles []string
 
 	cmd := &cobra.Command{
@@ -40,7 +41,11 @@ Three modes:
   (default)   Reconcile a user repo's manifest.
   --check     Read-only detector: reports relevance and writes a data-only
               JSON artifact, writing nothing else.
-  --own-repo  Reconcile cascade's own action_pins.yaml manifest.`,
+  --own-repo  Reconcile cascade's own action_pins.yaml manifest.
+
+The CLI install mode the regenerate must produce is carried explicitly via
+--cli-install (normally by the generated companion, which knows the mode its
+own generator used); it is never inferred from generated output.`,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			key := manifestKey
 			if key == "" {
@@ -50,6 +55,11 @@ Three modes:
 			if check {
 				return runCheck(root, checkOutput, changedFiles)
 			}
+			// Validate the mode before any write path runs: an invalid value
+			// must fail here, never after pins or the manifest were adopted.
+			if err := validateCLIInstallMode(cliInstall); err != nil {
+				return err
+			}
 			if ownRepo {
 				_, err := RunOwnRepo(OwnRepoOptions{
 					Root:           root,
@@ -57,6 +67,7 @@ Three modes:
 					ManifestKey:    key,
 					ActionPinsPath: actionPinsPath,
 					ChangedFiles:   changedFiles,
+					CLIInstall:     cliInstall,
 				})
 				return err
 			}
@@ -66,6 +77,7 @@ Three modes:
 				ManifestPath: configPath,
 				ManifestKey:  key,
 				ChangedFiles: changedFiles,
+				CLIInstall:   cliInstall,
 			})
 			return err
 		},
@@ -79,6 +91,7 @@ Three modes:
 	cmd.Flags().StringVar(&actionPinsPath, "action-pins", "", "Path to action_pins.yaml (own-repo mode)")
 	cmd.Flags().StringVar(&checkOutput, "check-output", defaultCheckArtifactPath, "Path to write the check-mode JSON artifact")
 	cmd.Flags().StringSliceVar(&changedFiles, "changed-file", nil, "A changed source file to scan for a governed pin bump (repeatable)")
+	cmd.Flags().StringVar(&cliInstall, "cli-install", "", "CLI install mode the regenerate must produce: action or binary (normally supplied by the generated companion; default: action)")
 
 	cmd.MarkFlagsMutuallyExclusive("check", "own-repo")
 
