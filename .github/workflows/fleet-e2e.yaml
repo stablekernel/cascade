@@ -459,7 +459,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Dispatch and watch primary
         uses: ./.github/actions/dispatch-suite
         with:
@@ -492,7 +492,7 @@ jobs:
       matrix:
         repo: ${{ fromJSON(needs.plan.outputs.dependents_repos) }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Dispatch and watch
         uses: ./.github/actions/dispatch-suite
         with:
@@ -521,7 +521,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Dispatch and watch 4env
         uses: ./.github/actions/dispatch-suite
         with:
@@ -563,7 +563,7 @@ jobs:
       matrix:
         repo: ${{ fromJSON(needs.plan.outputs.remainder_repos) }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Dispatch and watch
         uses: ./.github/actions/dispatch-suite
         with:
